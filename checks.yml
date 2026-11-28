@@ -1,0 +1,11 @@
+version: 1
+# Проверки external/verify. Не зависят от core/targets/*.yml.
+targets:
+  sandbox:
+    - name: readme-exists
+      run: test -s README.md
+      timeout_seconds: 60
+  core:
+    - name: python-syntax
+      run: python3 -m compileall -q .
+      timeout_seconds: 120

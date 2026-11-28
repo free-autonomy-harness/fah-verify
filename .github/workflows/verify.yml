@@ -1,0 +1,94 @@
+name: external / verify
+on:
+  repository_dispatch:
+    types: [verify-patch]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: target alias (sandbox, core)
+        required: true
+        type: string
+      target_repo:
+        description: owner/harness-sandbox
+        required: true
+        type: string
+      work_repo:
+        description: owner/harness-work
+        required: true
+        type: string
+      run_id:
+        description: work/agent run id with harness-output
+        required: true
+        type: string
+      head_sha:
+        description: PR head commit to verify
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ github.event.client_payload.target || inputs.target }}
+      TARGET_REPO: ${{ github.event.client_payload.target_repo || inputs.target_repo }}
+      WORK_REPO: ${{ github.event.client_payload.work_repo || inputs.work_repo }}
+      RUN_ID: ${{ github.event.client_payload.run_id || inputs.run_id }}
+      HEAD_SHA: ${{ github.event.client_payload.head_sha || inputs.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Work token (artifact read)
+        id: work
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.client_payload.work_repo || inputs.work_repo }}
+          permission-actions: read
+
+      - name: Target token (statuses)
+        id: target
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.client_payload.target_repo || inputs.target_repo }}
+          permission-contents: read
+          permission-statuses: write
+
+      - name: Download agent artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: harness-output
+          repository: ${{ env.WORK_REPO }}
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ steps.work.outputs.token }}
+          path: artifact
+
+      - name: External verify
+        env:
+          TARGET_TOKEN: ${{ steps.target.outputs.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python scripts/verify.py \
+            --artifact-dir artifact \
+            --checks checks.yml \
+            --target "$TARGET" \
+            --target-repo "$TARGET_REPO" \
+            --head-sha "$HEAD_SHA" \
+            --run-url "$RUN_URL"
