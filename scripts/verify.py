@@ -85,6 +85,17 @@ def main(argv: list[str] | None = None) -> int:
     if not patch.exists() or patch.stat().st_size == 0:
         raise RuntimeError("patch.diff is missing or empty")
 
+    # Патч применяется к base_sha из артефакта: head_sha уже содержит этот
+    # же патч (publish коммитит его перед dispatch), поэтому применение к
+    # head_sha всегда даёт conflicts/already exists.
+    meta_path = artifact / "meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.exists():
+        loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            meta = loaded
+    base_sha = str(meta.get("base_sha") or args.head_sha)
+
     work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "harness-verify-target"
     if work.exists():
         import shutil
@@ -97,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         "clone", "--no-checkout", f"https://github.com/{args.target_repo}.git", str(work),
     ]
     run(clone_cmd)
-    git_with_token(work, args.token, "fetch", "--depth=1", "origin", args.head_sha)
+    git_with_token(work, args.token, "fetch", "--depth=1", "origin", base_sha)
     git_with_token(work, args.token, "checkout", "--detach", "FETCH_HEAD")
     applied = git_with_token(work, args.token, "apply", "--index", "--binary", "--exclude=harness-state.json", str(patch))
     if applied.returncode != 0:
@@ -123,7 +134,13 @@ def main(argv: list[str] | None = None) -> int:
         results.append({"name": name, "ok": ok, "error": None if ok else detail})
 
     ok = all(r["ok"] for r in results)
-    report = {"ok": ok, "target": args.target, "head_sha": args.head_sha, "checks": results}
+    report = {
+        "ok": ok,
+        "target": args.target,
+        "base_sha": base_sha,
+        "head_sha": args.head_sha,
+        "checks": results,
+    }
     print(json.dumps(report, indent=2, ensure_ascii=False))
     set_status(
         args.token,
