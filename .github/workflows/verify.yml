@@ -9,11 +9,11 @@ on:
         required: true
         type: string
       target_repo:
-        description: owner/harness-sandbox
+        description: owner/harness-core (или просто harness-core)
         required: true
         type: string
       work_repo:
-        description: owner/harness-work
+        description: owner/harness-work (или просто harness-work)
         required: true
         type: string
       run_id:
@@ -50,6 +50,14 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # create-github-app-token c owner: ждёт bare-имена репозиториев.
+      # client_payload из core/publish присылает полные owner/repo — обрезаем.
+      - name: Resolve repo names
+        id: repos
+        run: |
+          echo "work_name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
+          echo "target_name=${TARGET_REPO##*/}" >> "$GITHUB_OUTPUT"
+
       - name: Work token (artifact read)
         id: work
         uses: actions/create-github-app-token@v2
@@ -57,7 +65,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.client_payload.work_repo || inputs.work_repo }}
+          repositories: ${{ steps.repos.outputs.work_name }}
           permission-actions: read
 
       - name: Target token (statuses)
@@ -67,7 +75,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.client_payload.target_repo || inputs.target_repo }}
+          repositories: ${{ steps.repos.outputs.target_name }}
           permission-contents: read
           permission-statuses: write
 
