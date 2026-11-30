@@ -1,9 +1,15 @@
 name: external / verify
 on:
   repository_dispatch:
-    types: [verify-patch]
+    types: [verify-patch, verify-ref]
   workflow_dispatch:
     inputs:
+      mode:
+        description: patch (artifact) или ref (уже запушенный коммит)
+        required: false
+        type: choice
+        options: [patch, ref]
+        default: patch
       target:
         description: target alias (sandbox, core)
         required: true
@@ -33,6 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
+      MODE: ${{ github.event.client_payload.mode || inputs.mode || 'patch' }}
       TARGET: ${{ github.event.client_payload.target || inputs.target }}
       TARGET_REPO: ${{ github.event.client_payload.target_repo || inputs.target_repo }}
       WORK_REPO: ${{ github.event.client_payload.work_repo || inputs.work_repo }}
@@ -60,6 +67,7 @@ jobs:
 
       - name: Work token (artifact read)
         id: work
+        if: env.MODE != 'ref'
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -80,6 +88,7 @@ jobs:
           permission-statuses: write
 
       - name: Download agent artifact
+        if: env.MODE != 'ref'
         uses: actions/download-artifact@v4
         with:
           name: harness-output
@@ -93,10 +102,12 @@ jobs:
           TARGET_TOKEN: ${{ steps.target.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          FLAG=""
+          if [ "$MODE" = "ref" ]; then FLAG="--skip-patch"; fi
           python scripts/verify.py \
             --artifact-dir artifact \
             --checks checks.yml \
             --target "$TARGET" \
             --target-repo "$TARGET_REPO" \
             --head-sha "$HEAD_SHA" \
-            --run-url "$RUN_URL"
+            --run-url "$RUN_URL" $FLAG

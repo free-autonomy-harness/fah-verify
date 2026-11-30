@@ -74,6 +74,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head-sha", required=True)
     parser.add_argument("--token", default=os.environ.get("TARGET_TOKEN", ""))
     parser.add_argument("--run-url", default="")
+    parser.add_argument(
+        "--skip-patch",
+        action="store_true",
+        help="проверить уже запушенный head без применения патча (реверты, verify-ref)",
+    )
     args = parser.parse_args(argv)
 
     if not args.token:
@@ -82,74 +87,129 @@ def main(argv: list[str] | None = None) -> int:
     checks = load_checks(Path(args.checks), args.target)
     artifact = Path(args.artifact_dir).resolve()
     patch = artifact / "patch.diff"
-    if not patch.exists() or patch.stat().st_size == 0:
-        raise RuntimeError("patch.diff is missing or empty")
 
-    # Патч применяется к base_sha из артефакта: head_sha уже содержит этот
-    # же патч (publish коммитит его перед dispatch), поэтому применение к
-    # head_sha всегда даёт conflicts/already exists.
-    meta_path = artifact / "meta.json"
-    meta: dict[str, Any] = {}
-    if meta_path.exists():
-        loaded = json.loads(meta_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            meta = loaded
-    base_sha = str(meta.get("base_sha") or args.head_sha)
+    if args.skip_patch:
+        # Verify-ref: проверяем уже запушенный коммит (например, revert PR).
+        base_sha = args.head_sha
+    else:
+        meta_path = artifact / "meta.json"
+        if not meta_path.exists():
+            raise RuntimeError("meta.json is missing from artifact")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"invalid meta.json: {exc}") from exc
+        if not isinstance(meta, dict) or not meta.get("base_sha"):
+            raise RuntimeError("meta.json has no base_sha")
+        if not patch.exists() or patch.stat().st_size == 0:
+            raise RuntimeError("patch.diff is missing or empty")
+        base_sha = str(meta["base_sha"])
 
-    work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "harness-verify-target"
-    if work.exists():
+    # Проверки не должны видеть токены раннера: env только самый минимум.
+    check_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "CI": "1",
+        "HARNESS_TARGET": args.target,
+    }
+
+    ok = False
+    error = ""
+    results: list[dict[str, Any]] = []
+    try:
+        work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "harness-verify-target"
         import shutil
 
-        shutil.rmtree(work)
-    work.mkdir(parents=True)
-    auth = base64.b64encode(f"x-access-token:{args.token}".encode()).decode()
-    clone_cmd = [
-        "git", "-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}",
-        "clone", "--no-checkout", f"https://github.com/{args.target_repo}.git", str(work),
-    ]
-    run(clone_cmd)
-    git_with_token(work, args.token, "fetch", "--depth=1", "origin", base_sha)
-    git_with_token(work, args.token, "checkout", "--detach", "FETCH_HEAD")
-    applied = git_with_token(work, args.token, "apply", "--index", "--binary", "--exclude=harness-state.json", str(patch))
-    if applied.returncode != 0:
-        raise RuntimeError(f"patch does not apply: {applied.stderr[-2000:]}")
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True)
+        auth = base64.b64encode(f"x-access-token:{args.token}".encode()).decode()
+        clone_cmd = [
+            "git", "-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}",
+            "clone", "--no-checkout", f"https://github.com/{args.target_repo}.git", str(work),
+        ]
+        clone = run(clone_cmd, check=False)
+        if clone.returncode != 0:
+            raise RuntimeError(f"clone failed: {clone.stderr[-1000:]}")
 
-    results: list[dict[str, Any]] = []
-    for check in checks:
-        name = str(check["name"])
-        command = str(check["run"])
-        timeout = int(check.get("timeout_seconds") or 600)
-        try:
-            proc = subprocess.run(
-                ["bash", "-lc", command],
-                cwd=str(work),
-                text=True,
-                capture_output=True,
-                timeout=timeout,
+        for step in (
+            ["fetch", "--depth=1", "origin", base_sha],
+            ["checkout", "--detach", "FETCH_HEAD"],
+        ):
+            proc = git_with_token(work, args.token, *step)
+            if proc.returncode != 0:
+                raise RuntimeError(f"git {' '.join(step)} failed: {proc.stderr[-1000:]}")
+
+        if not args.skip_patch:
+            applied = git_with_token(
+                work, args.token, "apply", "--index", "--binary",
+                "--exclude=harness-state.json", str(patch),
             )
-            ok = proc.returncode == 0
-            detail = (proc.stderr or proc.stdout or "")[-1000:]
-        except subprocess.TimeoutExpired:
-            ok, detail = False, f"timeout after {timeout}s"
-        results.append({"name": name, "ok": ok, "error": None if ok else detail})
+            if applied.returncode != 0:
+                raise RuntimeError(f"patch does not apply: {applied.stderr[-2000:]}")
 
-    ok = all(r["ok"] for r in results)
-    report = {
-        "ok": ok,
-        "target": args.target,
-        "base_sha": base_sha,
-        "head_sha": args.head_sha,
-        "checks": results,
-    }
-    print(json.dumps(report, indent=2, ensure_ascii=False))
-    set_status(
-        args.token,
-        args.target_repo,
-        args.head_sha,
-        "success" if ok else "failure",
-        "external verify passed" if ok else "external verify failed",
-        args.run_url or None,
-    )
+        for check in checks:
+            name = str(check["name"])
+            command = str(check["run"])
+            timeout = int(check.get("timeout_seconds") or 600)
+            try:
+                proc = subprocess.run(
+                    ["bash", "-lc", command],
+                    cwd=str(work),
+                    env=check_env,
+                    text=True,
+                    capture_output=True,
+                    timeout=timeout,
+                )
+                passed = proc.returncode == 0
+                detail = (proc.stderr or proc.stdout or "")[-1000:]
+            except subprocess.TimeoutExpired:
+                passed, detail = False, f"timeout after {timeout}s"
+            results.append({"name": name, "ok": passed, "error": None if passed else detail})
+
+        ok = all(item["ok"] for item in results)
+    except Exception as exc:  # noqa: BLE001
+        error = f"{type(exc).__name__}: {exc}"
+        results.append({"name": "external-verify", "ok": False, "error": error})
+    finally:
+        # Статус выставляется даже при падении до запуска проверок: иначе
+        # publish висит 600 с на «external/verify state is missing».
+        report = {
+            "ok": ok,
+            "target": args.target,
+            "base_sha": base_sha,
+            "head_sha": args.head_sha,
+            "mode": "ref" if args.skip_patch else "patch",
+            "checks": results,
+        }
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            lines = [
+                "## external / verify",
+                f"- result: {'PASS' if ok else 'FAIL'}",
+                f"- mode: {report['mode']}",
+                f"- base: `{base_sha[:12]}`",
+                f"- head: `{args.head_sha[:12]}`",
+            ]
+            for item in results:
+                lines.append(f"- {item['name']}: {'ok' if item['ok'] else 'fail'}")
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        description = "external verify passed" if ok else f"external verify failed: {error or 'checks failed'}"[:140]
+        try:
+            set_status(
+                args.token,
+                args.target_repo,
+                args.head_sha,
+                "success" if ok else "failure",
+                description,
+                args.run_url or None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"cannot set status: {exc}", file=sys.stderr)
+
     return 0 if ok else 1
 
 

@@ -15,6 +15,20 @@ clone **`base_sha` из `meta.json`** (не к head PR — там патч уж�
 `python-syntax`. Guard в `core` дополнительно блокирует сгенерированные каталоги
 и клиентские секреты на уровне добавленных строк патча.
 
+Есть второй режим — `verify-ref` (`--skip-patch`): он проверяет уже запушенный
+коммит без патча. Его использует авто-revert: у revert PR нет artifact, но
+branch protection всё равно требует `external/verify`. Запуск вручную:
+
+```bash
+python scripts/verify.py --artifact-dir artifact --checks checks.yml \
+  --target core --target-repo OWNER/harness-core \
+  --head-sha <sha> --token "$TARGET_TOKEN" --skip-patch
+```
+
+Verifier всегда выставляет `external/verify` — success или failure — даже если
+упал clone/fetch/apply; это не даёт publish висить 10 минут на «missing status».
+Команды проверок получают минимальный env и не видят токены раннера.
+
 Policies лежат здесь, а не в core — поэтому проверяющий действительно независим.
 
 ## Установка
