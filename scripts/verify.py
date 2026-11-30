@@ -81,43 +81,49 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not args.token:
-        print("error: TARGET_TOKEN is required", file=sys.stderr)
-        return 1
-    checks = load_checks(Path(args.checks), args.target)
-    artifact = Path(args.artifact_dir).resolve()
-    patch = artifact / "patch.diff"
-
-    if args.skip_patch:
-        # Verify-ref: проверяем уже запушенный коммит (например, revert PR).
-        base_sha = args.head_sha
-    else:
-        meta_path = artifact / "meta.json"
-        if not meta_path.exists():
-            raise RuntimeError("meta.json is missing from artifact")
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"invalid meta.json: {exc}") from exc
-        if not isinstance(meta, dict) or not meta.get("base_sha"):
-            raise RuntimeError("meta.json has no base_sha")
-        if not patch.exists() or patch.stat().st_size == 0:
-            raise RuntimeError("patch.diff is missing or empty")
-        base_sha = str(meta["base_sha"])
-
-    # Проверки не должны видеть токены раннера: env только самый минимум.
-    check_env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", "/tmp"),
-        "LANG": os.environ.get("LANG", "C.UTF-8"),
-        "CI": "1",
-        "HARNESS_TARGET": args.target,
-    }
-
     ok = False
     error = ""
     results: list[dict[str, Any]] = []
+    # Report needs a base sha even when meta.json parsing fails early.
+    base_sha = args.head_sha
+
+    # Everything that can fail (token/args/checks/artifact) must be inside the
+    # try so the finally block still posts external/verify= failure. Otherwise
+    # core/publish hangs 600s waiting for a status that never arrives.
     try:
+        if not args.token:
+            raise RuntimeError("TARGET_TOKEN is required")
+
+        checks = load_checks(Path(args.checks), args.target)
+        artifact = Path(args.artifact_dir).resolve()
+        patch = artifact / "patch.diff"
+
+        if args.skip_patch:
+            # Verify-ref: проверяем уже запушенный коммит (например, revert PR).
+            base_sha = args.head_sha
+        else:
+            meta_path = artifact / "meta.json"
+            if not meta_path.exists():
+                raise RuntimeError("meta.json is missing from artifact")
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"invalid meta.json: {exc}") from exc
+            if not isinstance(meta, dict) or not meta.get("base_sha"):
+                raise RuntimeError("meta.json has no base_sha")
+            if not patch.exists() or patch.stat().st_size == 0:
+                raise RuntimeError("patch.diff is missing or empty")
+            base_sha = str(meta["base_sha"])
+
+        # Проверки не должны видеть токены раннера: env только самый минимум.
+        check_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "CI": "1",
+            "HARNESS_TARGET": args.target,
+        }
+
         work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "harness-verify-target"
         import shutil
 
@@ -173,8 +179,35 @@ def main(argv: list[str] | None = None) -> int:
         error = f"{type(exc).__name__}: {exc}"
         results.append({"name": "external-verify", "ok": False, "error": error})
     finally:
-        # Статус выставляется даже при падении до запуска проверок: иначе
-        # publish висит 600 с на «external/verify state is missing».
+        # Статус выставляется первым делом: даже если печать отчёта или
+        # summary упадёт, publish должен получить external/verify.
+        description = "external verify passed" if ok else f"external verify failed: {error or 'checks failed'}"[:140]
+        status_posted = False
+        try:
+            if not args.token:
+                print("cannot set status: TARGET_TOKEN is missing", file=sys.stderr)
+            else:
+                set_status(
+                    args.token,
+                    args.target_repo,
+                    args.head_sha,
+                    "success" if ok else "failure",
+                    description,
+                    args.run_url or None,
+                )
+                status_posted = True
+        except Exception as exc:  # noqa: BLE001
+            print(f"cannot set status: {exc}", file=sys.stderr)
+
+        # Workflow fallback uses this marker to avoid posting a duplicate status.
+        output_path = os.environ.get("GITHUB_OUTPUT")
+        if status_posted and output_path:
+            try:
+                with open(output_path, "a", encoding="utf-8") as fh:
+                    fh.write("status_posted=true\n")
+            except OSError as exc:
+                print(f"cannot write step output: {exc}", file=sys.stderr)
+
         report = {
             "ok": ok,
             "target": args.target,
@@ -195,20 +228,11 @@ def main(argv: list[str] | None = None) -> int:
             ]
             for item in results:
                 lines.append(f"- {item['name']}: {'ok' if item['ok'] else 'fail'}")
-            with open(summary_path, "a", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
-        description = "external verify passed" if ok else f"external verify failed: {error or 'checks failed'}"[:140]
-        try:
-            set_status(
-                args.token,
-                args.target_repo,
-                args.head_sha,
-                "success" if ok else "failure",
-                description,
-                args.run_url or None,
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"cannot set status: {exc}", file=sys.stderr)
+            try:
+                with open(summary_path, "a", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+            except OSError as exc:
+                print(f"cannot write step summary: {exc}", file=sys.stderr)
 
     return 0 if ok else 1
 

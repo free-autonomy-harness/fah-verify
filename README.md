@@ -25,9 +25,20 @@ python scripts/verify.py --artifact-dir artifact --checks checks.yml \
   --head-sha <sha> --token "$TARGET_TOKEN" --skip-patch
 ```
 
+При запуске через `workflow_dispatch` в режиме `ref` поля `work_repo` и
+`run_id` можно оставлять пустыми: они нужны только для `patch` (скачивание
+artifact) и проверяются отдельным шагом только в этом режиме.
+
 Verifier всегда выставляет `external/verify` — success или failure — даже если
-упал clone/fetch/apply; это не даёт publish висить 10 минут на «missing status».
-Команды проверок получают минимальный env и не видят токены раннера.
+упал clone/fetch/apply или же ошибка случилась до запуска проверок (нет токена,
+нечитаемый `checks.yml`, отсутствует/битый `meta.json`, пустой `patch.diff`);
+это не даёт publish висить 10 минут на «missing status». На случай, когда
+`verify.py` вообще не запустился (не скачался artifact, не прошла валидация
+входов, сломан интерпретатор), в workflow есть шаг `if: always()`, который
+поставляет failure-статус сам. Поэтому повторной публикации статуса не бывает:
+`verify.py` помечает успешную публикацию через `$GITHUB_OUTPUT`, и fallback срабатывает только
+если отметки нет. Команды проверок получают минимальный env и не видят токены
+раннера.
 
 Policies лежат здесь, а не в core — поэтому проверяющий действительно независим.
 

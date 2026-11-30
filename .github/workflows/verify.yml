@@ -18,13 +18,14 @@ on:
         description: owner/harness-core (или просто harness-core)
         required: true
         type: string
+      # Needed only for mode=patch; verified by the Validate patch inputs step.
       work_repo:
-        description: owner/harness-work (или просто harness-work)
-        required: true
+        description: owner/harness-work (или просто harness-work); patch only
+        required: false
         type: string
       run_id:
-        description: work/agent run id with harness-output
-        required: true
+        description: work/agent run id with harness-output; patch only
+        required: false
         type: string
       head_sha:
         description: PR head commit to verify
@@ -87,8 +88,20 @@ jobs:
           permission-contents: read
           permission-statuses: write
 
+      - name: Validate patch inputs
+        if: env.MODE != 'ref'
+        run: |
+          missing=""
+          if [ -z "${WORK_REPO:-}" ]; then missing="$missing work_repo"; fi
+          if [ -z "${RUN_ID:-}" ]; then missing="$missing run_id"; fi
+          if [ -n "$missing" ]; then
+            echo "error: work_repo and run_id are required when mode=patch:$missing" >&2
+            exit 1
+          fi
+
       - name: Download agent artifact
         if: env.MODE != 'ref'
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: harness-output
@@ -98,6 +111,7 @@ jobs:
           path: artifact
 
       - name: External verify
+        id: verify
         env:
           TARGET_TOKEN: ${{ steps.target.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -111,3 +125,17 @@ jobs:
             --target-repo "$TARGET_REPO" \
             --head-sha "$HEAD_SHA" \
             --run-url "$RUN_URL" $FLAG
+
+      # verify.py posts the status itself (also on early errors). This step is
+      # the safety net for cases where verify.py never runs or cannot post:
+      # failed download/validation, missing token, broken/interpreter error.
+      - name: Fallback failure status
+        if: always() && steps.verify.outputs.status_posted != 'true'
+        env:
+          TARGET_TOKEN: ${{ steps.target.outputs.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python scripts/post_verify_status.py \
+            --target-repo "$TARGET_REPO" \
+            --head-sha "$HEAD_SHA" \
+            --run-url "$RUN_URL"
