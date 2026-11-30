@@ -5,6 +5,21 @@ targets:
     - name: readme-exists
       run: test -s README.md
       timeout_seconds: 60
+    - name: no-generated-artifacts
+      run: |
+        test ! -d node_modules
+        test ! -d dist
+        test ! -d build
+        test ! -d coverage
+      timeout_seconds: 60
+    - name: no-client-secrets
+      run: |
+        if grep -RInE '(import\.meta\.env|process\.env)\.[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)' \
+          --include='*.js' --include='*.jsx' --include='*.ts' --include='*.tsx' --include='*.html' \
+          --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist . ; then
+          echo "client-side secret reference found"; exit 1
+        fi
+      timeout_seconds: 60
   core:
     - name: python-syntax
       run: python3 -m compileall -q .

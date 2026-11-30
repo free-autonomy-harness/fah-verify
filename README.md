@@ -5,9 +5,15 @@
 
 Принцип: `core / publish` создаёт PR и посылает `repository_dispatch` сюда.
 Этот репозиторий скачивает artifact `work / agent`, применяет патч к чистому
-clone целевого коммита, прогоняет свои проверки и ставит commit status
-`external/verify` на head PR. `core / publish` перед merge ждёт и этот статус
-(включается флагом `require_external_verify: true` в `core/targets/<alias>.yml`).
+clone **`base_sha` из `meta.json`** (не к head PR — там патч уже закоммичен),
+прогоняет свои проверки из `checks.yml` и ставит commit status `external/verify`
+на head PR. `core / publish` перед merge ждёт и этот статус (включается флагом
+`require_external_verify: true` в `core/targets/<alias>.yml`).
+
+Проверки `checks.yml` — свои, не копия `core/targets/*.yml`. Для sandbox это
+`readme-exists`, `no-generated-artifacts` и `no-client-secrets`; для core —
+`python-syntax`. Guard в `core` дополнительно блокирует сгенерированные каталоги
+и клиентские секреты на уровне добавленных строк патча.
 
 Policies лежат здесь, а не в core — поэтому проверяющий действительно независим.
 
