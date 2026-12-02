@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      MODE: ${{ github.event.client_payload.mode || inputs.mode || (github.event.action == 'verify-live' && 'ref') || 'patch' }}
+      MODE: ${{ github.event.client_payload.mode || inputs.mode || ((github.event.action == 'verify-live' || github.event.action == 'verify-ref') && 'ref') || 'patch' }}
       TARGET: ${{ github.event.client_payload.target || inputs.target }}
       TARGET_REPO: ${{ github.event.client_payload.target_repo || inputs.target_repo }}
       WORK_REPO: ${{ github.event.client_payload.work_repo || inputs.work_repo }}
