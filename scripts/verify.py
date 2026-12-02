@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.node_vite import discover_checks, live_browser_check  # noqa: E402
 
 
 def run(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -31,8 +35,12 @@ def load_checks(path: Path, target: str) -> list[dict[str, Any]]:
 
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     checks = (data.get("targets") or {}).get(target)
-    if not isinstance(checks, list) or not checks:
-        raise RuntimeError(f"no checks for target {target!r} in {path}")
+    if checks is None:
+        # Новый target подключается без копирования policy: общий baseline,
+        # а Node/Vite profile обнаруживается позже по содержимому checkout.
+        return [{"name": "readme-exists", "run": "test -s README.md", "timeout_seconds": 60}]
+    if not isinstance(checks, list):
+        raise RuntimeError(f"checks for target {target!r} must be a list")
     return checks
 
 
@@ -74,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head-sha", required=True)
     parser.add_argument("--token", default=os.environ.get("TARGET_TOKEN", ""))
     parser.add_argument("--run-url", default="")
+    parser.add_argument("--live-url", default="", help="дополнительный trusted browser smoke после deployment")
     parser.add_argument(
         "--skip-patch",
         action="store_true",
@@ -122,6 +131,7 @@ def main(argv: list[str] | None = None) -> int:
             "LANG": os.environ.get("LANG", "C.UTF-8"),
             "CI": "1",
             "HARNESS_TARGET": args.target,
+            "RUNNER_TEMP": os.environ.get("RUNNER_TEMP", "/tmp"),
         }
 
         work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "harness-verify-target"
@@ -154,6 +164,18 @@ def main(argv: list[str] | None = None) -> int:
             )
             if applied.returncode != 0:
                 raise RuntimeError(f"patch does not apply: {applied.stderr[-2000:]}")
+
+        # Node/Vite profile подключается автоматически по содержимому target,
+        # после старых static checks и до выполнения любой команды.
+        checks.extend(discover_checks(work, args.target_repo))
+        if args.live_url:
+            if not args.skip_patch:
+                raise RuntimeError("--live-url requires --skip-patch")
+            # Deployment проверяется только после полного build/install, чтобы
+            # browser использовал pinned target Playwright, а не глобальный пакет.
+            checks.append(live_browser_check(work, args.target_repo, args.live_url))
+        if not checks:
+            raise RuntimeError(f"no verification checks discovered for {args.target_repo}")
 
         for check in checks:
             name = str(check["name"])

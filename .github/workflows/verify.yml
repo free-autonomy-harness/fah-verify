@@ -1,7 +1,7 @@
 name: external / verify
 on:
   repository_dispatch:
-    types: [verify-patch, verify-ref]
+    types: [verify-patch, verify-ref, verify-live]
   workflow_dispatch:
     inputs:
       mode:
@@ -31,6 +31,11 @@ on:
         description: PR head commit to verify
         required: true
         type: string
+      live_url:
+        description: optional deployed URL for post-deploy browser smoke (ref mode)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -38,14 +43,15 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
-      MODE: ${{ github.event.client_payload.mode || inputs.mode || 'patch' }}
+      MODE: ${{ github.event.client_payload.mode || inputs.mode || (github.event.action == 'verify-live' && 'ref') || 'patch' }}
       TARGET: ${{ github.event.client_payload.target || inputs.target }}
       TARGET_REPO: ${{ github.event.client_payload.target_repo || inputs.target_repo }}
       WORK_REPO: ${{ github.event.client_payload.work_repo || inputs.work_repo }}
       RUN_ID: ${{ github.event.client_payload.run_id || inputs.run_id }}
       HEAD_SHA: ${{ github.event.client_payload.head_sha || inputs.head_sha }}
+      LIVE_URL: ${{ github.event.client_payload.live_url || inputs.live_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,6 +60,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Install dependencies
         run: pip install -r requirements.txt
@@ -116,15 +126,16 @@ jobs:
           TARGET_TOKEN: ${{ steps.target.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          FLAG=""
-          if [ "$MODE" = "ref" ]; then FLAG="--skip-patch"; fi
+          EXTRA_ARGS=()
+          if [ "$MODE" = "ref" ]; then EXTRA_ARGS+=(--skip-patch); fi
+          if [ -n "$LIVE_URL" ]; then EXTRA_ARGS+=(--live-url "$LIVE_URL"); fi
           python scripts/verify.py \
             --artifact-dir artifact \
             --checks checks.yml \
             --target "$TARGET" \
             --target-repo "$TARGET_REPO" \
             --head-sha "$HEAD_SHA" \
-            --run-url "$RUN_URL" $FLAG
+            --run-url "$RUN_URL" "${EXTRA_ARGS[@]}"
 
       # verify.py posts the status itself (also on early errors). This step is
       # the safety net for cases where verify.py never runs or cannot post:
@@ -139,3 +150,12 @@ jobs:
             --target-repo "$TARGET_REPO" \
             --head-sha "$HEAD_SHA" \
             --run-url "$RUN_URL"
+
+      - name: Upload browser diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-diagnostics-${{ env.HEAD_SHA }}
+          path: ${{ runner.temp }}/verify-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7

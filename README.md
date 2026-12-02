@@ -13,7 +13,44 @@ clone **`base_sha` из `meta.json`** (не к head PR — там патч уж�
 Проверки `checks.yml` — свои, не копия `core/targets/*.yml`. Для sandbox это
 `readme-exists`, `no-generated-artifacts` и `no-client-secrets`; для core —
 `python-syntax`. Guard в `core` дополнительно блокирует сгенерированные каталоги
-и клиентские секреты на уровне добавленных строк патча.
+и клиентские секреты на уровне добавленных строк патча. Новый target без отдельной
+записи получает общий `readme-exists` baseline — копировать команды не нужно.
+
+## Node/Vite profile (auto-detect)
+
+Если в checkout есть Vite config или dependency `vite`, после static checks verifier
+автоматически добавляет единый профиль для любого target:
+
+1. `npm ci` (нужен `package-lock.json`);
+2. `npm run typecheck`;
+3. `npm run test:coverage` или `npm test`;
+4. `npm run build`;
+5. установка pinned Chromium из `@playwright/test` target;
+6. trusted production-browser smoke против `vite preview` и `/<repo>/`.
+
+Профиль fail-closed: отсутствие lockfile, обязательных scripts или
+`@playwright/test` является ошибкой, а не silently skipped check. Browser проверяет,
+что production HTML не содержит `/src/main.tsx`, built JS/CSS отдаются с правильным
+MIME, `#root` не остаётся пустым/Loading, а console/page/network errors отсутствуют.
+Скриншот и JSON diagnostics загружаются artifact-ом `browser-diagnostics-<sha>`.
+Таким образом onboarding нового Vite target не требует отдельных shell-команд.
+
+Для post-deploy `verify-live`/`mode=ref` можно передать `live_url`: после checkout и
+build тот же trusted browser запускается против опубликованного URL и ставит
+`external/verify` на указанный `head_sha`. Пример payload:
+
+```json
+{
+  "event_type": "verify-live",
+  "client_payload": {
+    "mode": "ref",
+    "target": "sandbox",
+    "target_repo": "OWNER/harness-sandbox",
+    "head_sha": "<merge_sha>",
+    "live_url": "https://OWNER.github.io/harness-sandbox/"
+  }
+}
+```
 
 Есть второй режим — `verify-ref` (`--skip-patch`): он проверяет уже запушенный
 коммит без патча. Его использует авто-revert: у revert PR нет artifact, но

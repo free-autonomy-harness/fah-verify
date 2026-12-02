@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Автообнаружение стандартного Node/Vite verification profile."""
+from __future__ import annotations
+
+import json
+import shlex
+from pathlib import Path
+from typing import Any
+
+REQUIRED_SCRIPTS = ("typecheck", "build")
+
+
+def package_metadata(workdir: Path) -> dict[str, Any] | None:
+    path = workdir / "package.json"
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise RuntimeError("package.json must be an object")
+    deps = {
+        **(data.get("dependencies") or {}),
+        **(data.get("devDependencies") or {}),
+    }
+    is_vite = "vite" in deps or any(
+        (workdir / name).exists()
+        for name in ("vite.config.ts", "vite.config.js", "vite.config.mts", "vite.config.mjs")
+    )
+    return data if is_vite else None
+
+
+def live_browser_check(workdir: Path, target_repo: str, live_url: str) -> dict[str, Any]:
+    """Тот же trusted browser против уже опубликованного deployment."""
+    if not live_url.startswith(("https://", "http://")):
+        raise RuntimeError("live URL must use http(s)")
+    repo_name = target_repo.rstrip("/").rsplit("/", 1)[-1]
+    smoke = Path(__file__).with_name("node_vite_smoke.cjs")
+    command = (
+        f"node {shlex.quote(str(smoke))} --workdir {shlex.quote(str(workdir))} "
+        f"--base-path /{shlex.quote(repo_name)}/ --live-url {shlex.quote(live_url)}"
+    )
+    return {"name": "node-live-browser", "run": command, "timeout_seconds": 600}
+
+
+def discover_checks(workdir: Path, target_repo: str) -> list[dict[str, Any]]:
+    """Один профиль для всех Vite targets; никаких per-repo shell команд."""
+    package = package_metadata(workdir)
+    if package is None:
+        return []
+    if not (workdir / "package-lock.json").exists():
+        raise RuntimeError("node-vite profile requires package-lock.json for npm ci")
+    scripts = package.get("scripts") or {}
+    if not isinstance(scripts, dict):
+        raise RuntimeError("package.json scripts must be an object")
+    missing = [name for name in REQUIRED_SCRIPTS if not str(scripts.get(name) or "").strip()]
+    if missing:
+        raise RuntimeError("node-vite profile requires npm scripts: " + ", ".join(missing))
+    test_script = "test:coverage" if scripts.get("test:coverage") else "test"
+    if not scripts.get(test_script):
+        raise RuntimeError("node-vite profile requires npm script test:coverage or test")
+    dependencies = {
+        **(package.get("dependencies") or {}),
+        **(package.get("devDependencies") or {}),
+    }
+    if "@playwright/test" not in dependencies:
+        raise RuntimeError("node-vite profile requires @playwright/test for independent browser smoke")
+
+    repo_name = target_repo.rstrip("/").rsplit("/", 1)[-1]
+    smoke = Path(__file__).with_name("node_vite_smoke.cjs")
+    command = (
+        f"node {shlex.quote(str(smoke))} --workdir {shlex.quote(str(workdir))} "
+        f"--base-path /{shlex.quote(repo_name)}/"
+    )
+    return [
+        {"name": "node-npm-ci", "run": "npm ci", "timeout_seconds": 900},
+        {"name": "node-typecheck", "run": "npm run typecheck", "timeout_seconds": 600},
+        {"name": "node-unit-tests", "run": f"npm run {test_script}", "timeout_seconds": 900},
+        {"name": "node-production-build", "run": "npm run build", "timeout_seconds": 600},
+        {
+            "name": "node-playwright-install",
+            "run": "./node_modules/.bin/playwright install --with-deps chromium",
+            "timeout_seconds": 600,
+        },
+        {"name": "node-production-browser", "run": command, "timeout_seconds": 600},
+    ]
