@@ -14,7 +14,8 @@ clone **`base_sha` из `meta.json`** (не к head PR — там патч уж�
 `readme-exists`, `no-generated-artifacts` и `no-client-secrets`; для core —
 `python-syntax`. Guard в `core` дополнительно блокирует сгенерированные каталоги
 и клиентские секреты на уровне добавленных строк патча. Новый target без отдельной
-записи получает общий `readme-exists` baseline — копировать команды не нужно.
+записи (например, `lab`) получает общий `readme-exists` baseline — копировать
+команды не нужно, Node/Vite profile обнаружится автоматически.
 
 ## Node/Vite profile (auto-detect)
 
@@ -54,7 +55,9 @@ build тот же trusted browser запускается против опубл
 
 Есть второй режим — `verify-ref` (`--skip-patch`): он проверяет уже запушенный
 коммит без патча. Его использует авто-revert: у revert PR нет artifact, но
-branch protection всё равно требует `external/verify`. Запуск вручную:
+branch protection всё равно требует `external/verify`. Путь подтверждён вживую
+2026-12-04: revert PR `harness-sandbox#14` получил `external/verify=success`
+(run `47321590439`) до merge, после чего откат смержен. Запуск вручную:
 
 ```bash
 python scripts/verify.py --artifact-dir artifact --checks checks.yml \
@@ -94,3 +97,11 @@ Policies лежат здесь, а не в core — поэтому провер�
 
 Branch protection для `harness-verify` применяется автоматически через
 `manage / settings` (новые репо организации подхватываются по cron за 30 минут).
+
+## Локальная проверка
+
+```bash
+pip install -r requirements.txt
+python -m unittest discover -s tests -v
+python -m py_compile scripts/*.py
+```
