@@ -7,7 +7,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 function args() {
-  const result = { workdir: "", basePath: "", liveUrl: "", htmlFile: "" };
+  const result = { workdir: "", basePath: "", liveUrl: "", htmlFile: "", renderTimeout: 20000 };
   for (let i = 2; i < process.argv.length; i += 2) {
     const key = process.argv[i];
     const value = process.argv[i + 1];
@@ -15,6 +15,7 @@ function args() {
     if (key === "--base-path") result.basePath = value;
     if (key === "--live-url") result.liveUrl = value;
     if (key === "--html-file") result.htmlFile = value;
+    if (key === "--render-timeout") result.renderTimeout = Number(value) || 20000;
   }
   if (result.htmlFile) return result;
   if (!result.liveUrl && (!result.workdir || !result.basePath)) {
@@ -80,6 +81,49 @@ async function checkHtmlAssets(baseUrl) {
   }
 }
 
+// Универсальные «страница действительно отрисовалась» признаки. Интерактив
+// (input/button) — только один из вариантов: чат-приложение было частным
+// случаем, а smoke-профиль переиспользуется всеми Vite targets.
+const PERCEIVABLE = [
+  "canvas", "img", "svg", "video",
+  "textarea", "input", "button", "select",
+  "[role='button']", "[contenteditable='true']",
+].join(", ");
+
+function isLoadingPlaceholder(text) {
+  const normalized = String(text || "").trim();
+  if (!normalized) return false;
+  // Исторический маркер sandbox-чата.
+  if (/loading\s+(?:ai\s+)?chat/i.test(normalized)) return true;
+  // Застрявший на «Loading…» экран: весь видимый текст — заглушка.
+  return /^(?:loading|загрузка)(?:\s+(?:ai\s+)?chat)?[\s.…!]*$/i.test(normalized);
+}
+
+async function waitForRendered(page, timeoutMs) {
+  try {
+    await page.waitForFunction(
+      (selector) => {
+        if ((document.body && document.body.innerText || "").trim()) return true;
+        return Array.from(document.querySelectorAll(selector)).some((element) => {
+          const style = getComputedStyle(element);
+          const rect = element.getBoundingClientRect();
+          return style.display !== "none"
+            && style.visibility !== "hidden"
+            && Number(style.opacity) !== 0
+            && rect.width > 0
+            && rect.height > 0;
+        });
+      },
+      PERCEIVABLE,
+      { timeout: timeoutMs },
+    );
+  } catch (error) {
+    throw new Error(
+      `app rendered no perceivable content in ${timeoutMs}ms (blank page?): ${error.message}`,
+    );
+  }
+}
+
 async function browserSmoke(baseUrl, outputPrefix) {
   const options = args();
   const { chromium } = require(path.join(options.workdir, "node_modules", "@playwright", "test"));
@@ -98,11 +142,10 @@ async function browserSmoke(baseUrl, outputPrefix) {
   });
   try {
     await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
-    await page.locator("textarea, input, button, [role='button']").first().waitFor({ state: "visible", timeout: 20000 });
-    const rootText = (await page.locator("#root").innerText().catch(() => "")).trim();
-    if (!rootText) throw new Error("#root is empty after browser startup");
-    if (/loading\s+(?:ai\s+)?chat/i.test(rootText)) {
-      throw new Error(`Loading placeholder remained after browser startup: ${rootText.slice(0, 200)}`);
+    await waitForRendered(page, options.renderTimeout);
+    const bodyText = (await page.locator("body").innerText().catch(() => "")).trim();
+    if (isLoadingPlaceholder(bodyText)) {
+      throw new Error(`Loading placeholder remained after browser startup: ${bodyText.slice(0, 200)}`);
     }
     await page.screenshot({ path: path.join(artifactsDir(), `${outputPrefix}.png`), fullPage: true });
     const failed = Object.values(diagnostics).some((items) => items.length);
@@ -151,7 +194,11 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error.stack || String(error));
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error.stack || String(error));
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { isLoadingPlaceholder, validateHtml, waitForRendered };

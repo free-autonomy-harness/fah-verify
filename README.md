@@ -32,7 +32,9 @@ clone **`base_sha` из `meta.json`** (не к head PR — там патч уж�
 Профиль fail-closed: отсутствие lockfile, обязательных scripts или
 `@playwright/test` является ошибкой, а не silently skipped check. Browser проверяет,
 что production HTML не содержит `/src/main.tsx`, built JS/CSS отдаются с правильным
-MIME, `#root` не остаётся пустым/Loading, а console/page/network errors отсутствуют.
+MIME, страница отрисовала воспринимаемый контент (текст, медиа, canvas или
+интерактив — не только чат-контролы), не застряла на `Loading…`, а
+console/page/network errors отсутствуют.
 Скриншот и JSON diagnostics загружаются artifact-ом `browser-diagnostics-<sha>`.
 Таким образом onboarding нового Vite target не требует отдельных shell-команд.
 
