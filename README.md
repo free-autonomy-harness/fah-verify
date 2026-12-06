@@ -100,6 +100,43 @@ Policies лежат здесь, а не в core — поэтому провер�
 Branch protection для `harness-verify` применяется автоматически через
 `manage / settings` (новые репо организации подхватываются по cron за 30 минут).
 
+## Независимый LLM-ревьюер meta-edit (P-H2.7b)
+
+`verify / meta-review` — вторая пара глаз для правок базового харнеса. Мета-редактор
+(`core / harness-edit`) создаёт PR в `harness-work` с label `harness:meta-edit`,
+но **не merge'ит** его: merge живёт в `manage-settings` (P-H2.7c) и требует
+успешного вердикта этого ревьюера.
+
+Ревьюер:
+
+1. читает diff PR и тело PR (id урока-источника);
+2. читает урок из versioned snapshot `memory/published.json` целевого репозитория;
+3. спрашивает LLM по NVIDIA-маршруту (`https://integrate.api.nvidia.com/v1/chat/completions`,
+   модель по умолчанию `moonshotai/kimi-k3.1-pro`, переопределяется repo variable `REVIEW_MODEL`);
+4. публикует check run `meta-review` на head SHA PR: `success` (approve) или `failure` (reject).
+
+Fail-closed:
+
+- нет секрета `REVIEW_API_KEY` → conclusion `failure` + комментарий «reviewer unavailable»;
+  approve без ключа невозможен;
+- непарсимый/пустой ответ LLM → `failure`;
+- любой сбой (нет label, PR не из allow-list, урок не найден, diff пуст) → `failure` с причиной;
+- если скрипт не успел опубликовать check run, workflow ставит `failure` сам (fallback-шаг).
+
+Триггеры: `repository_dispatch` (`meta-review`, payload `repo`/`pr`/`head_sha`),
+`pull_request` с label `harness:meta-edit` (для PR в этом же репозитории),
+`workflow_dispatch` (ручной прогон).
+
+Настройка (один раз):
+
+1. секрет `REVIEW_API_KEY` в `harness-verify` (org- или repo-level) — отдельный
+   ключ ревьюера, ключ агента не переиспользуется;
+2. App `free-autonomy-harness-bot` должен быть установлен на репозиторий с
+   meta-edit PR и иметь `Checks: write` + `Issues: write` + `Contents: read`.
+
+Промпт ревьюера: `review/meta_review_prompt.md`; код: `scripts/meta_review.py`;
+тесты: `tests/test_meta_review.py`.
+
 ## Локальная проверка
 
 ```bash

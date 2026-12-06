@@ -1,0 +1,212 @@
+name: verify / meta-review
+
+# P-H2.7b: независимый LLM-ревьюер meta-edit PR.
+#
+# Репозиторий harness-verify недоступен ворку агента: ревьюер читает diff PR
+# harness-work и урок-источник (memory/published.json), спрашивает LLM по
+# NVIDIA-маршруту и публикует check run `meta-review` на head SHA.
+#
+# Fail-closed: нет REVIEW_API_KEY → conclusion failure + комментарий
+# «reviewer unavailable»; approve без ключа невозможен. Доверенный merger
+# (manage-settings/scripts/harness_edit_merge.py) требует, чтобы check run
+# `meta-review` на head SHA был success.
+#
+# Триггеры:
+#   * repository_dispatch `meta-review` — основной путь для PR из другого
+#     репозитория (payload: repo, pr, head_sha); событие `pull_request` не
+#     срабатывает в чужом репо, поэтому нужен явный dispatch;
+#   * pull_request [labeled] — PR в этом же репозитории с label
+#     `harness:meta-edit` (label добавляет мета-редактор);
+#   * workflow_dispatch — ручной прогон (approve/reject smoke).
+on:
+  pull_request:
+    types: [labeled]
+  repository_dispatch:
+    types: [meta-review]
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "owner/name репозитория с PR (например free-autonomy-harness/harness-work)"
+        required: false
+        type: string
+        default: "free-autonomy-harness/harness-work"
+      pr:
+        description: "номер PR мета-редактора"
+        required: true
+        type: string
+      head_sha:
+        description: "head SHA PR (необязательно; сверяется с фактическим)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: meta-review-${{ github.event.pull_request.number || github.event.client_payload.pr || inputs.pr || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    # 1) pull_request: только label harness:meta-edit и только PR из того же
+    #    репозитория (форк не получает секреты, но и ревью не проходит).
+    # 2) repository_dispatch/workflow_dispatch: без label-фильтра.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.label.name == 'harness:meta-edit' &&
+       github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve PR coordinates
+        id: pr
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_REPO: ${{ github.event.client_payload.repo || github.event.client_payload.work_repo }}
+          DISPATCH_PR: ${{ github.event.client_payload.pr || github.event.client_payload.pr_number }}
+          DISPATCH_SHA: ${{ github.event.client_payload.head_sha || github.event.client_payload.sha }}
+          MANUAL_REPO: ${{ inputs.repo }}
+          MANUAL_PR: ${{ inputs.pr }}
+          MANUAL_SHA: ${{ inputs.head_sha }}
+          PR_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          case "$EVENT_NAME" in
+            repository_dispatch)
+              repo="$DISPATCH_REPO"
+              pr="$DISPATCH_PR"
+              sha="$DISPATCH_SHA"
+              ;;
+            workflow_dispatch)
+              repo="$MANUAL_REPO"
+              pr="$MANUAL_PR"
+              sha="$MANUAL_SHA"
+              ;;
+            *)
+              # Репозиторий самого PR (не текущий checkout): ревьюер читает
+              # чужой PR и ставит check run ему.
+              repo="$PR_REPO"
+              pr="$PR_NUMBER"
+              sha="$PR_SHA"
+              ;;
+          esac
+          if [ -z "$repo" ]; then
+            repo="free-autonomy-harness/harness-work"
+          fi
+          case "$repo" in
+            */*) ;;
+            *) echo "repo must be owner/name, got $repo" >&2; exit 1 ;;
+          esac
+          if [ -z "$pr" ]; then
+            echo "PR number is missing in the event payload" >&2
+            exit 1
+          fi
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "name=${repo##*/}" >> "$GITHUB_OUTPUT"
+
+      # Доверенный App-токен на репозиторий PR: чтение PR/файлов + check runs
+      # и комментарии. Права узкие: contents read, checks write, issues write.
+      - name: Work App token
+        id: work
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.pr.outputs.name }}
+          permission-contents: read
+          permission-checks: write
+          permission-issues: write
+
+      - name: Review meta-edit PR
+        id: review
+        env:
+          GH_TOKEN: ${{ steps.work.outputs.token }}
+          # Отдельный секрет ревьюера: ключ агента не должен попадать сюда.
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'moonshotai/kimi-k3.1-pro' }}
+          REPO: ${{ steps.pr.outputs.repo }}
+          PR: ${{ steps.pr.outputs.pr }}
+          HEAD_SHA: ${{ steps.pr.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          args=(
+            --repo "$REPO"
+            --pr "$PR"
+            --run-url "$RUN_URL"
+            --out meta-review-result.json
+          )
+          if [ -n "$HEAD_SHA" ]; then
+            args+=(--head-sha "$HEAD_SHA")
+          fi
+          python scripts/meta_review.py "${args[@]}"
+
+      # Страховка: если скрипт не успел опубликовать check run (не стартовал,
+      # упал на import/интерпретаторе) — публикуем failure сами. Без ключа
+      # approve невозможен в любом случае.
+      - name: Fallback failure check run
+        if: always() && steps.review.outputs.check_posted != 'true'
+        env:
+          GH_TOKEN: ${{ steps.work.outputs.token }}
+          REPO: ${{ steps.pr.outputs.repo }}
+          PR: ${{ steps.pr.outputs.pr }}
+          HEAD_SHA: ${{ steps.pr.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$HEAD_SHA" ]; then
+            echo "::warning::meta-review: no head SHA, fallback check run skipped"
+            exit 0
+          fi
+          python scripts/meta_review.py \
+            --post-failure \
+            --repo "$REPO" \
+            --pr "$PR" \
+            --head-sha "$HEAD_SHA" \
+            --run-url "$RUN_URL" \
+            --reason "reviewer unavailable: meta-review did not complete" \
+            --out meta-review-fallback.json
+
+      - name: Job summary
+        if: always()
+        env:
+          REPO: ${{ steps.pr.outputs.repo }}
+          PR: ${{ steps.pr.outputs.pr }}
+        run: |
+          {
+            echo "## verify / meta-review"
+            echo "- PR: \`$REPO#$PR\`"
+            for report in meta-review-result.json meta-review-fallback.json; do
+              if [ -f "$report" ]; then
+                python3 - "$report" <<'PY'
+          import json
+          import sys
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"- verdict: `{r.get('verdict')}`")
+          print(f"- conclusion: `{r.get('conclusion')}`")
+          for reason in (r.get("reasons") or []):
+              print(f"  - {reason}")
+          PY
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload meta-review report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meta-review-result
+          path: meta-review-result.json
+          if-no-files-found: ignore
+          retention-days: 30

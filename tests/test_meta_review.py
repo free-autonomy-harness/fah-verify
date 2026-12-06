@@ -1,0 +1,426 @@
+"""P-H2.7b: тесты независимого LLM-ревьюера meta-edit PR (harness-verify).
+
+Главные инварианты:
+- approve возможен ТОЛЬКО при реальном вердикте LLM по NVIDIA-маршруту;
+- без `REVIEW_API_KEY` ревьюер fail-closed: conclusion failure + комментарий
+  «reviewer unavailable»;
+- check run `meta-review` публикуется на head SHA именно того PR, который
+  ревьюился (merger проверяет check run на head SHA).
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import meta_review  # noqa: E402
+
+HEAD_SHA = "a" * 40
+BASE_SHA = "b" * 40
+REPO = "free-autonomy-harness/harness-work"
+
+SNAPSHOT = {
+    "version": "test",
+    "lessons": [
+        {
+            "id": "lesson-1",
+            "symptom": "агент забыл проверять base path",
+            "cause": "base path не был в prompt",
+            "action": "добавить в prompt проверку base path",
+            "source_run": "run-1",
+        }
+    ],
+}
+
+PR_BODY = "\n".join(
+    [
+        "## Мета-редактор харнеса (P-H2.2)",
+        "",
+        "- Lesson id: `lesson-1`",
+        "- source_run: `run-1`",
+        "- Component: `prompt` (`work/scripts/prompt.md`)",
+    ]
+)
+
+
+def make_pr(**overrides: object) -> dict:
+    pr = {
+        "number": 7,
+        "state": "open",
+        "merged": False,
+        "title": "harness: meta-edit prompt from lesson lesson-1",
+        "body": PR_BODY,
+        "labels": [{"name": "harness:meta-edit"}],
+        "head": {"sha": HEAD_SHA, "ref": "harness/meta-edit/20260101-lesson-1-prompt"},
+        "base": {"sha": BASE_SHA, "ref": "main"},
+    }
+    pr.update(overrides)
+    return pr
+
+
+class FakeGH:
+    """Подмена GitHub-клиента ревьюера."""
+
+    def __init__(
+        self,
+        *,
+        pr: dict | None = None,
+        files: list[str] | None = None,
+        diff: str = "--- a/scripts/prompt.md\n+++ b/scripts/prompt.md\n@@\n+rule\n",
+        snapshot: dict | None = None,
+        comment_error: Exception | None = None,
+    ) -> None:
+        self.pr = pr if pr is not None else make_pr()
+        self.files = files if files is not None else ["scripts/prompt.md"]
+        self.diff = diff
+        self.snapshot = snapshot if snapshot is not None else SNAPSHOT
+        self.comment_error = comment_error
+        self.check_runs: list[dict] = []
+        self.comments: list[str] = []
+
+    def get_pull(self, repo: str, number: int) -> dict:
+        return self.pr
+
+    def get_pull_files(self, repo: str, number: int) -> list[dict]:
+        return [{"filename": name} for name in self.files]
+
+    def get_pull_diff(self, repo: str, number: int) -> str:
+        return self.diff
+
+    def get_file_text(self, repo: str, path: str, ref: str) -> str:
+        return json.dumps(self.snapshot)
+
+    def create_check_run(
+        self,
+        repo: str,
+        head_sha: str,
+        *,
+        conclusion: str,
+        title: str,
+        summary: str,
+        details_url: str = "",
+    ) -> dict:
+        self.check_runs.append(
+            {
+                "repo": repo,
+                "head_sha": head_sha,
+                "conclusion": conclusion,
+                "title": title,
+                "summary": summary,
+            }
+        )
+        return {}
+
+    def comment(self, repo: str, number: int, body: str) -> None:
+        if self.comment_error is not None:
+            raise self.comment_error
+        self.comments.append(body)
+
+
+class VerdictParseTest(unittest.TestCase):
+    def test_parses_plain_json(self) -> None:
+        verdict, reasons = meta_review.parse_verdict(
+            '{"verdict": "approve", "reasons": ["ок"]}'
+        )
+        self.assertEqual(verdict, "approve")
+        self.assertEqual(reasons, ["ок"])
+
+    def test_parses_fenced_json(self) -> None:
+        verdict, reasons = meta_review.parse_verdict(
+            '```json\n{"verdict": "reject", "reasons": ["нет"]}\n```'
+        )
+        self.assertEqual(verdict, "reject")
+        self.assertEqual(reasons, ["нет"])
+
+    def test_rejects_unknown_verdict(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.parse_verdict('{"verdict": "maybe", "reasons": ["x"]}')
+
+    def test_rejects_garbage(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.parse_verdict("всё хорошо, approve")
+
+    def test_rejects_missing_reasons(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.parse_verdict('{"verdict": "approve", "reasons": []}')
+
+
+class GuardTest(unittest.TestCase):
+    def test_allow_list_accepts_single_component(self) -> None:
+        self.assertEqual(
+            meta_review.check_allow_list(["scripts/prompt.md"]), "scripts/prompt.md"
+        )
+
+    def test_allow_list_accepts_work_prefixed_path(self) -> None:
+        self.assertEqual(
+            meta_review.check_allow_list(["work/memory/playbook.md"]),
+            "memory/playbook.md",
+        )
+
+    def test_allow_list_rejects_multi_file(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.check_allow_list(["scripts/prompt.md", "memory/playbook.md"])
+
+    def test_allow_list_rejects_foreign_file(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.check_allow_list(["scripts/model_chain.json"])
+
+    def test_lesson_id_from_pr_body(self) -> None:
+        self.assertEqual(meta_review.parse_lesson_id(PR_BODY), "lesson-1")
+
+    def test_lesson_id_absent(self) -> None:
+        self.assertIsNone(meta_review.parse_lesson_id("ничего полезного"))
+
+
+class ReviewFlowTest(unittest.TestCase):
+    def _llm(self, verdict: str, reason: str = "ок"):
+        calls: list[dict] = []
+
+        def fake_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append({"api_key": api_key, "prompt": prompt, "model": model})
+            return json.dumps({"verdict": verdict, "reasons": [reason]})
+
+        return fake_llm, calls
+
+    def test_approve_creates_success_check_run(self) -> None:
+        gh = FakeGH()
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            head_sha_hint=HEAD_SHA,
+            review_api_key="secret",
+            model="moonshotai/kimi-k3.1-pro",
+            llm=llm,
+        )
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertTrue(result["check_posted"])
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "success")
+        self.assertIn("approve", gh.check_runs[0]["title"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["api_key"], "secret")
+        self.assertIn("lesson-1", calls[0]["prompt"])
+        self.assertIn("+rule", calls[0]["prompt"])
+        self.assertTrue(gh.comments)
+        self.assertIn("approve", gh.comments[0])
+
+    def test_reject_creates_failure_check_run(self) -> None:
+        gh = FakeGH()
+        llm, _ = self._llm("reject", "правило противоречит уроку")
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            llm=llm,
+        )
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("противоречит уроку", gh.comments[0])
+
+    def test_check_run_uses_pr_head_sha(self) -> None:
+        gh = FakeGH()
+        llm, _ = self._llm("approve")
+        meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            head_sha_hint=HEAD_SHA,
+            review_api_key="secret",
+            llm=llm,
+        )
+        self.assertEqual(gh.check_runs[0]["head_sha"], HEAD_SHA)
+        self.assertNotEqual(gh.check_runs[0]["head_sha"], BASE_SHA)
+
+    def test_head_sha_mismatch_is_rejected(self) -> None:
+        gh = FakeGH()
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            head_sha_hint="c" * 40,
+            review_api_key="secret",
+            llm=llm,
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(result["verdict"], "reject")
+        # Check run ставится на актуальный head PR, а не на устаревший event.
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["head_sha"], HEAD_SHA)
+
+    def test_fail_closed_without_api_key(self) -> None:
+        gh = FakeGH()
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="",
+            llm=llm,
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("reviewer unavailable", gh.check_runs[0]["title"])
+        self.assertIn("reviewer unavailable", gh.comments[0])
+
+    def test_unparsable_answer_is_failure(self) -> None:
+        gh = FakeGH()
+
+        def broken_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            return "точно approve, доверься мне"
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            llm=broken_llm,
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+
+    def test_missing_label_is_failure(self) -> None:
+        gh = FakeGH(pr=make_pr(labels=[]))
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            llm=llm,
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("harness:meta-edit", gh.comments[0])
+
+    def test_non_allowlist_file_is_failure(self) -> None:
+        gh = FakeGH(files=["scripts/model_chain.json"])
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            llm=llm,
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+
+    def test_unknown_lesson_is_failure(self) -> None:
+        gh = FakeGH(snapshot={"lessons": [{"id": "other"}]})
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            llm=llm,
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+
+    def test_closed_pr_is_failure(self) -> None:
+        gh = FakeGH(pr=make_pr(state="closed"))
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            llm=llm,
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(result["conclusion"], "failure")
+
+
+class MainTest(unittest.TestCase):
+    def _run(self, gh: FakeGH, argv: list[str], env: dict[str, str]) -> tuple[int, dict]:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = str(Path(tmp) / "result.json")
+            argv = argv + ["--out", out]
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                meta_review, "GitHub", lambda token: gh
+            ), redirect_stdout(io.StringIO()):
+                rc = meta_review.main(argv)
+            data = json.loads(Path(out).read_text(encoding="utf-8"))
+        return rc, data
+
+    def test_main_without_key_fails_closed(self) -> None:
+        gh = FakeGH()
+        rc, data = self._run(
+            gh,
+            ["--repo", REPO, "--pr", "7", "--head-sha", HEAD_SHA],
+            {"GH_TOKEN": "t", "REVIEW_API_KEY": ""},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["conclusion"], "failure")
+        self.assertEqual(data["verdict"], "unavailable")
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["head_sha"], HEAD_SHA)
+        self.assertIn("reviewer unavailable", gh.comments[0])
+
+    def test_main_posts_failure_check_run_on_error(self) -> None:
+        gh = FakeGH()
+        gh.get_pull = lambda repo, number: (_ for _ in ()).throw(
+            meta_review.GitHubError(404, "not found", "/pulls/7")
+        )
+        rc, data = self._run(
+            gh,
+            ["--repo", REPO, "--pr", "7", "--head-sha", HEAD_SHA],
+            {"GH_TOKEN": "t", "REVIEW_API_KEY": "secret"},
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(data["conclusion"], "failure")
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["head_sha"], HEAD_SHA)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+
+    def test_main_post_failure_mode(self) -> None:
+        gh = FakeGH()
+        rc, data = self._run(
+            gh,
+            [
+                "--repo",
+                REPO,
+                "--pr",
+                "7",
+                "--head-sha",
+                HEAD_SHA,
+                "--post-failure",
+                "--reason",
+                "reviewer unavailable: workflow crashed",
+            ],
+            {"GH_TOKEN": "t"},
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(data["check_posted"])
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("reviewer unavailable", gh.comments[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
