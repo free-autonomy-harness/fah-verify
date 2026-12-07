@@ -160,11 +160,34 @@ class GuardTest(unittest.TestCase):
             meta_review.check_allow_list(["scripts/prompt.md"]), "scripts/prompt.md"
         )
 
-    def test_allow_list_accepts_work_prefixed_path(self) -> None:
-        self.assertEqual(
-            meta_review.check_allow_list(["work/memory/playbook.md"]),
-            "memory/playbook.md",
-        )
+    # B-02: только literal exact paths, нормализация запрещена.
+    def test_allow_list_rejects_work_prefixed_path(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.check_allow_list(["work/memory/playbook.md"])
+
+    def test_allow_list_rejects_backslash_path(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.check_allow_list(["scripts\\prompt.md"])
+
+    def test_allow_list_rejects_whitespace_padded_path(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.check_allow_list(["scripts/prompt.md "])
+
+    def test_allow_list_rejects_dot_slash_prefix(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.check_allow_list(["./scripts/prompt.md"])
+
+    def test_allow_list_rejects_double_slash_path(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.check_allow_list(["scripts//prompt.md"])
+
+    def test_allow_list_rejects_two_files_aliasing_to_one_name(self) -> None:
+        # Два РЕАЛЬНЫХ файла, которые старая нормализация сводила к одному
+        # allow-list пути, — reject (path-alias bypass закрыт).
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.check_allow_list(
+                ["scripts/prompt.md", "work/scripts/prompt.md"]
+            )
 
     def test_allow_list_rejects_multi_file(self) -> None:
         with self.assertRaises(meta_review.ReviewError):

@@ -16,7 +16,9 @@ Fail-closed по всем фронтам:
 - вердикт LLM — единственный путь к ``success``.
 
 Контракт с доверенным merger'ом (``manage-settings``): merger требует, чтобы
-check run ``meta-review`` на том же head SHA был ``success``.
+check run ``meta-review`` на том же head SHA был ``success`` и создан строго
+App'ом ревьюера (merger аутентифицирует вердикт по App id), поэтому
+``meta-review`` на новом head после rebase нужно ставить заново.
 """
 from __future__ import annotations
 
@@ -40,11 +42,11 @@ DEFAULT_MODEL = "moonshotai/kimi-k3.1-pro"
 CHECK_RUN_NAME = "meta-review"
 PR_LABEL = "harness:meta-edit"
 
-# Allow-list P-H2.5: пути компонентов в checkout work-репозитория (без
-# префикса ``work/``). Нормализация снимает префикс ``work/``, потому что
-# GitHub в PR показывает пути относительно корня репозитория.
+# Allow-list P-H2.5: только literal exact paths относительно корня
+# target-репозитория (именно так их отдаёт GitHub PR files API). Никакой
+# нормализации/алиасов — иначе два разных файла сводятся к одному имени
+# allow-list'а (path-alias bypass).
 ALLOWED_FILES = frozenset({"scripts/prompt.md", "memory/playbook.md"})
-WORK_PREFIX = "work/"
 
 MAX_DIFF_CHARS = 60_000
 MAX_LESSON_CHARS = 16_000
@@ -203,38 +205,38 @@ class GitHub:
 
 # --------------------------------------------------------------------- guards
 def normalize_repo_path(raw: str) -> str:
-    """Привести путь файла к канону work-репозитория.
+    """Валидировать literal path без какой-либо нормализации.
 
-    GitHub отдаёт пути относительно корня репозитория (``scripts/prompt.md``),
-    а allow-list в core записан в workspace-каноне (``work/scripts/prompt.md``).
-    Нормализация снимает префикс ``work/`` и отсекает traversal.
+    GitHub отдаёт пути относительно корня репозитория; разрешены только
+    аккуратные относительные пути, совпадающие с allow-list'ом символ в
+    символ. Backslash, whitespace, ``./``, ``//`` и прочие алиасы — reject
+    (fail-closed), а не «приведение к канону».
     """
-    path = str(raw or "").strip().replace("\\", "/")
-    while path.startswith("./"):
-        path = path[2:]
-    if path.startswith("/"):
+    path = str(raw or "")
+    if path != path.strip():
         raise ReviewError(f"unsafe file path {raw!r}")
-    parts = [part for part in path.split("/") if part]
-    if not parts or any(part in (".", "..") for part in parts):
+    if "\\" in path or path.startswith("/") or path.startswith("./"):
         raise ReviewError(f"unsafe file path {raw!r}")
-    canonical = "/".join(parts)
-    if canonical.startswith(WORK_PREFIX):
-        canonical = canonical[len(WORK_PREFIX) :]
-    return canonical
+    parts = path.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ReviewError(f"unsafe file path {raw!r}")
+    return path
 
 
 def check_allow_list(files: list[str]) -> str:
-    """Fail-closed: ровно один файл из allow-list мета-редактора."""
-    normalized = [normalize_repo_path(name) for name in files]
-    if not normalized:
+    """Fail-closed: ровно один RAW файл из allow-list мета-редактора.
+
+    Без дедупликации нормализованных имён: два разных реальных файла — это
+    два файла, даже если их «нормализованные» имена совпали бы.
+    """
+    if not files:
         raise ReviewError("PR has no changed files")
-    unique = list(dict.fromkeys(normalized))
-    if len(unique) != 1:
+    if len(files) != 1:
         raise ReviewError(
             "meta-edit must change exactly one file; PR changes "
-            + ", ".join(unique)
+            + ", ".join(files)
         )
-    target = unique[0]
+    target = normalize_repo_path(files[0])
     if target not in ALLOWED_FILES:
         raise ReviewError(
             f"path {target!r} is outside the meta-edit allow-list "
