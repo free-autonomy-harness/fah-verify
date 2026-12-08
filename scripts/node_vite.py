@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Автообнаружение стандартного Node/Vite verification profile."""
+"""Набор проверок Node/Vite-приложения (профиль `node-app`).
+
+Модуль исторический: профиль назывался `node-vite`. Словарь профилей и
+auto-detect живут в `scripts/profiles.py`, здесь — сами команды приложения.
+"""
 from __future__ import annotations
 
 import json
@@ -47,22 +51,22 @@ def discover_checks(workdir: Path, target_repo: str) -> list[dict[str, Any]]:
     if package is None:
         return []
     if not (workdir / "package-lock.json").exists():
-        raise RuntimeError("node-vite profile requires package-lock.json for npm ci")
+        raise RuntimeError("node-app profile requires package-lock.json for npm ci")
     scripts = package.get("scripts") or {}
     if not isinstance(scripts, dict):
         raise RuntimeError("package.json scripts must be an object")
     missing = [name for name in REQUIRED_SCRIPTS if not str(scripts.get(name) or "").strip()]
     if missing:
-        raise RuntimeError("node-vite profile requires npm scripts: " + ", ".join(missing))
+        raise RuntimeError("node-app profile requires npm scripts: " + ", ".join(missing))
     test_script = "test:coverage" if scripts.get("test:coverage") else "test"
     if not scripts.get(test_script):
-        raise RuntimeError("node-vite profile requires npm script test:coverage or test")
+        raise RuntimeError("node-app profile requires npm script test:coverage or test")
     dependencies = {
         **(package.get("dependencies") or {}),
         **(package.get("devDependencies") or {}),
     }
     if "@playwright/test" not in dependencies:
-        raise RuntimeError("node-vite profile requires @playwright/test for independent browser smoke")
+        raise RuntimeError("node-app profile requires @playwright/test for independent browser smoke")
 
     repo_name = target_repo.rstrip("/").rsplit("/", 1)[-1]
     smoke = Path(__file__).with_name("node_vite_smoke.cjs")

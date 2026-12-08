@@ -36,6 +36,11 @@ on:
         required: false
         type: string
         default: ""
+      profile:
+        description: optional profile override (static-site | node-app)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -52,6 +57,7 @@ jobs:
       RUN_ID: ${{ github.event.client_payload.run_id || inputs.run_id }}
       HEAD_SHA: ${{ github.event.client_payload.head_sha || inputs.head_sha }}
       LIVE_URL: ${{ github.event.client_payload.live_url || inputs.live_url }}
+      PROFILE: ${{ github.event.client_payload.profile || inputs.profile }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -129,6 +135,7 @@ jobs:
           EXTRA_ARGS=()
           if [ "$MODE" = "ref" ]; then EXTRA_ARGS+=(--skip-patch); fi
           if [ -n "$LIVE_URL" ]; then EXTRA_ARGS+=(--live-url "$LIVE_URL"); fi
+          if [ -n "$PROFILE" ]; then EXTRA_ARGS+=(--profile "$PROFILE"); fi
           python scripts/verify.py \
             --artifact-dir artifact \
             --checks checks.yml \

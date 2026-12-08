@@ -1,5 +1,13 @@
 version: 1
 # Проверки external/verify. Не зависят от core/targets/*.yml.
+#
+# profiles: явный профиль target'а. Без записи профиль определяется по
+# содержимому checkout'а (node-app — package.json с зависимостями или
+# vite-конфигом; иначе static-site). Неизвестное имя профиля — ошибка.
+profiles:
+  sandbox: node-app
+  lab: node-app
+  fain: static-site
 targets:
   sandbox:
     - name: readme-exists

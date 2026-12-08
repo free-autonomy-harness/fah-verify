@@ -17,7 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.node_vite import discover_checks, live_browser_check  # noqa: E402
+from scripts.node_vite import live_browser_check  # noqa: E402
+from scripts.profiles import (  # noqa: E402
+    STATIC_SITE,
+    detect_profile,
+    normalize_profile,
+    profile_checks,
+    static_live_check,
+)
 
 
 def run(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -37,11 +44,30 @@ def load_checks(path: Path, target: str) -> list[dict[str, Any]]:
     checks = (data.get("targets") or {}).get(target)
     if checks is None:
         # Новый target подключается без копирования policy: общий baseline,
-        # а Node/Vite profile обнаруживается позже по содержимому checkout.
+        # а профиль (static-site/node-app) обнаруживается позже по содержимому
+        # checkout.
         return [{"name": "readme-exists", "run": "test -s README.md", "timeout_seconds": 60}]
     if not isinstance(checks, list):
         raise RuntimeError(f"checks for target {target!r} must be a list")
     return checks
+
+
+def load_profile(path: Path, target: str) -> str:
+    """Явный профиль target'а из checks.yml (секция `profiles`).
+
+    Пустая строка — профиль не объявлен, verifier определит его по checkout'у.
+    Неизвестное имя профиля — ошибка (fail-closed), а не «всё зелёное».
+    """
+    import yaml
+
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    profiles = data.get("profiles") or {}
+    if not isinstance(profiles, dict):
+        raise RuntimeError("checks.yml: profiles must be a mapping of target -> profile")
+    value = profiles.get(target)
+    if value is None:
+        return ""
+    return str(value).strip()
 
 
 def git_with_token(repo: Path, token: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -82,6 +108,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head-sha", required=True)
     parser.add_argument("--token", default=os.environ.get("TARGET_TOKEN", ""))
     parser.add_argument("--run-url", default="")
+    parser.add_argument(
+        "--profile",
+        default="",
+        help=(
+            "явный профиль target'а: static-site или node-app "
+            "(перекрывает checks.yml и auto-detect)"
+        ),
+    )
     parser.add_argument("--live-url", default="", help="дополнительный trusted browser smoke после deployment")
     parser.add_argument(
         "--skip-patch",
@@ -93,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     ok = False
     error = ""
     results: list[dict[str, Any]] = []
+    profile = ""
     # Report needs a base sha even when meta.json parsing fails early.
     base_sha = args.head_sha
 
@@ -165,15 +200,22 @@ def main(argv: list[str] | None = None) -> int:
             if applied.returncode != 0:
                 raise RuntimeError(f"patch does not apply: {applied.stderr[-2000:]}")
 
-        # Node/Vite profile подключается автоматически по содержимому target,
-        # после старых static checks и до выполнения любой команды.
-        checks.extend(discover_checks(work, args.target_repo))
+        # Профиль target'а: явный --profile > профиль из checks.yml > auto-detect
+        # по содержимому checkout'а. Неизвестное имя — ошибка (fail-closed).
+        declared = args.profile.strip() or load_profile(Path(args.checks), args.target)
+        profile = normalize_profile(declared) if declared else detect_profile(work)
+        checks.extend(profile_checks(work, args.target_repo, profile, strict=bool(declared)))
         if args.live_url:
             if not args.skip_patch:
                 raise RuntimeError("--live-url requires --skip-patch")
             # Deployment проверяется только после полного build/install, чтобы
             # browser использовал pinned target Playwright, а не глобальный пакет.
-            checks.append(live_browser_check(work, args.target_repo, args.live_url))
+            # У статического сайта node-зависимостей нет: проверяем опубликованную
+            # страницу по HTTP, без браузера.
+            if profile == STATIC_SITE:
+                checks.append(static_live_check(args.live_url))
+            else:
+                checks.append(live_browser_check(work, args.target_repo, args.live_url))
         if not checks:
             raise RuntimeError(f"no verification checks discovered for {args.target_repo}")
 
@@ -233,6 +275,7 @@ def main(argv: list[str] | None = None) -> int:
         report = {
             "ok": ok,
             "target": args.target,
+            "profile": profile,
             "base_sha": base_sha,
             "head_sha": args.head_sha,
             "mode": "ref" if args.skip_patch else "patch",
@@ -245,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
                 "## external / verify",
                 f"- result: {'PASS' if ok else 'FAIL'}",
                 f"- mode: {report['mode']}",
+                f"- profile: {report['profile'] or '—'}",
                 f"- base: `{base_sha[:12]}`",
                 f"- head: `{args.head_sha[:12]}`",
             ]
