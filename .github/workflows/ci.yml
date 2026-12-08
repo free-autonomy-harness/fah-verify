@@ -1,0 +1,32 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # node нужен тестам node_vite (scripts/node_vite_smoke.cjs): в образе
+      # runner'а node есть, но версия фиксируется — прогон воспроизводим.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # `python -m pip`, а не голый `pip`: pip из образа runner'а может быть
+      # привязан к ДРУГОМУ интерпретатору, и зависимости уедут не туда
+      # (тихая поломка тестов при смене образа).
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
