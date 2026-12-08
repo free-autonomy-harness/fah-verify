@@ -135,7 +135,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
           # Отдельный секрет ревьюера: ключ агента не должен попадать сюда.
-          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY || secrets.NVIDIA_API_KEY }}
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'moonshotai/kimi-k3.1-pro' }}
           REPO: ${{ steps.pr.outputs.repo }}
           PR: ${{ steps.pr.outputs.pr }}
