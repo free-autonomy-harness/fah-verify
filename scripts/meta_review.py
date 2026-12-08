@@ -304,7 +304,11 @@ def call_nvidia(
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0,
-        "max_tokens": 2048,
+        # Reasoning-модели (kimi/minimax) расходуют токены на размышление:
+        # при 2048 финальный ответ остаётся пустым (живой факт 2026-12-08,
+        # verdict "unavailable: NVIDIA API returned an empty answer" на обеих
+        # моделях). В run_chain для тех же моделей max_tokens=16384.
+        "max_tokens": 8192,
     }
     req = urllib.request.Request(
         NVIDIA_URL,
@@ -331,6 +335,13 @@ def call_nvidia(
     message = choices[0].get("message") or {}
     content = str(message.get("content") or "").strip()
     if not content:
+        finish = str(choices[0].get("finish_reason") or "")
+        if finish == "length" or message.get("reasoning_content"):
+            raise ReviewError(
+                "NVIDIA API: модель не выдала финальный ответ "
+                f"(finish_reason={finish or 'unknown'}, есть reasoning_content) — "
+                "увеличьте max_tokens или используйте модель без длинного рассуждения"
+            )
         raise ReviewError("NVIDIA API returned an empty answer")
     return content
 

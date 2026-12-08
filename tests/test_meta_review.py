@@ -126,6 +126,48 @@ class FakeGH:
         self.comments.append(body)
 
 
+class NvidiaCallTest(unittest.TestCase):
+    """Регрессия 2026-12-08: у reasoning-моделей пустой content при малом
+    max_tokens; бюджет увеличен, диагностика различает «нет ответа» и
+    «модель не дошла до ответа»."""
+
+    def _response(self, payload: dict) -> object:
+        body = json.dumps(payload).encode("utf-8")
+        response = mock.MagicMock()
+        response.read.return_value = body
+        response.__enter__.return_value = response
+        return response
+
+    def test_max_tokens_budget_and_content(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            captured["payload"] = json.loads(req.data)
+            return self._response({
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+            })
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertEqual(result, "ok")
+        self.assertEqual(captured["payload"]["max_tokens"], 8192)
+
+    def test_empty_content_with_reasoning_is_diagnosed(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            return self._response({
+                "choices": [{
+                    "message": {"content": "", "reasoning_content": "длинные размышления"},
+                    "finish_reason": "length",
+                }]
+            })
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("reasoning", str(ctx.exception))
+        self.assertIn("max_tokens", str(ctx.exception))
+
+
 class VerdictParseTest(unittest.TestCase):
     def test_parses_plain_json(self) -> None:
         verdict, reasons = meta_review.parse_verdict(
