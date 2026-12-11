@@ -87,7 +87,7 @@ def set_status(token: str, repo: str, sha: str, state: str, description: str, ur
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
             "Content-Type": "application/json",
-            "User-Agent": "harness-verify",
+            "User-Agent": "fah-verify",
             "X-GitHub-Api-Version": "2022-11-28",
         },
         method="POST",
@@ -169,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             "RUNNER_TEMP": os.environ.get("RUNNER_TEMP", "/tmp"),
         }
 
-        work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "harness-verify-target"
+        work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "fah-verify-target"
         import shutil
 
         if work.exists():

@@ -24,7 +24,7 @@ def post_failure(token: str, repo: str, sha: str, description: str, url: str) ->
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
             "Content-Type": "application/json",
-            "User-Agent": "harness-verify-fallback",
+            "User-Agent": "fah-verify-fallback",
             "X-GitHub-Api-Version": "2022-11-28",
         },
         method="POST",

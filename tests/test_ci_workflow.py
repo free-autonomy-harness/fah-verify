@@ -1,6 +1,6 @@
-"""Регрессия: harness-verify гоняет тесты на push/PR, а workflow — строгий YAML.
+"""Регрессия: fah-verify гоняет тесты на push/PR, а workflow — строгий YAML.
 
-Дыра P0-пакета CI-оптимизаций: в `harness-verify` не было workflow, который
+Дыра P0-пакета CI-оптимизаций: в `fah-verify` не было workflow, который
 запускает тесты на `push`/`pull_request` — PR в репо не получал прогон от
 самого репо (все workflow были только `workflow_dispatch`/`schedule`).
 

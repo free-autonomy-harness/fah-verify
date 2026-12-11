@@ -1,4 +1,4 @@
-"""P-H2.7b: тесты независимого LLM-ревьюера meta-edit PR (harness-verify).
+"""P-H2.7b: тесты независимого LLM-ревьюера meta-edit PR (fah-verify).
 
 Главные инварианты:
 - approve возможен ТОЛЬКО при реальном вердикте LLM по NVIDIA-маршруту;

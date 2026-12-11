@@ -107,7 +107,7 @@ def live_problems(url: str) -> list[str]:
         return ["live URL must use http(s)"]
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "harness-verify", "Accept": "text/html,*/*"},
+        headers={"User-Agent": "fah-verify", "Accept": "text/html,*/*"},
     )
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
