@@ -66,7 +66,7 @@ def detect_profile(workdir: Path) -> str:
 
     Node-приложение — проект с vite (зависимость `vite` или `vite.config.*`):
     именно такие target'ы гоняют полный node-vite набор. Статический сайт может
-    держать `package.json` ради сборки на чистом node (как `harness-fain`:
+    держать `package.json` ради сборки на чистом node (как `fain`:
     скрипты `node --check`/`node --test`, без deps) — такой репозиторий
     остаётся `static-site`.
     """

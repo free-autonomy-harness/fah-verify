@@ -1,7 +1,7 @@
 """Регрессии разделения профилей verify: static-site против node-app.
 
 Живой баг (владелец, 2026-12-08, план P4.5): один профиль `node-vite` на все
-target'ы — статическому сайту (`harness-fain`) приходилось держать npm-сборку,
+target'ы — статическому сайту (`fain`) приходилось держать npm-сборку,
 хотя node-зависимостей у него нет. Профили разведены: `static-site` (структура
 и ссылки, без `npm ci`) и `node-app` (полный node-vite набор). Неизвестный
 профиль = ошибка, а не «всё зелёное».
@@ -34,7 +34,7 @@ class ProfileSelectionTest(unittest.TestCase):
     def static_site_repo(self, root: Path) -> None:
         """fain-подобный сайт: package.json без зависимостей, сборка на node."""
         (root / "package.json").write_text(json.dumps({
-            "name": "harness-fain",
+            "name": "fain",
             "scripts": {
                 "typecheck": "node --check js/main.js",
                 "test": "node --test test/",
@@ -214,7 +214,7 @@ class StaticSiteChecksTest(unittest.TestCase):
                 "<!DOCTYPE html><html><body>"
                 "<a href=\"https://example.com/x\">x</a>"
                 "<a href=\"mailto:a@b.c\">mail</a>"
-                "<a href=\"/harness-fain/assets/app.js\">app</a>"
+                "<a href=\"/fain/assets/app.js\">app</a>"
                 "<a href=\"#top\">top</a>"
                 "</body></html>"
             )
