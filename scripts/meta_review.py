@@ -24,7 +24,7 @@ Fail-closed по всем фронтам:
 - любой сбой до вердикта → ``failure`` (никаких «мягких» success);
 - вердикт LLM — единственный путь к ``success``.
 
-Контракт с доверенным merger'ом (``manage-settings``): merger требует, чтобы
+Контракт с доверенным merger'ом (``fah-manage-settings``): merger требует, чтобы
 check run ``meta-review`` на том же head SHA был ``success`` и создан строго
 App'ом ревьюера (merger аутентифицирует вердикт по App id), поэтому
 ``meta-review`` на новом head после rebase нужно ставить заново.
