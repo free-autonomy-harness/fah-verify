@@ -162,7 +162,7 @@ class NvidiaCallTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", fake_urlopen):
             result = meta_review.call_nvidia("key", prompt="p", model="m")
         self.assertEqual(result, "ok")
-        self.assertEqual(captured["payload"]["max_tokens"], 8192)
+        self.assertEqual(captured["payload"]["max_tokens"], 16384)
 
     def test_empty_content_with_reasoning_is_diagnosed(self) -> None:
         def fake_urlopen(req: object, timeout: int = 0) -> object:

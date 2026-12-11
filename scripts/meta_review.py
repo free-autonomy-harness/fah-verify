@@ -412,7 +412,9 @@ def call_nvidia(
         # при 2048 финальный ответ остаётся пустым (живой факт 2026-12-08,
         # verdict "unavailable: NVIDIA API returned an empty answer" на обеих
         # моделях). В run_chain для тех же моделей max_tokens=16384.
-        "max_tokens": 8192,
+        # 2026-12-11 (kernel PR#59): и 8192 мало — finish_reason=length при
+        # живом reasoning_content, поэтому держим тот же лимит, что run_chain.
+        "max_tokens": 16384,
     }
     req = urllib.request.Request(
         NVIDIA_URL,
