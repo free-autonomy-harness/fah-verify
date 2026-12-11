@@ -64,7 +64,10 @@ MAX_BODY_CHARS = 4_000
 MAX_REASONS = 5
 MAX_REASON_CHARS = 300
 API_TIMEOUT = 60
-LLM_TIMEOUT = 180
+# Большой kernel diff + reasoning-модель не укладывается в 180 с (живой факт
+# 2026-12-11, PR#59: read timeout и на minimax, и на glm). 10 минут в пределах
+# 20-минутного job; prompt лучше меньше, но обрывать review нельзя.
+LLM_TIMEOUT = 600
 USER_AGENT = "harness-meta-review/1.0"
 
 _LESSON_ID_RE = re.compile(r"Lesson id:\s*`([^`]+)`")
