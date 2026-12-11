@@ -78,12 +78,18 @@ class FakeGH:
         diff: str = "--- a/scripts/prompt.md\n+++ b/scripts/prompt.md\n@@\n+rule\n",
         snapshot: dict | None = None,
         comment_error: Exception | None = None,
+        issues: dict[int, dict] | None = None,
     ) -> None:
         self.pr = pr if pr is not None else make_pr()
         self.files = files if files is not None else ["scripts/prompt.md"]
         self.diff = diff
         self.snapshot = snapshot if snapshot is not None else SNAPSHOT
         self.comment_error = comment_error
+        self.issues = (
+            issues
+            if issues is not None
+            else {42: {"title": "Починить publish", "body": "Симптом: X. Нужно: Y."}}
+        )
         self.check_runs: list[dict] = []
         self.comments: list[str] = []
 
@@ -98,6 +104,12 @@ class FakeGH:
 
     def get_file_text(self, repo: str, path: str, ref: str) -> str:
         return json.dumps(self.snapshot)
+
+    def get_issue(self, repo: str, number: int) -> dict:
+        issue = self.issues.get(number) if isinstance(self.issues, dict) else None
+        if issue is None:
+            raise meta_review.ReviewError(f"issue {number} not found")
+        return issue
 
     def create_check_run(
         self,
@@ -485,6 +497,218 @@ class MainTest(unittest.TestCase):
         self.assertTrue(data["check_posted"])
         self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
         self.assertIn("reviewer unavailable", gh.comments[0])
+
+
+KERNEL_REPO = "free-autonomy-harness/harness-core"
+
+
+def make_kernel_pr(**overrides: object) -> dict:
+    pr = {
+        "number": 41,
+        "state": "open",
+        "merged": False,
+        "title": "fix(publish): kernel patch",
+        "body": (
+            "Closes https://github.com/free-autonomy-harness/harness-core/issues/42\n\n"
+            "- Target: `core`\n"
+        ),
+        "labels": [],
+        "head": {
+            "sha": HEAD_SHA,
+            "ref": "harness/issue-42-1717171717",
+            "repo": {"full_name": KERNEL_REPO},
+        },
+        "base": {
+            "sha": BASE_SHA,
+            "ref": "main",
+            "repo": {"full_name": KERNEL_REPO},
+        },
+    }
+    pr.update(overrides)
+    return pr
+
+
+class KernelModeTest(unittest.TestCase):
+    """Kernel PR (harness-core, ветка harness/issue-*): multi-file, без урока."""
+
+    def _llm(self, verdict: str, reason: str = "ок"):
+        calls: list[dict] = []
+
+        def fake_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append({"api_key": api_key, "prompt": prompt, "model": model})
+            return json.dumps({"verdict": verdict, "reasons": [reason]})
+
+        return fake_llm, calls
+
+    def _kernel_gh(self, **kwargs) -> FakeGH:
+        kwargs.setdefault("pr", make_kernel_pr())
+        kwargs.setdefault(
+            "files",
+            ["publish/run.py", "tests/test_publish.py", "guard/check.py"],
+        )
+        return FakeGH(**kwargs)
+
+    def test_kernel_pr_approve(self) -> None:
+        gh = self._kernel_gh()
+        llm, calls = self._llm("approve", "diff соответствует задаче, безопасно")
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["mode"], "kernel")
+        self.assertEqual(result["issue"], 42)
+        self.assertEqual(len(calls), 1)
+        # В промпте — задача из issue, а не урок из published.json.
+        self.assertIn("Симптом: X", calls[0]["prompt"])
+        self.assertNotIn("published.json", calls[0]["prompt"])
+
+    def test_kernel_pr_does_not_read_published_snapshot(self) -> None:
+        class NoSnapshotGH(FakeGH):
+            def get_file_text(self, repo, path, ref):  # noqa: ANN001
+                raise AssertionError("kernel review must not read published.json")
+
+        gh = NoSnapshotGH(
+            pr=make_kernel_pr(),
+            files=["publish/run.py"],
+        )
+        llm, _ = self._llm("approve")
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["conclusion"], "success")
+
+    def test_kernel_multi_file_allowed(self) -> None:
+        gh = self._kernel_gh(files=[f"publish/mod_{i}.py" for i in range(15)])
+        llm, _ = self._llm("approve")
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["conclusion"], "success")
+
+    def test_kernel_immune_path_rejected_before_llm(self) -> None:
+        gh = self._kernel_gh(files=["publish/run.py", "verify/scripts/meta_review.py"])
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])  # LLM не вызывался — детерминированный отказ
+        self.assertIn("immune", result["reasons"][0])
+
+    def test_kernel_manage_settings_path_rejected(self) -> None:
+        gh = self._kernel_gh(files=["manage-settings/scripts/kernel_merge.py"])
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+
+    def test_kernel_issue_fetch_failure_is_fail_closed(self) -> None:
+        gh = self._kernel_gh(issues={})
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("issue", result["reasons"][0])
+
+    def test_kernel_issue_pointing_to_pr_is_rejected(self) -> None:
+        gh = self._kernel_gh(
+            issues={42: {"title": "x", "body": "y", "pull_request": {"url": "..."}}}
+        )
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+
+    def test_kernel_reject_path_sets_failure(self) -> None:
+        gh = self._kernel_gh()
+        llm, _ = self._llm("reject", "diff не решает задачу из issue")
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+
+    def test_kernel_pr_without_issue_link_and_branch_falls_back_to_branch(self) -> None:
+        gh = self._kernel_gh(
+            pr=make_kernel_pr(body="нет ссылки на issue"),
+        )
+        llm, _ = self._llm("approve")
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["issue"], 42)  # из ветки harness/issue-42-...
+
+    def test_pr_without_label_and_branch_is_rejected(self) -> None:
+        gh = FakeGH(
+            pr={
+                "number": 9,
+                "state": "open",
+                "merged": False,
+                "title": "random",
+                "body": "",
+                "labels": [],
+                "head": {"sha": HEAD_SHA, "ref": "random-branch",
+                         "repo": {"full_name": REPO}},
+                "base": {"sha": BASE_SHA, "ref": "main",
+                         "repo": {"full_name": REPO}},
+            }
+        )
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=9, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+
+    def test_detect_mode(self) -> None:
+        meta = make_pr()
+        kernel = make_kernel_pr()
+        self.assertEqual(meta_review.detect_mode(meta, {"harness:meta-edit"}), "meta-edit")
+        self.assertEqual(meta_review.detect_mode(kernel, set()), "kernel")
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.detect_mode(
+                make_kernel_pr(
+                    head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}}
+                ),
+                set(),
+            )
+
+    def test_extract_issue_number(self) -> None:
+        self.assertEqual(
+            meta_review.extract_issue_number(make_kernel_pr()), 42
+        )
+        self.assertEqual(
+            meta_review.extract_issue_number(
+                make_kernel_pr(body="no link")
+            ),
+            42,  # fallback на ветку
+        )
+        self.assertIsNone(
+            meta_review.extract_issue_number(
+                make_kernel_pr(
+                    body="no link",
+                    head={"sha": HEAD_SHA, "ref": "main", "repo": {"full_name": KERNEL_REPO}},
+                )
+            )
+        )
+
+    def test_meta_edit_path_unchanged(self) -> None:
+        # Контрольная группа: meta-edit путь по-прежнему требует урок.
+        gh = FakeGH(pr=make_pr(body="no lesson here"))
+        llm, calls = self._llm("approve")
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm,
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertEqual(result["mode"], "meta-edit")
 
 
 if __name__ == "__main__":

@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
-"""P-H2.7b: независимый LLM-ревьюер meta-edit PR.
+"""P-H2.7b: независимый LLM-ревьюер meta-edit и kernel PR.
 
 Ревьюер живёт во внешнем репозитории проверяющего, куда у ворка агента нет
-пути. Он читает diff PR, урок-источник (lesson id из тела PR + снимок
-``memory/published.json`` в work-репозитории), спрашивает LLM по
-NVIDIA-маршруту и публикует check run ``meta-review`` на head SHA PR.
+пути. Он читает diff PR и публикует check run ``meta-review`` на head SHA PR.
+Два режима (выбор по самому PR, без параметров):
+
+- **meta-edit** (label ``harness:meta-edit``): читает урок-источник
+  (lesson id из тела PR + снимок ``memory/published.json`` в
+  work-репозитории), ровно один файл из allow-list;
+- **kernel** (ветка ``harness/issue-*``, без meta-edit label): kernel PR в
+  kernel repo — multi-file разрешён, урок не требуется; diff проверяется
+  на соответствие задаче из issue (body PR → ``issues/<n>`` → issue в том же
+  репозитории) и на безопасность (immune-пути ``manage-settings/`` и
+  ``verify/`` запрещены).
 
 Fail-closed по всем фронтам:
 
 - нет ``REVIEW_API_KEY`` → conclusion ``failure`` + комментарий
   «reviewer unavailable»; approve без ключа невозможен;
 - непарсимый/пустой ответ LLM → ``failure``;
-- guard- провал (label, allow-list, lesson) → ``failure`` с причиной;
+- guard- провал (label, allow-list, immune-пути, lesson/issue) → ``failure``
+  с причиной;
 - любой сбой до вердикта → ``failure`` (никаких «мягких» success);
 - вердикт LLM — единственный путь к ``success``.
 
@@ -36,6 +45,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT_PATH = ROOT / "review" / "meta_review_prompt.md"
+KERNEL_PROMPT_PATH = ROOT / "review" / "kernel_review_prompt.md"
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = "moonshotai/kimi-k3.1-pro"
@@ -61,6 +71,15 @@ _LESSON_ID_RE = re.compile(r"Lesson id:\s*`([^`]+)`")
 _LESSON_ID_FALLBACK_RE = re.compile(
     r"lesson[_ ]?id[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_.\-]+)", re.IGNORECASE
 )
+
+# Kernel PR (kernel repo харнеса): ветка задачи, immune-пути, issue в PR body.
+_KERNEL_BRANCH_RE = re.compile(r"^harness/issue-\d+(-[A-Za-z0-9_.-]+)*$")
+_ISSUE_REF_RE = re.compile(r"issues/(\d+)")
+_KERNEL_ISSUE_BRANCH_RE = re.compile(r"^harness/issue-(\d+)")
+# Immune-пути (manage-settings/, verify/) — kernel PR не должен их трогать;
+# дублирует одноимённый гейт merger'а (defense in depth).
+_IMMUNE_PATH_EXACT = frozenset({"manage-settings", "verify"})
+_IMMUNE_PATH_PREFIXES = ("manage-settings/", "verify/")
 
 
 class ReviewError(RuntimeError):
@@ -147,6 +166,12 @@ class GitHub:
                 break
             page += 1
         return out
+
+    def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+        data = self.get(f"/repos/{repo}/issues/{number}")
+        if not isinstance(data, dict):
+            raise ReviewError(f"unexpected issue payload for {repo}#{number}")
+        return data
 
     def get_pull_diff(self, repo: str, number: int) -> str:
         return self.request(
@@ -267,6 +292,62 @@ def find_lesson(snapshot: Any, lesson_id: str) -> dict[str, Any] | None:
     return None
 
 
+# ---------------------------------------------------------------- kernel mode
+def detect_mode(pr: dict[str, Any], labels: set[str]) -> str:
+    """Режим ревью: ``meta-edit`` (старое поведение) или ``kernel``.
+
+    - meta-edit: PR несёт label ``harness:meta-edit`` — старые жёсткие гейты
+      (ровно один файл из allow-list + урок из published.json);
+    - kernel: PR из ветки ``harness/issue-*`` без meta-edit label — общий
+      diff-ревью против задачи из issue (multi-file, без урока);
+    - иначе PR не является предметом этого ревьюера — fail-closed.
+    """
+    if PR_LABEL in labels:
+        return "meta-edit"
+    head_ref = str((pr.get("head") or {}).get("ref") or "")
+    if _KERNEL_BRANCH_RE.fullmatch(head_ref):
+        return "kernel"
+    raise ReviewError(
+        f"PR is neither a meta-edit (label {PR_LABEL!r}) nor a kernel PR "
+        f"(branch {head_ref or '?'!r} must match harness/issue-*)"
+    )
+
+
+def check_kernel_files(files: list[str]) -> None:
+    """Kernel PR: multi-file разрешён, immune-пути — запрещены."""
+    if not files:
+        raise ReviewError("PR has no changed files")
+    offenders: list[str] = []
+    for raw in files:
+        name = normalize_repo_path(raw)
+        lowered = name.lower()
+        if lowered in _IMMUNE_PATH_EXACT or any(
+            lowered.startswith(prefix) for prefix in _IMMUNE_PATH_PREFIXES
+        ):
+            offenders.append(name)
+    if offenders:
+        raise ReviewError(
+            "PR touches immune paths (manage-settings/, verify/): "
+            + ", ".join(sorted(offenders))
+        )
+
+
+def extract_issue_number(pr: dict[str, Any]) -> int | None:
+    """Номер issue из body (``issues/<n>``) или из имени ветки."""
+    body = str(pr.get("body") or "")
+    match = _ISSUE_REF_RE.search(body)
+    if match:
+        try:
+            return int(match.group(1))
+        except ValueError:
+            return None
+    ref = str((pr.get("head") or {}).get("ref") or "")
+    match = _KERNEL_ISSUE_BRANCH_RE.match(ref)
+    if match:
+        return int(match.group(1))
+    return None
+
+
 # ------------------------------------------------------------------------ LLM
 def build_prompt(
     template: str,
@@ -284,6 +365,29 @@ def build_prompt(
         diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
     return (
         template.replace("{{LESSON_JSON}}", lesson_json)
+        .replace("{{DIFF}}", diff_text)
+        .replace("{{PR_TITLE}}", str(title or "")[:500])
+        .replace("{{PR_BODY}}", str(body or "")[:MAX_BODY_CHARS])
+    )
+
+
+def build_kernel_prompt(
+    template: str,
+    *,
+    issue_title: str,
+    issue_body: str,
+    diff: str,
+    title: str,
+    body: str,
+) -> str:
+    issue_text = f"{issue_title}\n\n{issue_body}".strip()
+    if len(issue_text) > MAX_LESSON_CHARS:
+        issue_text = issue_text[:MAX_LESSON_CHARS] + "\n... (обрезано)"
+    diff_text = diff or ""
+    if len(diff_text) > MAX_DIFF_CHARS:
+        diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
+    return (
+        template.replace("{{ISSUE}}", issue_text)
         .replace("{{DIFF}}", diff_text)
         .replace("{{PR_TITLE}}", str(title or "")[:500])
         .replace("{{PR_BODY}}", str(body or "")[:MAX_BODY_CHARS])
@@ -391,16 +495,23 @@ def format_comment(
     lesson_id: str,
     head_sha: str,
     run_url: str = "",
+    mode: str = "meta-edit",
 ) -> str:
     title = {
         "approve": "meta-review: approve",
         "reject": "meta-review: reject",
         "unavailable": "meta-review: reviewer unavailable",
     }.get(verdict, "meta-review")
+    subject = (
+        f"- Issue: `{lesson_id or 'unknown'}`"
+        if mode == "kernel"
+        else f"- Lesson id: `{lesson_id or 'unknown'}`"
+    )
     lines = [
         f"## {title}",
         "",
-        f"- Lesson id: `{lesson_id or 'unknown'}`",
+        f"- Mode: `{mode}`",
+        subject,
         f"- Head SHA: `{head_sha}`",
         f"- Verdict: `{verdict}`",
         "",
@@ -424,12 +535,19 @@ def _publish(
     run_url: str,
 ) -> dict[str, Any]:
     """Опубликовать комментарий и check run по готовому вердикту."""
+    mode = str(result.get("mode") or "meta-edit")
+    subject = (
+        f"issue #{result.get('issue')}"
+        if mode == "kernel"
+        else str(result.get("lesson_id") or "")
+    )
     comment_body = format_comment(
         verdict=str(result.get("verdict") or "reject"),
         reasons=list(result.get("reasons") or []),
-        lesson_id=str(result.get("lesson_id") or ""),
+        lesson_id=subject,
         head_sha=head_sha,
         run_url=run_url,
+        mode=mode,
     )
     result["comment"] = comment_body
     try:
@@ -451,7 +569,8 @@ def _publish(
             else "meta-review: reviewer unavailable"
         ),
         summary=(
-            f"Lesson: `{result.get('lesson_id') or 'unknown'}`\n\n"
+            f"{'Issue' if mode == 'kernel' else 'Lesson'}: "
+            f"`{subject or 'unknown'}`\n\n"
             f"Verdict: `{verdict}`\n\n{summary}"
         ),
         details_url=run_url,
@@ -484,6 +603,8 @@ def review_pull(
         "conclusion": "failure",
         "reasons": [],
         "lesson_id": "",
+        "issue": None,
+        "mode": "meta-edit",
         "head_sha": "",
         "check_posted": False,
         "comment_posted": False,
@@ -517,46 +638,83 @@ def review_pull(
             if isinstance(item, dict)
         }
         result["labels"] = sorted(labels)
-        if PR_LABEL not in labels:
-            raise ReviewError(f"PR has no {PR_LABEL} label")
+        mode = detect_mode(pr, labels)
+        result["mode"] = mode
 
         files_raw = gh.get_pull_files(repo, pr_number)
         file_names = [str(item.get("filename") or "") for item in files_raw]
         result["files"] = file_names
-        check_allow_list(file_names)
-
         body = str(pr.get("body") or "")
-        lesson_id = parse_lesson_id(body) or ""
-        result["lesson_id"] = lesson_id
-        if not lesson_id:
-            raise ReviewError("PR body does not reference a lesson id")
 
-        ref = result["base_sha"] or "main"
-        snapshot_text = gh.get_file_text(repo, "memory/published.json", ref)
-        try:
-            snapshot = json.loads(snapshot_text)
-        except json.JSONDecodeError as exc:
-            raise ReviewError(f"published snapshot is not valid JSON: {exc}") from exc
-        lesson = find_lesson(snapshot, lesson_id)
-        if lesson is None:
-            raise ReviewError(f"lesson {lesson_id!r} not found in published snapshot")
+        if mode == "kernel":
+            check_kernel_files(file_names)
+            issue_number = extract_issue_number(pr)
+            if issue_number is None:
+                raise ReviewError(
+                    "kernel PR: cannot determine issue number "
+                    "(no issues/<n> link in body and branch is not harness/issue-<n>)"
+                )
+            result["issue"] = issue_number
+            try:
+                issue = gh.get_issue(repo, issue_number)
+            except Exception as exc:
+                raise ReviewError(
+                    f"kernel PR: cannot fetch issue #{issue_number}: {exc}"
+                ) from exc
+            if str(issue.get("pull_request") or ""):
+                raise ReviewError(f"kernel PR: #{issue_number} is a pull request, not an issue")
+            issue_title = str(issue.get("title") or "")
+            issue_body = str(issue.get("body") or "")
+            diff = gh.get_pull_diff(repo, pr_number)
+            if not diff.strip():
+                raise ReviewError("PR diff is empty")
+            template = (
+                prompt_template
+                if prompt_template is not None
+                else KERNEL_PROMPT_PATH.read_text(encoding="utf-8")
+            )
+            prompt = build_kernel_prompt(
+                template,
+                issue_title=issue_title,
+                issue_body=issue_body,
+                diff=diff,
+                title=str(pr.get("title") or ""),
+                body=body,
+            )
+        else:
+            check_allow_list(file_names)
 
-        diff = gh.get_pull_diff(repo, pr_number)
-        if not diff.strip():
-            raise ReviewError("PR diff is empty")
+            lesson_id = parse_lesson_id(body) or ""
+            result["lesson_id"] = lesson_id
+            if not lesson_id:
+                raise ReviewError("PR body does not reference a lesson id")
 
-        template = (
-            prompt_template
-            if prompt_template is not None
-            else PROMPT_PATH.read_text(encoding="utf-8")
-        )
-        prompt = build_prompt(
-            template,
-            lesson=lesson,
-            diff=diff,
-            title=str(pr.get("title") or ""),
-            body=body,
-        )
+            ref = result["base_sha"] or "main"
+            snapshot_text = gh.get_file_text(repo, "memory/published.json", ref)
+            try:
+                snapshot = json.loads(snapshot_text)
+            except json.JSONDecodeError as exc:
+                raise ReviewError(f"published snapshot is not valid JSON: {exc}") from exc
+            lesson = find_lesson(snapshot, lesson_id)
+            if lesson is None:
+                raise ReviewError(f"lesson {lesson_id!r} not found in published snapshot")
+
+            diff = gh.get_pull_diff(repo, pr_number)
+            if not diff.strip():
+                raise ReviewError("PR diff is empty")
+
+            template = (
+                prompt_template
+                if prompt_template is not None
+                else PROMPT_PATH.read_text(encoding="utf-8")
+            )
+            prompt = build_prompt(
+                template,
+                lesson=lesson,
+                diff=diff,
+                title=str(pr.get("title") or ""),
+                body=body,
+            )
 
         if not review_api_key.strip():
             result["verdict"] = "unavailable"

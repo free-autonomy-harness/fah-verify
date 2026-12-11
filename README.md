@@ -134,14 +134,27 @@ Policies лежат здесь, а не в core — поэтому провер�
 Branch protection для `harness-verify` применяется автоматически через
 `manage / settings` (новые репо организации подхватываются по cron за 30 минут).
 
-## Независимый LLM-ревьюер meta-edit (P-H2.7b)
+## Независимый LLM-ревьюер meta-edit и kernel PR (P-H2.7b, CV152)
 
-`verify / meta-review` — вторая пара глаз для правок базового харнеса. Мета-редактор
-(`core / harness-edit`) создаёт PR в `harness-work` с label `harness:meta-edit`,
-но **не merge'ит** его: merge живёт в `manage-settings` (P-H2.7c) и требует
-успешного вердикта этого ревьюера.
+`verify / meta-review` — вторая пара глаз для правок базового харнеса. Два режима
+(выбор по самому PR, без параметров):
 
-Ревьюер:
+- **meta-edit** (P-H2.7b): PR в `harness-work` с label `harness:meta-edit`.
+  Мета-редактор (`core / harness-edit`) создаёт PR, но **не merge'ит** его: merge
+  живёт в `manage-settings` (`manage / harness-edit-merge`) и требует успешного
+  вердикта этого ревьюера. Ровно один файл из allow-list + урок из
+  `memory/published.json` (см. ниже).
+- **kernel** (CV152): PR в core с ветки `harness/issue-*` без label
+  `harness:meta-edit`. Контекст для ревью — задача из issue (ссылка
+  `issues/<n>` в body PR или номер из ветки; issue читается из того же
+  репозитория). Multi-file разрешён; урок и `published.json` не требуются;
+  immune-пути `manage-settings/` и `verify/` в diff → reject до вызова LLM.
+  Промпт: `review/kernel_review_prompt.md`. Merge выполняет
+  `manage / kernel-merge` при зелёных гейтах.
+
+Общее для обоих режимов:
+
+Ревьюер (meta-edit режим):
 
 1. читает diff PR и тело PR (id урока-источника);
 2. читает урок из versioned snapshot `memory/published.json` целевого репозитория;
@@ -149,12 +162,17 @@ Branch protection для `harness-verify` применяется автомат�
    модель по умолчанию `moonshotai/kimi-k3.1-pro`, переопределяется repo variable `REVIEW_MODEL`);
 4. публикует check run `meta-review` на head SHA PR: `success` (approve) или `failure` (reject).
 
+В kernel режиме шаги 1–4 те же, но вместо урока — issue из body PR (fetch из того же
+репозитория), вместо allow-list — immune-paths guard, вместо
+`meta_review_prompt.md` — `kernel_review_prompt.md`.
+
 Fail-closed:
 
 - нет секрета `REVIEW_API_KEY` → conclusion `failure` + комментарий «reviewer unavailable»;
   approve без ключа невозможен;
 - непарсимый/пустой ответ LLM → `failure`;
-- любой сбой (нет label, PR не из allow-list, урок не найден, diff пуст) → `failure` с причиной;
+- любой сбой (нет label/ветки kernel-режима, PR не из allow-list, урок не найден,
+  issue не читается, immune-путь в diff, diff пуст) → `failure` с причиной;
 - если скрипт не успел опубликовать check run, workflow ставит `failure` сам (fallback-шаг).
 
 Триггеры: `repository_dispatch` (`meta-review`, payload `repo`/`pr`/`head_sha`),
@@ -168,8 +186,8 @@ Fail-closed:
 2. App `free-autonomy-harness-bot` должен быть установлен на репозиторий с
    meta-edit PR и иметь `Checks: write` + `Issues: write` + `Contents: read`.
 
-Промпт ревьюера: `review/meta_review_prompt.md`; код: `scripts/meta_review.py`;
-тесты: `tests/test_meta_review.py`.
+Промпты: `review/meta_review_prompt.md` (meta-edit), `review/kernel_review_prompt.md`
+(kernel); код: `scripts/meta_review.py`; тесты: `tests/test_meta_review.py`.
 
 ## Локальная проверка
 

@@ -1,10 +1,13 @@
 name: verify / meta-review
 
-# P-H2.7b: независимый LLM-ревьюер meta-edit PR.
+# P-H2.7b: независимый LLM-ревьюер meta-edit и kernel PR.
 #
 # Репозиторий harness-verify недоступен ворку агента: ревьюер читает diff PR
-# harness-work и урок-источник (memory/published.json), спрашивает LLM по
-# NVIDIA-маршруту и публикует check run `meta-review` на head SHA.
+# и публикует check run `meta-review` на head SHA. Два режима (выбор по самому
+# PR): meta-edit (label `harness:meta-edit`, harness-work, урок из published.json)
+# и kernel (ветка `harness/issue-*`, harness-core, diff против задачи из issue,
+# immune-пути manage-settings/ и verify/ запрещены — merge выполняет
+# `manage / kernel-merge`).
 #
 # Fail-closed: нет REVIEW_API_KEY → conclusion failure + комментарий
 # «reviewer unavailable»; approve без ключа невозможен. Доверенный merger
