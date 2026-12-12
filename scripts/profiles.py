@@ -72,7 +72,37 @@ SKIP_DIRS = {
     "build",
     ".next",
     ".turbo",
+    "coverage",
 }
+# Content-скан bot-маркеров: только код/конфиг. README/docs/тесты не делают
+# репозиторий ботом (упоминания секретов в текстах и фикстурах — не маркер).
+BOT_SCAN_CODE_EXTS = frozenset({
+    ".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".sh", ".yml", ".yaml", ".toml",
+})
+BOT_SCAN_SKIP_DIRS = SKIP_DIRS | {"tests", "test", "docs", "doc", "examples"}
+
+# Паттерны hardcoded-секретов для grep (single-quoted через shlex.quote, так
+# что кавычки внутри безопасны). Класс значения допускает спецсимволы реальных
+# токенов (точки, двоеточия, слэши), а не только [A-Za-z0-9_-].
+SECRETS_ERE = (
+    "(TELEGRAM|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)"
+    "[[:space:]]*[:=][[:space:]]*[\"'][-A-Za-z0-9_.:/+=]{16,}[\"']"
+)
+BOT_SECRETS_ERE = (
+    "(TELEGRAM_BOT_TOKEN|BOT_TOKEN|DISCORD_TOKEN|NVIDIA|OPENAI|ANTHROPIC)"
+    "_[A-Z_]*(KEY|TOKEN|SECRET)"
+    "[[:space:]]*[:=][[:space:]]*[\"'][-A-Za-z0-9_.:/+=]{16,}[\"']"
+)
+# tests/ исключены: dummy-токены в фикстурах — не утечка (FP).
+SECRETS_EXCLUDES = (
+    "--exclude-dir=.git",
+    "--exclude-dir=__pycache__",
+    "--exclude-dir=.pytest_cache",
+    "--exclude-dir=node_modules",
+    "--exclude-dir=dist",
+    "--exclude-dir=build",
+    "--exclude-dir=tests",
+)
 
 
 def fail_check(name: str, message: str, *, timeout_seconds: int = 60) -> dict[str, Any]:
@@ -168,7 +198,13 @@ def profile_conflict(workdir: Path, profile: str) -> str:
 
 
 def _has_html(workdir: Path) -> bool:
-    return any(workdir.rglob("*.html"))
+    for path in workdir.rglob("*.html"):
+        if path.is_symlink():
+            continue
+        if any(part in SKIP_DIRS for part in path.parts):
+            continue
+        return True
+    return False
 
 
 def _has_node_vite(workdir: Path) -> bool:
@@ -199,12 +235,16 @@ def _has_bot_markers(workdir: Path) -> bool:
     for name in BOT_DIRS:
         if (workdir / name).is_dir():
             return True
-    # Ссылки на bot-секреты в коде (без чтения значений — только паттерн).
+    # Ссылки на bot-секреты в коде/конфигах (без чтения значений — только
+    # паттерн). Сканируем точечно: без .git/зависимостей/сборки/тестов/доков,
+    # только файлы кода и конфигурации.
     try:
         for path in workdir.rglob("*"):
             if not path.is_file() or path.is_symlink():
                 continue
-            if any(part in SKIP_DIRS for part in path.parts):
+            if path.suffix.lower() not in BOT_SCAN_CODE_EXTS:
+                continue
+            if any(part in BOT_SCAN_SKIP_DIRS for part in path.parts):
                 continue
             try:
                 text = path.read_text(encoding="utf-8", errors="ignore")
@@ -312,12 +352,54 @@ def _py_sources(workdir: Path) -> list[Path]:
 _PYCACHE_PREFIX = "/tmp/fah-verify-pycache"
 
 
-def python_checks(workdir: Path) -> list[dict[str, Any]]:
-    """Проверки режима python: компиляция, тесты, артефакты, секреты.
+def _secrets_run(ere: str) -> str:
+    """grep-команда с безопасным кавычением паттерна (shlex.quote)."""
+    excludes = " ".join(SECRETS_EXCLUDES)
+    return (
+        f"if grep -RInE {shlex.quote(ere)} {excludes} . ; then "
+        'echo "hardcoded secret found"; exit 1; fi'
+    )
 
-    Только stdlib и содержимое репо — никаких внешних сервисов.
+
+_TESTS_RUN = (
+    "out=$(PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q 2>&1); "
+    'status=$?; printf "%s\\n" "$out"; '
+    'if [ "$status" -eq 0 ] && printf "%s" "$out" | grep -q "Ran 0 tests"; then '
+    'echo "warning: unittest found no tests (pytest-only repo?)" >&2; exit 0; fi; '
+    'exit "$status"'
+)
+
+# Артефакты ловим в ИНДЕКСЕ git (закоммиченные/застейдженные), а не в
+# рабочем дереве: compile/tests в том же workdir создают кэши, и любой
+# порядок проверок тогда валил бы режим на собственном выводе. Патч
+# применяется через `git apply --index`, так что добавленные патчем артефакты
+# видны. Для не-git workdir (юнит-фикстуры) — fallback на find по дереву.
+_ARTEFACTS_GREP = (
+    r"(^|/)(__pycache__|\.pytest_cache)/"
+    r"|(^|/)(dist|build)(/|$)|^node_modules(/|$)|\.pyc$"
+)
+_ARTEFACTS_RUN = (
+    "if [ -d .git ]; then "
+    f"if git ls-files | grep -qE {shlex.quote(_ARTEFACTS_GREP)}; then "
+    'echo "generated artefacts are committed (dist/build/node_modules/'
+    '__pycache__/.pytest_cache/*.pyc)"; exit 1; fi; '
+    "else "
+    "test ! -d dist && test ! -d build && test -z \"$(find . "
+    "-name .git -prune -o -name node_modules -prune -o "
+    '-type d \\( -name __pycache__ -o -name .pytest_cache \\) -print)"; '
+    "fi"
+)
+
+
+def _py_checks(mode: str, workdir: Path) -> list[dict[str, Any]]:
+    """Общий набор python/bot: компиляция, тесты, артефакты, секреты.
+
+    Только stdlib и содержимое репо — никаких внешних сервисов. Имена проверок
+    и сообщения fail-guard'ов строятся от режима: отчёт отличает бота от
+    библиотеки.
     """
     workdir = Path(workdir)
+    secrets_ere = BOT_SECRETS_ERE if mode == BOT else SECRETS_ERE
     sources = _py_sources(workdir)
     checks: list[dict[str, Any]] = []
 
@@ -325,7 +407,7 @@ def python_checks(workdir: Path) -> list[dict[str, Any]]:
         src_list = " ".join(shlex.quote(str(path)) for path in sources)
         checks.append(
             {
-                "name": "python-compile",
+                "name": f"{mode}-compile",
                 "run": f"PYTHONPYCACHEPREFIX={_PYCACHE_PREFIX} python3 -m py_compile {src_list}",
                 "timeout_seconds": 120,
             }
@@ -333,54 +415,48 @@ def python_checks(workdir: Path) -> list[dict[str, Any]]:
     else:
         checks.append(
             fail_check(
-                "python-compile",
-                f"mode {PYTHON}: no Python sources (*.py) to compile",
+                f"{mode}-compile",
+                f"mode {mode}: no Python sources (*.py) to compile",
             )
         )
 
     if (workdir / "tests").is_dir():
         checks.append(
             {
-                "name": "python-tests",
-                "run": "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q",
+                "name": f"{mode}-tests",
+                "run": _TESTS_RUN,
                 "timeout_seconds": 300,
             }
         )
     else:
         checks.append(
             fail_check(
-                "python-tests",
-                f"mode {PYTHON}: no tests/ directory — fail-closed, unittest not found",
+                f"{mode}-tests",
+                f"mode {mode}: no tests/ directory — fail-closed, unittest not found",
             )
         )
 
     checks.append(
         {
-            "name": "python-artefacts",
-            "run": (
-                "test ! -d __pycache__ && "
-                "test ! -d tests/__pycache__ && "
-                "test ! -d .pytest_cache && "
-                "test ! -d dist && "
-                "test ! -d build"
-            ),
+            "name": f"{mode}-artefacts",
+            "run": _ARTEFACTS_RUN,
             "timeout_seconds": 60,
         }
     )
 
     checks.append(
         {
-            "name": "python-secrets",
-            "run": (
-                "if grep -RInE '(TELEGRAM|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)[[:space:]]*[:=][[:space:]]*[\"'][A-Za-z0-9_-]{16,}[\"'] "
-                "--exclude-dir=.git --exclude-dir=__pycache__ --exclude-dir=.pytest_cache "
-                "--exclude-dir=node_modules --exclude-dir=dist --exclude-dir=build . ; then "
-                "echo \"hardcoded secret found\"; exit 1; fi"
-            ),
+            "name": f"{mode}-secrets",
+            "run": _secrets_run(secrets_ere),
             "timeout_seconds": 60,
         }
     )
     return checks
+
+
+def python_checks(workdir: Path) -> list[dict[str, Any]]:
+    """Проверки режима python: компиляция, тесты, артефакты, секреты."""
+    return _py_checks(PYTHON, workdir)
 
 
 def bot_checks(workdir: Path) -> list[dict[str, Any]]:
@@ -389,30 +465,7 @@ def bot_checks(workdir: Path) -> list[dict[str, Any]]:
     Бот — серверный Python-проект; токенов в коде быть не должно. Внешние
     сервисы не используются.
     """
-    workdir = Path(workdir)
-    checks = python_checks(workdir)
-    # Имена и сообщения bot-режима: отчёт должен отличать бота от библиотеки.
-    renames = {
-        "python-compile": "bot-compile",
-        "python-tests": "bot-tests",
-        "python-artefacts": "bot-artefacts",
-        "python-secrets": "bot-secrets",
-    }
-    for check in checks:
-        check["name"] = renames.get(str(check["name"]), check["name"])
-        if check.get("fail_guard"):
-            check["run"] = check["run"].replace(
-                f"mode {PYTHON}:", f"mode {BOT}:"
-            )
-    for check in checks:
-        if check["name"] == "bot-secrets":
-            check["run"] = (
-                "if grep -RInE '(TELEGRAM_BOT_TOKEN|BOT_TOKEN|DISCORD_TOKEN|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)[[:space:]]*[:=][[:space:]]*[\"'][A-Za-z0-9_-]{16,}[\"'] "
-                "--exclude-dir=.git --exclude-dir=__pycache__ --exclude-dir=.pytest_cache "
-                "--exclude-dir=node_modules --exclude-dir=dist --exclude-dir=build . ; then "
-                "echo \"hardcoded secret found\"; exit 1; fi"
-            )
-    return checks
+    return _py_checks(BOT, workdir)
 
 
 def profile_checks(

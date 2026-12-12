@@ -3,16 +3,22 @@ version: 1
 #
 # modes: новый контракт режимов target'а (site | app | python | bot).
 # Приоритетнее profiles:; неизвестное имя режима — ошибка (fail-closed).
+# console/core закреплены явно: авто-детект здесь ненадёжен (упоминания
+# bot-секретов в docs ядерного репо уводили core в bot; любой requirements.txt
+# мог бы молча переключить console).
 modes:
   sandbox: app
   lab: app
   fain: site
+  console: app
+  core: python
 # profiles: исторические имена-алиасы (static-site -> site, node-app -> app).
 # Оставлены для обратной совместимости; modes: перекрывает их.
 profiles:
   sandbox: node-app
   lab: node-app
   fain: static-site
+  console: node-app
 targets:
   sandbox:
     - name: readme-exists
@@ -34,7 +40,29 @@ targets:
           echo "client-side secret reference found"; exit 1
         fi
       timeout_seconds: 60
+  console:
+    - name: readme-exists
+      run: test -s README.md
+      timeout_seconds: 60
+    - name: no-generated-artifacts
+      run: |
+        test ! -d node_modules
+        test ! -d dist
+        test ! -d build
+        test ! -d coverage
+      timeout_seconds: 60
+    - name: no-client-secrets
+      run: |
+        if grep -RInE '(import\.meta\.env|process\.env)\.[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)|(NVIDIA|OPENAI|ANTHROPIC)_API_KEY' \
+          --include='*.js' --include='*.jsx' --include='*.ts' --include='*.tsx' --include='*.html' \
+          --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist \
+          --exclude-dir=build --exclude-dir=coverage --exclude-dir=.next --exclude-dir=.turbo . ; then
+          echo "client-side secret reference found"; exit 1
+        fi
+      timeout_seconds: 60
   core:
+    # PYTHONPYCACHEPREFIX: compileall не должен писать __pycache__ в checkout —
+    # иначе сгенерированная python:artefacts падает на его собственном выводе.
     - name: python-syntax
-      run: python3 -m compileall -q .
+      run: PYTHONPYCACHEPREFIX=/tmp/fah-verify-pycache python3 -m compileall -q .
       timeout_seconds: 120

@@ -9,6 +9,8 @@ target'ы — статическому сайту (`fain`) приходилос�
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -40,7 +42,7 @@ from scripts.profiles import (  # noqa: E402
     static_site_checks,
 )
 from scripts.static_site import link_problems, structure_problems  # noqa: E402
-from scripts.verify import load_mode, load_profile  # noqa: E402
+from scripts.verify import load_checks, load_mode, load_profile  # noqa: E402
 
 
 class ProfileSelectionTest(unittest.TestCase):
@@ -193,6 +195,8 @@ class ProfileChecksTest(unittest.TestCase):
         self.assertEqual(load_mode(ROOT / "checks.yml", "fain"), SITE)
         self.assertEqual(load_mode(ROOT / "checks.yml", "sandbox"), APP)
         self.assertEqual(load_mode(ROOT / "checks.yml", "lab"), APP)
+        self.assertEqual(load_mode(ROOT / "checks.yml", "console"), APP)
+        self.assertEqual(load_mode(ROOT / "checks.yml", "core"), PYTHON)
         self.assertEqual(load_mode(ROOT / "checks.yml", "unknown-target"), "")
 
 
@@ -309,7 +313,8 @@ class ModeContractTest(unittest.TestCase):
             by_name = {check["name"]: check for check in checks}
             self.assertIn("py_compile", by_name["python-compile"]["run"])
             self.assertIn("unittest discover -s tests", by_name["python-tests"]["run"])
-            self.assertIn("test ! -d __pycache__", by_name["python-artefacts"]["run"])
+            self.assertIn("find .", by_name["python-artefacts"]["run"])
+            self.assertIn("__pycache__", by_name["python-artefacts"]["run"])
             self.assertIn("grep -RInE", by_name["python-secrets"]["run"])
 
     def test_python_checks_fail_closed_without_sources_or_tests(self) -> None:
@@ -409,6 +414,126 @@ class StaticSiteChecksTest(unittest.TestCase):
             (root / "index.html").write_text("   \n")
             problems = structure_problems(root, strict=True)
             self.assertTrue(any("empty file" in problem for problem in problems))
+
+
+class ModeSequenceRegressionTest(unittest.TestCase):
+    """Регрессии режима #87: checks выполняются в ОДНОМ workdir подряд.
+
+    Как в verify.py: bash -lc с минимальным env. compile/tests не должны
+    оставлять артефактов, которые валит python:artefacts, а secrets — падать
+    на собственном кавычении паттерна.
+    """
+
+    def run_checks(self, root: Path, checks: list[dict]) -> list[dict]:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "CI": "1",
+        }
+        results = []
+        for check in checks:
+            proc = subprocess.run(
+                ["bash", "-lc", str(check["run"])],
+                cwd=str(root), env=env, text=True, capture_output=True,
+            )
+            results.append({"name": check["name"], "ok": proc.returncode == 0,
+                            "code": proc.returncode, "stderr": proc.stderr[-500:]})
+        return results
+
+    def python_repo(self, root: Path) -> None:
+        (root / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+        (root / "app.py").write_text("VALUE = 1\n")
+        (root / "tests").mkdir()
+        (root / "tests" / "test_app.py").write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        self.assertEqual(1, 1)\n"
+        )
+
+    def bot_repo(self, root: Path) -> None:
+        (root / "bot.py").write_text("print('bot')\n")
+        (root / "tests").mkdir()
+        (root / "tests" / "test_bot.py").write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        self.assertEqual(1, 1)\n"
+        )
+
+    def test_python_sequence_green_in_one_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.python_repo(root)
+            results = self.run_checks(root, python_checks(root))
+            for item in results:
+                self.assertTrue(item["ok"], f"{item['name']}: {item['stderr']}")
+
+    def test_bot_sequence_green_in_one_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.bot_repo(root)
+            results = self.run_checks(root, bot_checks(root))
+            for item in results:
+                self.assertTrue(item["ok"], f"{item['name']}: {item['stderr']}")
+
+    def test_secrets_dummy_token_in_tests_is_not_a_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.python_repo(root)
+            (root / "tests" / "test_fixtures.py").write_text(
+                'TOKEN = "1234567890:AAEdummy-token-for-tests-0000"\n'
+            )
+            results = self.run_checks(root, python_checks(root))
+            secrets = next(item for item in results if item["name"] == "python-secrets")
+            self.assertTrue(secrets["ok"], secrets["stderr"])
+
+    def test_secrets_value_with_dot_is_caught(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.python_repo(root)
+            (root / "config.py").write_text(
+                'NVIDIA_API_KEY = "sk-proj.abcd1234abcd1234.abcd1234"\n'
+            )
+            results = self.run_checks(root, python_checks(root))
+            secrets = next(item for item in results if item["name"] == "python-secrets")
+            self.assertFalse(secrets["ok"], "hardcoded secret with dots must fail")
+
+    def test_artefacts_git_based_ignores_run_generated_caches(self) -> None:
+        """Кэши, созданные проверками в workdir, не валидят artefacts;
+        закоммиченные/застейдженные — валидят (независимо от порядка)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.python_repo(root)
+            git = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run([*git, "add", "-A"], cwd=root, check=True)
+            subprocess.run([*git, "commit", "-qm", "init"], cwd=root, check=True)
+            results = self.run_checks(root, python_checks(root))
+            for item in results:
+                self.assertTrue(item["ok"], f"{item['name']}: {item['stderr']}")
+            (root / "tests" / "__pycache__").mkdir()
+            (root / "tests" / "__pycache__" / "junk.pyc").write_text("junk")
+            subprocess.run([*git, "add", "-A"], cwd=root, check=True)
+            results = self.run_checks(root, python_checks(root))
+            artefacts = next(i for i in results if i["name"] == "python-artefacts")
+            self.assertFalse(artefacts["ok"], "committed __pycache__ must fail")
+
+    def test_autodetect_readme_mentions_do_not_make_bot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.python_repo(root)
+            (root / "README.md").write_text(
+                "# x\nSet TELEGRAM_BOT_TOKEN in secrets.\n"
+            )
+            self.assertEqual(detect_mode(root), PYTHON)
+
+    def test_checks_yml_targets_cover_console(self) -> None:
+        checks = load_checks(ROOT / "checks.yml", "console")
+        names = [check["name"] for check in checks]
+        self.assertIn("readme-exists", names)
+        self.assertTrue(all(check.get("run") for check in checks))
 
 
 if __name__ == "__main__":
