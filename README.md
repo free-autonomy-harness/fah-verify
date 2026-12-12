@@ -16,23 +16,50 @@ fah-verify скачивает artifact агента, применяет патч
 уровне добавленных строк патча. Новый target без отдельной записи (например,
 `lab`) получает общий `readme-exists` baseline.
 
-## Профили: static-site и node-app
+## Режимы проверки: site | app | python | bot
 
-| Профиль | Кому | Проверки |
+`fah-verify` проверяет целевой репозиторий в одном из четырёх режимов:
+
+| Режим | Для чего | Проверки |
 |---|---|---|
-| `static-site` | статический сайт (HTML + ассеты, без node) | структура HTML, локальные ссылки, live-URL после деплоя |
-| `node-app` | Node-приложение | `npm ci`, typecheck, unit-тесты, production build, trusted browser smoke |
+| `site` | статический сайт (HTML + ассеты, без node) | структура HTML, локальные ссылки, live-URL после деплоя |
+| `app` | Node/Vite-приложение | `npm ci`, typecheck, unit-тесты, production build, trusted browser smoke |
+| `python` | Python-проект | компиляция `py_compile`, `unittest`, отсутствие артефактов, секрет-гигиена |
+| `bot` | серверный Python-бот | как `python`, плюс маркеры bot-репозитория и bot-секреты |
 
-`node-vite` — историческое имя, синоним `node-app` (старые манифесты и
-payload'ы работают как раньше).
+Выбор режима (приоритет, выше — сильнее):
 
-Выбор профиля: 1) `--profile` в CLI; 2) секция `profiles:` в `checks.yml`;
-3) auto-detect по checkout (`package.json`/vite → `node-app`, иначе
-`static-site`). Неизвестное имя профиля — ошибка, а не «всё зелёное».
+1. `--mode` в CLI (`site`, `app`, `python`, `bot`);
+2. секция `modes:` в `checks.yml` (объявлен целевым репозиторием);
+3. `--profile` в CLI (исторический профиль: `static-site`, `node-app`, `node-vite`);
+4. секция `profiles:` в `checks.yml` (историческая);
+5. автодетект по содержимому checkout'а: `bot > python > app > site`.
 
-`static-site` не требует `npm ci`: проверяются только HTML-структура и
-локальные ссылки. Для `verify-live` у static-site проверяется опубликованная
-страница по HTTP (200 + непустой HTML); у node-app — браузерный smoke.
+Алиасы исторических имён профилей (маппятся на режимы):
+`static-site` → `site`, `node-app` → `app`, `node-vite` → `app`.
+
+Неизвестное имя режима/профиля — ошибка (fail-closed), а не «всё зелёное».
+
+Секция `modes:` в `checks.yml` (контракт, общий с `core`):
+`sandbox/lab: app`, `fain: site`, `console: app`, `core: python`
+(`console`/`core` добавляют GLM). Актуальное состояние файла — см.
+`checks.yml`: после `git pull` объявлены `sandbox`, `lab`, `fain`;
+`console`/`core` вносятся по мере подключения целевых репозиториев.
+
+Live-прогон нового контракта на целевых репозиториях ещё впереди: после
+коммита `5ece43e` прогонялся только нативный CI репозитория `verify`; целевые
+target'ы (`fain`, `console`, `core`, `sandbox`, `lab`) в live-прогоне ещё не
+участвовали.
+
+`site` не требует `npm ci`: проверяются только HTML-структура и локальные
+ссылки. Для `verify-live` у `site` проверяется опубликованная страница по HTTP
+(200 + непустой HTML); у `app` — браузерный smoke. `--live-url` требует
+`--skip-patch` и поддерживается только для `site`/`app`.
+
+Immunity: `verify.py` импортирует только собственные модули `scripts/`
+(`profiles`, `node_vite`, `static_site`) — никаких импортов из `fah-core`/
+`fah-work`. Политики лежат здесь, а не в core — проверяющий действительно
+независим.
 
 ## verify-ref (`--skip-patch`)
 

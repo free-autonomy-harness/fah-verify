@@ -19,16 +19,41 @@
 | `.github/workflows/ci.yml` | нативный CI |
 | `tests/` | юнит-тесты без сети |
 
-## Профили и выбор
+## Режимы и профили
 
-| Профиль | Кому | Проверки |
+`fah-verify` проверяет целевой репозиторий в одном из четырёх режимов:
+
+| Режим | Для чего | Проверки |
 |---|---|---|
-| `static-site` | статический сайт | HTML, локальные ссылки, live-URL |
-| `node-app` | Node-приложение | `npm ci`, typecheck, тесты, build, браузерный smoke |
+| `site` | статический сайт | HTML, локальные ссылки, live-URL |
+| `app` | Node/Vite-приложение | `npm ci`, typecheck, тесты, build, браузерный smoke |
+| `python` | Python-проект | компиляция, unittest, артефакты, секрет-гигиена |
+| `bot` | серверный Python-бот | как `python`, плюс bot-маркеры и bot-секреты |
 
-Выбор: 1) `--profile` в CLI; 2) секция `profiles:` в `checks.yml`; 3)
-auto-detect (`package.json`/vite → `node-app`, иначе `static-site`).
-Неизвестный профиль — ошибка.
+Выбор режима (приоритет, выше — сильнее):
+
+1. `--mode` в CLI (`site`, `app`, `python`, `bot`);
+2. секция `modes:` в `checks.yml`;
+3. `--profile` в CLI (исторический профиль);
+4. секция `profiles:` в `checks.yml` (историческая);
+5. автодетект по checkout'у (`bot > python > app > site`).
+
+Алиасы исторических имён профилей: `static-site` → `site`,
+`node-app` → `app`, `node-vite` → `app`. Неизвестный профиль/режим — ошибка.
+
+Секция `modes:` в `checks.yml` (контракт, общий с `core`):
+`sandbox/lab: app`, `fain: site`, `console: app`, `core: python`
+(`console`/`core` добавляют GLM). Актуальное состояние — см. `checks.yml`:
+после `git pull` объявлены `sandbox`, `lab`, `fain`; `console`/`core`
+вносятся по мере подключения целевых репозиториев.
+
+Live-прогон нового контракта на целевых репозиториях ещё впереди: после
+коммита `5ece43e` прогонялся только нативный CI репозитория `verify`; целевые
+target'ы (`fain`, `console`, `core`, `sandbox`, `lab`) в live-прогоне ещё не
+участвовали.
+
+Immunity: `verify.py` импортирует только собственные модули `scripts/` —
+никаких импортов из `fah-core`/`fah-work`; политики лежат здесь, а не в core.
 
 ## Режимы запуска
 
