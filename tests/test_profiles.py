@@ -18,16 +18,29 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from scripts.profiles import (  # noqa: E402
+    APP,
+    BOT,
     NODE_APP,
+    PYTHON,
+    SITE,
     STATIC_SITE,
+    bot_checks,
+    detect_mode,
     detect_profile,
+    manifest_mode,
+    manifest_profiles,
+    mode_checks,
+    modes_from_manifest,
     node_app_checks,
+    normalize_mode,
     normalize_profile,
     profile_checks,
+    python_checks,
+    resolve_mode,
     static_site_checks,
 )
 from scripts.static_site import link_problems, structure_problems  # noqa: E402
-from scripts.verify import load_profile  # noqa: E402
+from scripts.verify import load_mode, load_profile  # noqa: E402
 
 
 class ProfileSelectionTest(unittest.TestCase):
@@ -175,6 +188,170 @@ class ProfileChecksTest(unittest.TestCase):
         self.assertEqual(load_profile(ROOT / "checks.yml", "fain"), STATIC_SITE)
         self.assertEqual(load_profile(ROOT / "checks.yml", "sandbox"), NODE_APP)
         self.assertEqual(load_profile(ROOT / "checks.yml", "unknown-target"), "")
+
+    def test_checks_yml_declares_modes(self) -> None:
+        self.assertEqual(load_mode(ROOT / "checks.yml", "fain"), SITE)
+        self.assertEqual(load_mode(ROOT / "checks.yml", "sandbox"), APP)
+        self.assertEqual(load_mode(ROOT / "checks.yml", "lab"), APP)
+        self.assertEqual(load_mode(ROOT / "checks.yml", "unknown-target"), "")
+
+
+class ModeContractTest(unittest.TestCase):
+    """Новый контракт `mode: site|app|python|bot` (как в core/verify)."""
+
+    def bot_repo(self, root: Path) -> None:
+        (root / "bot.py").write_text("print('bot')\n")
+        (root / "tests").mkdir()
+        (root / "tests" / "test_bot.py").write_text("import unittest\n")
+
+    def python_repo(self, root: Path) -> None:
+        (root / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+        (root / "app.py").write_text("print('x')\n")
+        (root / "tests").mkdir()
+        (root / "tests" / "test_app.py").write_text("import unittest\n")
+
+    def vite_repo(self, root: Path) -> None:
+        (root / "package.json").write_text(json.dumps({
+            "scripts": {
+                "typecheck": "tsc --noEmit",
+                "test:coverage": "vitest run --coverage",
+                "build": "vite build",
+            },
+            "devDependencies": {"vite": "x", "@playwright/test": "x"},
+        }))
+        (root / "package-lock.json").write_text("{}")
+        (root / "vite.config.ts").write_text("export default {}")
+
+    def test_mode_names_and_profile_aliases(self) -> None:
+        for name in (SITE, APP, PYTHON, BOT):
+            self.assertEqual(normalize_mode(name), name)
+        self.assertEqual(normalize_mode("static-site"), SITE)
+        self.assertEqual(normalize_mode("node-app"), APP)
+        self.assertEqual(normalize_mode("node-vite"), APP)
+
+    def test_unknown_mode_fails_closed(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "unknown verification mode"):
+            normalize_mode("react-app")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "unknown verification mode"):
+                mode_checks(Path(tmp), "owner/app", "react-app")
+
+    def test_detect_mode_by_content(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<!DOCTYPE html><html><body>ok</body></html>")
+            self.assertEqual(detect_mode(root), SITE)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.vite_repo(root)
+            self.assertEqual(detect_mode(root), APP)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.python_repo(root)
+            self.assertEqual(detect_mode(root), PYTHON)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.bot_repo(root)
+            self.assertEqual(detect_mode(root), BOT)
+
+    def test_detect_mode_bot_beats_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.bot_repo(root)
+            (root / "pyproject.toml").write_text("[project]\n")
+            self.assertEqual(detect_mode(root), BOT)
+
+    def test_resolve_mode_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.vite_repo(root)
+            # mode приоритетнее profile/автодетекта.
+            self.assertEqual(resolve_mode(SITE, "node-app", root), SITE)
+            # profile — алиас режима, когда mode не объявлен.
+            self.assertEqual(resolve_mode("", "node-vite", root), APP)
+            # ничего не объявлено — автодетект.
+            self.assertEqual(resolve_mode("", "", root), APP)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "index.html").write_text("<!DOCTYPE html><html><body>ok</body></html>")
+            self.assertEqual(resolve_mode("", "", Path(tmp)), SITE)
+
+    def test_modes_from_manifest_prefers_mode(self) -> None:
+        self.assertEqual(modes_from_manifest({"mode": PYTHON}), [PYTHON])
+        self.assertEqual(
+            modes_from_manifest({
+                "mode": "python",
+                "profile": "static-site",
+                "profiles": ["node-app"],
+            }),
+            [PYTHON],
+        )
+        self.assertEqual(modes_from_manifest({"profile": "static-site"}), [SITE])
+        self.assertEqual(
+            modes_from_manifest({"profiles": ["node-vite", "node-app"]}),
+            [APP],
+        )
+        self.assertEqual(modes_from_manifest({}), [])
+        self.assertEqual(manifest_mode({"mode": " bot "}), "bot")
+        self.assertEqual(manifest_profiles({"profile": "node-app", "profiles": ["node-vite"]}),
+                         ["node-app", "node-vite"])
+        with self.assertRaisesRegex(RuntimeError, "unknown verification mode"):
+            modes_from_manifest({"mode": "react"})
+
+    def test_python_checks_compile_tests_artefacts_and_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.python_repo(root)
+            checks = python_checks(root)
+            self.assertEqual(
+                [check["name"] for check in checks],
+                ["python-compile", "python-tests", "python-artefacts", "python-secrets"],
+            )
+            by_name = {check["name"]: check for check in checks}
+            self.assertIn("py_compile", by_name["python-compile"]["run"])
+            self.assertIn("unittest discover -s tests", by_name["python-tests"]["run"])
+            self.assertIn("test ! -d __pycache__", by_name["python-artefacts"]["run"])
+            self.assertIn("grep -RInE", by_name["python-secrets"]["run"])
+
+    def test_python_checks_fail_closed_without_sources_or_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            checks = python_checks(Path(tmp))
+            by_name = {check["name"]: check for check in checks}
+            self.assertTrue(by_name["python-compile"].get("fail_guard"))
+            self.assertTrue(by_name["python-tests"].get("fail_guard"))
+
+    def test_bot_checks_use_bot_names_and_secret_pattern(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.bot_repo(root)
+            checks = bot_checks(root)
+            self.assertEqual(
+                [check["name"] for check in checks],
+                ["bot-compile", "bot-tests", "bot-artefacts", "bot-secrets"],
+            )
+            secrets = next(check for check in checks if check["name"] == "bot-secrets")
+            self.assertIn("TELEGRAM_BOT_TOKEN", secrets["run"])
+
+    def test_mode_checks_dispatch_and_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.python_repo(root)
+            self.assertEqual(
+                [check["name"] for check in mode_checks(root, "owner/py", PYTHON)],
+                ["python-compile", "python-tests", "python-artefacts", "python-secrets"],
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.vite_repo(root)
+            with self.assertRaisesRegex(RuntimeError, "declare profile node-app"):
+                mode_checks(root, "owner/app", SITE, strict=True)
+            self.assertEqual(
+                [check["name"] for check in mode_checks(root, "owner/app", APP)],
+                ["node-npm-ci", "node-typecheck", "node-unit-tests",
+                 "node-production-build", "node-playwright-install", "node-production-browser"],
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "mode app"):
+                mode_checks(Path(tmp), "owner/site", APP)
 
 
 class StaticSiteChecksTest(unittest.TestCase):

@@ -19,10 +19,11 @@ if str(ROOT) not in sys.path:
 
 from scripts.node_vite import live_browser_check  # noqa: E402
 from scripts.profiles import (  # noqa: E402
-    STATIC_SITE,
-    detect_profile,
-    normalize_profile,
-    profile_checks,
+    APP,
+    MODE_TO_PROFILE,
+    SITE,
+    mode_checks,
+    resolve_mode,
     static_live_check,
 )
 
@@ -53,9 +54,9 @@ def load_checks(path: Path, target: str) -> list[dict[str, Any]]:
 
 
 def load_profile(path: Path, target: str) -> str:
-    """Явный профиль target'а из checks.yml (секция `profiles`).
+    """Явный профиль target'а из checks.yml (историческая секция `profiles`).
 
-    Пустая строка — профиль не объявлен, verifier определит его по checkout'у.
+    Пустая строка — профиль не объявлен, verifier определит режим по checkout'у.
     Неизвестное имя профиля — ошибка (fail-closed), а не «всё зелёное».
     """
     import yaml
@@ -65,6 +66,24 @@ def load_profile(path: Path, target: str) -> str:
     if not isinstance(profiles, dict):
         raise RuntimeError("checks.yml: profiles must be a mapping of target -> profile")
     value = profiles.get(target)
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def load_mode(path: Path, target: str) -> str:
+    """Явный режим target'а из checks.yml (секция `modes`).
+
+    `mode:` — новый контракт (site|app|python|bot) и приоритетен над
+    `profiles:`. Пустая строка — режим не объявлен.
+    """
+    import yaml
+
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    modes = data.get("modes") or {}
+    if not isinstance(modes, dict):
+        raise RuntimeError("checks.yml: modes must be a mapping of target -> mode")
+    value = modes.get(target)
     if value is None:
         return ""
     return str(value).strip()
@@ -112,8 +131,16 @@ def main(argv: list[str] | None = None) -> int:
         "--profile",
         default="",
         help=(
-            "явный профиль target'а: static-site или node-app "
-            "(перекрывает checks.yml и auto-detect)"
+            "исторический профиль target'а: static-site или node-app "
+            "(алиас режима; перекрывает checks.yml и auto-detect)"
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        default="",
+        help=(
+            "явный режим target'а: site, app, python или bot "
+            "(приоритетнее --profile/checks.yml/auto-detect)"
         ),
     )
     parser.add_argument("--live-url", default="", help="дополнительный trusted browser smoke после deployment")
@@ -127,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     ok = False
     error = ""
     results: list[dict[str, Any]] = []
-    profile = ""
+    mode = ""
     # Report needs a base sha even when meta.json parsing fails early.
     base_sha = args.head_sha
 
@@ -200,11 +227,16 @@ def main(argv: list[str] | None = None) -> int:
             if applied.returncode != 0:
                 raise RuntimeError(f"patch does not apply: {applied.stderr[-2000:]}")
 
-        # Профиль target'а: явный --profile > профиль из checks.yml > auto-detect
-        # по содержимому checkout'а. Неизвестное имя — ошибка (fail-closed).
-        declared = args.profile.strip() or load_profile(Path(args.checks), args.target)
-        profile = normalize_profile(declared) if declared else detect_profile(work)
-        checks.extend(profile_checks(work, args.target_repo, profile, strict=bool(declared)))
+        # Режим target'а: явный --mode > `modes:` в checks.yml > --profile >
+        # `profiles:` в checks.yml (алиасы) > auto-detect по checkout'у.
+        # Неизвестное имя — ошибка (fail-closed).
+        declared_mode = args.mode.strip() or load_mode(Path(args.checks), args.target)
+        declared_profile = args.profile.strip() or load_profile(Path(args.checks), args.target)
+        mode = resolve_mode(declared_mode, declared_profile, work)
+        explicit = bool(declared_mode or declared_profile)
+        checks.extend(
+            mode_checks(work, args.target_repo, mode, strict=explicit)
+        )
         if args.live_url:
             if not args.skip_patch:
                 raise RuntimeError("--live-url requires --skip-patch")
@@ -212,10 +244,12 @@ def main(argv: list[str] | None = None) -> int:
             # browser использовал pinned target Playwright, а не глобальный пакет.
             # У статического сайта node-зависимостей нет: проверяем опубликованную
             # страницу по HTTP, без браузера.
-            if profile == STATIC_SITE:
+            if mode == SITE:
                 checks.append(static_live_check(args.live_url))
-            else:
+            elif mode == APP:
                 checks.append(live_browser_check(work, args.target_repo, args.live_url))
+            else:
+                raise RuntimeError(f"--live-url is not supported for mode {mode!r}")
         if not checks:
             raise RuntimeError(f"no verification checks discovered for {args.target_repo}")
 
@@ -275,10 +309,11 @@ def main(argv: list[str] | None = None) -> int:
         report = {
             "ok": ok,
             "target": args.target,
-            "profile": profile,
+            "profile": MODE_TO_PROFILE.get(mode, ""),
+            "mode": mode,
             "base_sha": base_sha,
             "head_sha": args.head_sha,
-            "mode": "ref" if args.skip_patch else "patch",
+            "run_mode": "ref" if args.skip_patch else "patch",
             "checks": results,
         }
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -287,7 +322,8 @@ def main(argv: list[str] | None = None) -> int:
             lines = [
                 "## external / verify",
                 f"- result: {'PASS' if ok else 'FAIL'}",
-                f"- mode: {report['mode']}",
+                f"- run: {report['run_mode']}",
+                f"- mode: {report['mode'] or '—'}",
                 f"- profile: {report['profile'] or '—'}",
                 f"- base: `{base_sha[:12]}`",
                 f"- head: `{args.head_sha[:12]}`",

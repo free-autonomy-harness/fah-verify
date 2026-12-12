@@ -1,9 +1,14 @@
 version: 1
 # Проверки external/verify. Не зависят от core/targets/*.yml.
 #
-# profiles: явный профиль target'а. Без записи профиль определяется по
-# содержимому checkout'а (node-app — package.json с зависимостями или
-# vite-конфигом; иначе static-site). Неизвестное имя профиля — ошибка.
+# modes: новый контракт режимов target'а (site | app | python | bot).
+# Приоритетнее profiles:; неизвестное имя режима — ошибка (fail-closed).
+modes:
+  sandbox: app
+  lab: app
+  fain: site
+# profiles: исторические имена-алиасы (static-site -> site, node-app -> app).
+# Оставлены для обратной совместимости; modes: перекрывает их.
 profiles:
   sandbox: node-app
   lab: node-app

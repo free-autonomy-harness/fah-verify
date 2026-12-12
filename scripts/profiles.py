@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Профили внешней проверки: `static-site` и `node-app`.
+"""Режимы/профили внешней проверки: `site`, `app`, `python`, `bot`.
 
-Словарь профилей общий с core (`core/verify/profiles.py`): внешний verifier
-выбирает набор проверок по профилю target'а, core — тот же профиль до PR.
+Контракт общий с `core/verify/profiles.py` (логика портирована копированием,
+без кросс-импортов — external verifier независим):
 
-- `static-site` — статический сайт: структура HTML, локальные ссылки и
-  (после деплоя) HTTP-проверка опубликованной страницы. `npm ci` не нужен:
-  node-зависимостей у такого сайта нет.
-- `node-app` — Node-приложение: полный node-vite набор (`npm ci`, typecheck,
-  unit-тесты, production build, trusted browser smoke).
+- `mode:` — новый контракт: `site | app | python | bot`. Он приоритетен.
+- `profile:`/`profiles:` — обратная совместимость: `static-site` -> `site`,
+  `node-app`/`node-vite` -> `app`. Скаляр и список допустимы.
+- Если ничего не объявлено — режим определяется по содержимому checkout'а
+  (bot > python > app > site).
+- Неизвестное имя режима/профиля — ошибка (fail-closed), а не «всё зелёное».
 
-Fail-closed: неизвестное имя профиля — ошибка, а не «всё зелёное».
+Проверки:
+- `site` — статический сайт: структура HTML, локальные ссылки, live-URL.
+- `app` — Node/Vite-приложение: `npm ci`, typecheck, unit-тесты, build,
+  trusted browser smoke.
+- `python` — Python-проект: компиляция, unittest, артефакты, секрет-гигиена.
+- `bot` — Python-бот: то же плюс маркеры bot-репозитория и bot-секреты.
 """
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from pathlib import Path
 from typing import Any
@@ -28,12 +35,58 @@ NODE_APP = "node-app"
 NODE_VITE = "node-vite"
 ALIASES: dict[str, str] = {NODE_VITE: NODE_APP}
 KNOWN_PROFILES: tuple[str, ...] = (STATIC_SITE, NODE_APP)
+
+# Универсальные режимы verify. `mode:` — новый контракт, `profile:`
+# остаётся обратной совместимостью и маппится на режим.
+SITE = "site"
+APP = "app"
+PYTHON = "python"
+BOT = "bot"
+PROFILE_TO_MODE: dict[str, str] = {
+    STATIC_SITE: SITE,
+    NODE_APP: APP,
+    NODE_VITE: APP,
+}
+MODE_TO_PROFILE: dict[str, str] = {SITE: STATIC_SITE, APP: NODE_APP}
+KNOWN_MODES: tuple[str, ...] = (SITE, APP, PYTHON, BOT)
+
 VITE_CONFIGS = (
     "vite.config.ts",
     "vite.config.js",
     "vite.config.mts",
     "vite.config.mjs",
 )
+
+# Маркеры bot-репозитория (серверный бот, например Telegram-инфлюенсер).
+BOT_FILES = ("bot.py", "run_bot.py")
+BOT_DIRS = ("bot", "telegram", "discord")
+BOT_ENV_RE = re.compile(r"(TELEGRAM|BOT|DISCORD)_.*_(TOKEN|KEY|SECRET)")
+
+# Мусор, который не должен попадать в проверку секретов/маркеров и компиляцию.
+SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    "node_modules",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+}
+
+
+def fail_check(name: str, message: str, *, timeout_seconds: int = 60) -> dict[str, Any]:
+    """Проверка-заглушка, которая всегда падает с понятным сообщением.
+
+    Fail-closed: задекларированный режим обязан упасть, если окружение
+    неполное, а не молча пройти.
+    """
+    return {
+        "name": name,
+        "run": f"echo {shlex.quote(message)} >&2; exit 1",
+        "timeout_seconds": int(timeout_seconds),
+        "fail_guard": True,
+    }
 
 
 def normalize_profile(name: str) -> str:
@@ -47,6 +100,22 @@ def normalize_profile(name: str) -> str:
     return key
 
 
+def normalize_mode(name: str) -> str:
+    """Канонический режим (site|app|python|bot); неизвестное — ошибка.
+
+    Принимает и исторические имена профилей (static-site, node-app,
+    node-vite), маппя их через PROFILE_TO_MODE.
+    """
+    key = str(name or "").strip()
+    if key in PROFILE_TO_MODE:
+        return PROFILE_TO_MODE[key]
+    if key not in KNOWN_MODES:
+        raise RuntimeError(
+            f"unknown verification mode {name!r}; known: {list(KNOWN_MODES)}"
+        )
+    return key
+
+
 def _package(workdir: Path) -> dict[str, Any]:
     """package.json как объект; битый JSON — ошибка (fail-closed)."""
     path = workdir / "package.json"
@@ -55,28 +124,27 @@ def _package(workdir: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"cannot detect verification profile: invalid package.json: {exc}") from exc
+        raise RuntimeError(
+            f"cannot detect verification mode: invalid package.json: {exc}"
+        ) from exc
     if not isinstance(data, dict):
-        raise RuntimeError("cannot detect verification profile: package.json must be an object")
+        raise RuntimeError("cannot detect verification mode: package.json must be an object")
     return data
 
 
-def detect_profile(workdir: Path) -> str:
-    """Auto-detect профиля по содержимому checkout'а.
-
-    Node-приложение — проект с vite (зависимость `vite` или `vite.config.*`):
-    именно такие target'ы гоняют полный node-vite набор. Статический сайт может
-    держать `package.json` ради сборки на чистом node (как `fain`:
-    скрипты `node --check`/`node --test`, без deps) — такой репозиторий
-    остаётся `static-site`.
-    """
-    package = _package(workdir)
-    if not package:
-        return STATIC_SITE
-    dependencies = {
+def _package_dependencies(package: dict[str, Any]) -> dict[str, Any]:
+    return {
         **(package.get("dependencies") or {}),
         **(package.get("devDependencies") or {}),
     }
+
+
+def detect_profile(workdir: Path) -> str:
+    """Auto-detect профиля по содержимому checkout'а (историческое API)."""
+    package = _package(workdir)
+    if not package:
+        return STATIC_SITE
+    dependencies = _package_dependencies(package)
     has_vite_config = any((workdir / name).exists() for name in VITE_CONFIGS)
     if "vite" in dependencies or has_vite_config:
         return NODE_APP
@@ -99,6 +167,88 @@ def profile_conflict(workdir: Path, profile: str) -> str:
     return ""
 
 
+def _has_html(workdir: Path) -> bool:
+    return any(workdir.rglob("*.html"))
+
+
+def _has_node_vite(workdir: Path) -> bool:
+    try:
+        package = _package(workdir)
+    except RuntimeError:
+        # Битый package.json: режим определить нельзя, но auto-detect не должен
+        # молча уводить в «сайт». Пробрасываем ошибку.
+        raise
+    if not package:
+        return False
+    if "vite" in _package_dependencies(package):
+        return True
+    return any((workdir / name).exists() for name in VITE_CONFIGS)
+
+
+def _has_python(workdir: Path) -> bool:
+    return any(
+        (workdir / name).is_file()
+        for name in ("pyproject.toml", "requirements.txt", "requirements.in", "setup.py")
+    )
+
+
+def _has_bot_markers(workdir: Path) -> bool:
+    for name in BOT_FILES:
+        if (workdir / name).is_file():
+            return True
+    for name in BOT_DIRS:
+        if (workdir / name).is_dir():
+            return True
+    # Ссылки на bot-секреты в коде (без чтения значений — только паттерн).
+    try:
+        for path in workdir.rglob("*"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            if any(part in SKIP_DIRS for part in path.parts):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if BOT_ENV_RE.search(text):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def detect_mode(workdir: Path) -> str:
+    """Автодетект режима по содержимому checkout'а.
+
+    Приоритет: bot > python > app > site. Если ничего не подошло — site
+    (без HTML в нестрогом режиме набор проверок пуст).
+    """
+    workdir = Path(workdir)
+    if _has_bot_markers(workdir):
+        return BOT
+    if _has_python(workdir):
+        return PYTHON
+    if _has_node_vite(workdir):
+        return APP
+    if _has_html(workdir):
+        return SITE
+    return SITE
+
+
+def resolve_mode(declared_mode: str, declared_profile: str, workdir: Path) -> str:
+    """Эффективный режим: `mode:` > `profile:` (алиас) > auto-detect.
+
+    Неизвестное объявленное значение — RuntimeError (fail-closed).
+    """
+    mode = str(declared_mode or "").strip()
+    if mode:
+        return normalize_mode(mode)
+    profile = str(declared_profile or "").strip()
+    if profile:
+        return normalize_mode(profile)
+    return detect_mode(Path(workdir))
+
+
 def _helper() -> Path:
     return Path(__file__).with_name("static_site.py")
 
@@ -106,12 +256,11 @@ def _helper() -> Path:
 def static_site_checks(workdir: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     """Проверки статического сайта: структура и локальные ссылки.
 
-    `npm ci` здесь нет и не нужен: профиль `static-site` проверяет сайт без
-    node-зависимостей. В авто-режиме репозиторий без HTML — не сайт, проверки
-    не добавляются; при явном профиле отсутствие входной страницы — ошибка.
+    `npm ci` здесь нет и не нужен. В авто-режиме репозиторий без HTML — не
+    сайт, проверки не добавляются; при явном режиме отсутствие входной
+    страницы — ошибка.
     """
     if not strict and not entry_pages(Path(workdir)):
-        # Репозиторий без HTML — не сайт: набор проверок пустой.
         return []
     helper = shlex.quote(str(_helper()))
     root = shlex.quote(str(workdir))
@@ -133,15 +282,211 @@ def static_site_checks(workdir: Path, *, strict: bool = False) -> list[dict[str,
 def node_app_checks(workdir: Path, target_repo: str) -> list[dict[str, Any]]:
     """Полный node-vite набор для Node-приложения.
 
-    Профиль объявлен явно, а репозиторий не похож на Node-приложение, —
+    Режим объявлен явно, а репозиторий не похож на Node-приложение, —
     ошибка: молча пропустить проверки нельзя (fail-closed).
     """
     if package_metadata(workdir) is None:
         raise RuntimeError(
-            "profile node-app requires a Node application: package.json with "
+            "mode app (profile node-app) requires a Node application: package.json with "
             "'vite' in dependencies/devDependencies or a vite.config.* file in repo root"
         )
     return discover_checks(workdir, target_repo)
+
+
+def _py_sources(workdir: Path) -> list[Path]:
+    """Python-файлы для проверки компиляции (без артефактов и зависимостей)."""
+    sources: list[Path] = []
+    for path in Path(workdir).rglob("*.py"):
+        try:
+            relative = path.relative_to(workdir)
+        except ValueError:
+            relative = path
+        if any(part in SKIP_DIRS for part in relative.parts):
+            continue
+        sources.append(path)
+    return sorted(sources)
+
+
+# Компиляция пишет .pyc; уводим кэш из checkout'а, чтобы проверка артефактов
+# не падала на собственном выводе.
+_PYCACHE_PREFIX = "/tmp/fah-verify-pycache"
+
+
+def python_checks(workdir: Path) -> list[dict[str, Any]]:
+    """Проверки режима python: компиляция, тесты, артефакты, секреты.
+
+    Только stdlib и содержимое репо — никаких внешних сервисов.
+    """
+    workdir = Path(workdir)
+    sources = _py_sources(workdir)
+    checks: list[dict[str, Any]] = []
+
+    if sources:
+        src_list = " ".join(shlex.quote(str(path)) for path in sources)
+        checks.append(
+            {
+                "name": "python-compile",
+                "run": f"PYTHONPYCACHEPREFIX={_PYCACHE_PREFIX} python3 -m py_compile {src_list}",
+                "timeout_seconds": 120,
+            }
+        )
+    else:
+        checks.append(
+            fail_check(
+                "python-compile",
+                f"mode {PYTHON}: no Python sources (*.py) to compile",
+            )
+        )
+
+    if (workdir / "tests").is_dir():
+        checks.append(
+            {
+                "name": "python-tests",
+                "run": "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q",
+                "timeout_seconds": 300,
+            }
+        )
+    else:
+        checks.append(
+            fail_check(
+                "python-tests",
+                f"mode {PYTHON}: no tests/ directory — fail-closed, unittest not found",
+            )
+        )
+
+    checks.append(
+        {
+            "name": "python-artefacts",
+            "run": (
+                "test ! -d __pycache__ && "
+                "test ! -d tests/__pycache__ && "
+                "test ! -d .pytest_cache && "
+                "test ! -d dist && "
+                "test ! -d build"
+            ),
+            "timeout_seconds": 60,
+        }
+    )
+
+    checks.append(
+        {
+            "name": "python-secrets",
+            "run": (
+                "if grep -RInE '(TELEGRAM|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)[[:space:]]*[:=][[:space:]]*[\"'][A-Za-z0-9_-]{16,}[\"'] "
+                "--exclude-dir=.git --exclude-dir=__pycache__ --exclude-dir=.pytest_cache "
+                "--exclude-dir=node_modules --exclude-dir=dist --exclude-dir=build . ; then "
+                "echo \"hardcoded secret found\"; exit 1; fi"
+            ),
+            "timeout_seconds": 60,
+        }
+    )
+    return checks
+
+
+def bot_checks(workdir: Path) -> list[dict[str, Any]]:
+    """Проверки режима bot: компиляция, тесты, артефакты, bot-секреты.
+
+    Бот — серверный Python-проект; токенов в коде быть не должно. Внешние
+    сервисы не используются.
+    """
+    workdir = Path(workdir)
+    checks = python_checks(workdir)
+    # Имена и сообщения bot-режима: отчёт должен отличать бота от библиотеки.
+    renames = {
+        "python-compile": "bot-compile",
+        "python-tests": "bot-tests",
+        "python-artefacts": "bot-artefacts",
+        "python-secrets": "bot-secrets",
+    }
+    for check in checks:
+        check["name"] = renames.get(str(check["name"]), check["name"])
+        if check.get("fail_guard"):
+            check["run"] = check["run"].replace(
+                f"mode {PYTHON}:", f"mode {BOT}:"
+            )
+    for check in checks:
+        if check["name"] == "bot-secrets":
+            check["run"] = (
+                "if grep -RInE '(TELEGRAM_BOT_TOKEN|BOT_TOKEN|DISCORD_TOKEN|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)[[:space:]]*[:=][[:space:]]*[\"'][A-Za-z0-9_-]{16,}[\"'] "
+                "--exclude-dir=.git --exclude-dir=__pycache__ --exclude-dir=.pytest_cache "
+                "--exclude-dir=node_modules --exclude-dir=dist --exclude-dir=build . ; then "
+                "echo \"hardcoded secret found\"; exit 1; fi"
+            )
+    return checks
+
+
+def profile_checks(
+    workdir: Path,
+    target_repo: str,
+    profile: str,
+    *,
+    strict: bool = False,
+) -> list[dict[str, Any]]:
+    """Проверки по имени профиля (историческое API, fail-closed)."""
+    name = normalize_profile(profile)
+    mode = PROFILE_TO_MODE[name]
+    if mode == SITE:
+        conflict = profile_conflict(Path(workdir), name)
+        if conflict:
+            raise RuntimeError(conflict)
+        return static_site_checks(workdir, strict=strict)
+    return node_app_checks(workdir, target_repo)
+
+
+def mode_checks(
+    workdir: Path,
+    target_repo: str,
+    mode: str,
+    *,
+    strict: bool = False,
+) -> list[dict[str, Any]]:
+    """Проверки по режиму (site|app|python|bot); неизвестный — RuntimeError."""
+    name = normalize_mode(mode)
+    workdir = Path(workdir)
+    if name == SITE:
+        conflict = profile_conflict(workdir, STATIC_SITE)
+        if conflict:
+            raise RuntimeError(conflict)
+        return static_site_checks(workdir, strict=strict)
+    if name == APP:
+        return node_app_checks(workdir, target_repo)
+    if name == PYTHON:
+        return python_checks(workdir)
+    return bot_checks(workdir)
+
+
+def manifest_mode(manifest: dict[str, Any]) -> str:
+    """Режим, объявленный полем `mode:` манифеста ('' — не объявлен)."""
+    return str(manifest.get("mode") or "").strip()
+
+
+def manifest_profiles(manifest: dict[str, Any]) -> list[str]:
+    """Профили манифеста (`profile:` и/или `profiles:`) без канонизации."""
+    names: list[str] = []
+    declared = str(manifest.get("profile") or "").strip()
+    if declared:
+        names.append(declared)
+    for item in manifest.get("profiles") or []:
+        name = str(item).strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def modes_from_manifest(manifest: dict[str, Any]) -> list[str]:
+    """Режимы манифеста: явный `mode:` приоритетен, иначе профили-алиасы.
+
+    Возвращает список режимов; неизвестное значение — RuntimeError.
+    """
+    mode = manifest_mode(manifest)
+    if mode:
+        return [normalize_mode(mode)]
+    modes: list[str] = []
+    for name in manifest_profiles(manifest):
+        resolved = normalize_mode(name)
+        if resolved not in modes:
+            modes.append(resolved)
+    return modes
 
 
 def static_live_check(live_url: str) -> dict[str, Any]:
@@ -154,35 +499,35 @@ def static_live_check(live_url: str) -> dict[str, Any]:
     }
 
 
-def profile_checks(
-    workdir: Path,
-    target_repo: str,
-    profile: str,
-    *,
-    strict: bool = False,
-) -> list[dict[str, Any]]:
-    """Проверки профиля; неизвестный профиль — RuntimeError (fail-closed)."""
-    name = normalize_profile(profile)
-    if name == STATIC_SITE:
-        conflict = profile_conflict(Path(workdir), name)
-        if conflict:
-            raise RuntimeError(conflict)
-        return static_site_checks(workdir, strict=strict)
-    return node_app_checks(workdir, target_repo)
-
-
 __all__ = [
     "ALIASES",
+    "APP",
+    "BOT",
+    "KNOWN_MODES",
     "KNOWN_PROFILES",
+    "MODE_TO_PROFILE",
     "NODE_APP",
     "NODE_VITE",
+    "PROFILE_TO_MODE",
+    "PYTHON",
+    "SITE",
     "STATIC_SITE",
+    "bot_checks",
+    "detect_mode",
     "detect_profile",
+    "fail_check",
     "live_browser_check",
+    "manifest_mode",
+    "manifest_profiles",
+    "mode_checks",
+    "modes_from_manifest",
     "node_app_checks",
+    "normalize_mode",
     "normalize_profile",
     "profile_checks",
     "profile_conflict",
+    "python_checks",
+    "resolve_mode",
     "static_live_check",
     "static_site_checks",
 ]
