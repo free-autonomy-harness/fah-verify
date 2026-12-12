@@ -78,6 +78,9 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   `z-ai/glm-5.3-flash`; до этого minimax — дважды unavailable на kernel PR
   core#59, max_tokens поднят до 16384).
 - Fail-closed: нет `REVIEW_API_KEY` → failure; непарсимый ответ → failure.
+- Результат публикуется обычным комментарием в PR; GitHub review
+  (`APPROVE`/`REQUEST_CHANGES`) не создаётся. Merge-гейт — только check run
+  `meta-review` на head SHA.
 
 Триггеры: `repository_dispatch` (`meta-review`), `pull_request` с label
 `harness:meta-edit`, `workflow_dispatch`.

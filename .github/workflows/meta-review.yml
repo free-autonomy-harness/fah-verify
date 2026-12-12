@@ -120,7 +120,10 @@ jobs:
           echo "name=${repo##*/}" >> "$GITHUB_OUTPUT"
 
       # Доверенный App-токен на репозиторий PR: чтение PR/файлов + check runs
-      # и комментарии. Права узкие: contents read, checks write, issues write.
+      # и комментарии. У комментария к PR должен быть effective
+      # pull-requests: write — без него GitHub отвечает 403. issues: write
+      # остаётся для чтения связанных issues. Права узкие: contents read,
+      # checks write, issues write, pull-requests write.
       - name: Work App token
         id: work
         uses: actions/create-github-app-token@v2
@@ -132,6 +135,7 @@ jobs:
           permission-contents: read
           permission-checks: write
           permission-issues: write
+          permission-pull-requests: write
 
       - name: Review meta-edit PR
         id: review

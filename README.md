@@ -110,7 +110,9 @@ Branch protection для `fah-verify` применяется автоматич�
 Ревьюер читает diff PR, урок/issue из `memory/published.json`, спрашивает LLM
 по NVIDIA-маршруту (модель по умолчанию переопределяется переменной
 `REVIEW_MODEL`, 현재 `z-ai/glm-5.3-flash`), публикует check run `meta-review`
-(success = approve, failure = reject).
+(success = approve, failure = reject) и обычный комментарий в PR с причинами
+вердикта. GitHub review (`APPROVE`/`REQUEST_CHANGES`) не создаётся:
+единственным merge-гейтом остаётся check run `meta-review`.
 
 Fail-closed: нет `REVIEW_API_KEY` → failure («reviewer unavailable»);
 непарсимый ответ LLM → failure; любой сбой → failure с причиной; fallback-шаг
@@ -121,7 +123,9 @@ Fail-closed: нет `REVIEW_API_KEY` → failure («reviewer unavailable»);
 
 Настройка: секрет `REVIEW_API_KEY` (отдельный ключ ревьюера, не ключ агента);
 App `free-autonomy-harness-bot` установлен на репо с meta-edit PR с правами
-`Checks: write` + `Issues: write` + `Contents: read`.
+`Checks: write` + `Issues: write` + `Pull requests: write` + `Contents: read`.
+`Pull requests: write` обязателен GitHub App для комментария к PR; скрипт
+публикует именно обычный issue-comment, а не GitHub review.
 
 Промпты: `review/meta_review_prompt.md`, `review/kernel_review_prompt.md`;
 код: `scripts/meta_review.py`; тесты: `tests/test_meta_review.py`.

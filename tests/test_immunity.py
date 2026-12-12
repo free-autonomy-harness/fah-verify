@@ -37,6 +37,27 @@ class VerifyImmunityTest(unittest.TestCase):
                 self.assertNotIn(m2.group(1).strip("\"'"), ("all", "*"),
                                  f"{wf.name}: token step без ограничения репозиториев")
 
+    def test_meta_review_token_has_pr_comment_permissions(self) -> None:
+        # GitHub App публикует комментарий к PR через issue-comment API.
+        # Без effective pull_requests:write workflow получает 403, поэтому
+        # причины вердикта не видны в PR.
+        workflow = yaml.safe_load(
+            (ROOT / ".github" / "workflows" / "meta-review.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        steps = workflow["jobs"]["review"]["steps"]
+        token_step = next(
+            step
+            for step in steps
+            if step.get("uses", "").startswith("actions/create-github-app-token@")
+        )
+        token_with = token_step["with"]
+        self.assertEqual(token_with["permission-contents"], "read")
+        self.assertEqual(token_with["permission-checks"], "write")
+        self.assertEqual(token_with["permission-issues"], "write")
+        self.assertEqual(token_with["permission-pull-requests"], "write")
+
     def test_scripts_do_not_import_core_or_work(self) -> None:
         # verify не должен импортировать код харнеса: иначе правка core
         # агентом меняла бы и проверяющего.

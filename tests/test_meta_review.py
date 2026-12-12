@@ -138,6 +138,41 @@ class FakeGH:
         self.comments.append(body)
 
 
+class GitHubCommentTest(unittest.TestCase):
+    """Публикация причины — обычный issue-comment, не GitHub review."""
+
+    def test_comment_uses_issue_comment_endpoint_not_review(self) -> None:
+        captured: dict[str, object] = {}
+
+        class Response:
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"id": 1}'
+
+        def fake_urlopen(req: object, timeout: int = 0) -> Response:
+            captured["url"] = req.full_url  # type: ignore[attr-defined]
+            captured["method"] = req.get_method()  # type: ignore[attr-defined]
+            captured["payload"] = json.loads(req.data)  # type: ignore[attr-defined]
+            return Response()
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            meta_review.GitHub("token").comment(REPO, 7, "причина reject")
+
+        url = str(captured["url"])
+        self.assertEqual(
+            url,
+            "https://api.github.com/repos/free-autonomy-harness/harness-work/issues/7/comments",
+        )
+        self.assertNotIn("/reviews", url)
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["payload"], {"body": "причина reject"})
+
+
 class NvidiaCallTest(unittest.TestCase):
     """Регрессия 2026-12-08: у reasoning-моделей пустой content при малом
     max_tokens; бюджет увеличен, диагностика различает «нет ответа» и
@@ -308,6 +343,33 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(len(gh.check_runs), 1)
         self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
         self.assertIn("противоречит уроку", gh.comments[0])
+
+    def test_comment_403_does_not_change_verdict_or_check_run_gate(self) -> None:
+        for verdict, conclusion in (("approve", "success"), ("reject", "failure")):
+            with self.subTest(verdict=verdict):
+                gh = FakeGH(
+                    comment_error=meta_review.GitHubError(
+                        403,
+                        "Resource not accessible by integration",
+                        "/issues/7/comments",
+                    )
+                )
+                llm, _ = self._llm(verdict, "причина вердикта")
+                result = meta_review.review_pull(
+                    gh,
+                    repo=REPO,
+                    pr_number=7,
+                    review_api_key="secret",
+                    llm=llm,
+                )
+
+                self.assertEqual(result["verdict"], verdict)
+                self.assertEqual(result["conclusion"], conclusion)
+                self.assertFalse(result["comment_posted"])
+                self.assertIn("GitHub API 403", result["comment_error"])
+                self.assertTrue(result["check_posted"])
+                self.assertEqual(len(gh.check_runs), 1)
+                self.assertEqual(gh.check_runs[0]["conclusion"], conclusion)
 
     def test_check_run_uses_pr_head_sha(self) -> None:
         gh = FakeGH()

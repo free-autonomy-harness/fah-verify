@@ -230,6 +230,13 @@ class GitHub:
         return data if isinstance(data, dict) else {}
 
     def comment(self, repo: str, number: int, body: str) -> None:
+        """Опубликовать обычный комментарий к issue/PR.
+
+        Намеренно не создаём GitHub pull request review: COMMENT/APPROVE/
+        REQUEST_CHANGES — отдельный контракт, который может участвовать в
+        branch protection. Причина вердикта публикуется обычным issue-comment,
+        а единственным merge-гейтом остаётся check run ``meta-review``.
+        """
         self.post(f"/repos/{repo}/issues/{number}/comments", {"body": body})
 
 
