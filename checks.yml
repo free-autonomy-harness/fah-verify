@@ -12,6 +12,8 @@ modes:
   fain: site
   console: app
   core: python
+  fah-docs: python
+  fah-shell: python
 # profiles: исторические имена-алиасы (static-site -> site, node-app -> app).
 # Оставлены для обратной совместимости; modes: перекрывает их.
 profiles:
