@@ -34,10 +34,71 @@ function saveDiagnostics(name, data) {
   fs.writeFileSync(path.join(artifactsDir(), name), JSON.stringify(data, null, 2));
 }
 
-async function waitHttp(url, timeoutMs = 30000) {
+// Preview запускается из scripts.preview, а при его отсутствии — локальным
+// vite binary: target не обязан объявлять preview script (#172). Явная ошибка
+// вместо 30-секундного `fetch failed`, если запускать нечего.
+function previewCommand(workdir) {
+  let scripts = {};
+  try {
+    const packageData = JSON.parse(
+      fs.readFileSync(path.join(workdir, "package.json"), "utf8"),
+    );
+    scripts = (packageData && packageData.scripts) || {};
+  } catch (_) {
+    scripts = {};
+  }
+  if (String(scripts.preview || "").trim()) {
+    return {
+      command: "npm",
+      args: ["run", "preview", "--", "--host", "127.0.0.1", "--port", "4173"],
+    };
+  }
+  const viteBin = path.join(workdir, "node_modules", ".bin", "vite");
+  if (fs.existsSync(viteBin)) {
+    return { command: viteBin, args: ["preview", "--host", "127.0.0.1", "--port", "4173"] };
+  }
+  throw new Error(
+    `preview unavailable: package.json has no "preview" script and no local vite binary in ${workdir}`,
+  );
+}
+
+function startPreview(workdir) {
+  const spec = previewCommand(workdir);
+  const env = {
+    PATH: process.env.PATH || "/usr/bin:/bin",
+    HOME: process.env.HOME || "/tmp",
+    LANG: process.env.LANG || "C.UTF-8",
+    CI: "1",
+  };
+  const child = spawn(spec.command, spec.args, {
+    cwd: workdir,
+    env,
+    detached: true,
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr = (stderr + String(chunk)).slice(-4000);
+  });
+  // Падение preview не должно ждать waitHttp: возвращаем один понятный отказ.
+  const failure = new Promise((_, reject) => {
+    child.on("error", (error) => {
+      reject(new Error(`preview failed to start: ${error.message}`));
+    });
+    child.on("close", (code, signal) => {
+      const detail = stderr.trim() || `exit ${signal || code}`;
+      reject(new Error(`preview exited: ${detail}`));
+    });
+  });
+  failure.catch(() => { /* handled через Promise.race или после успешного smoke */ });
+  return { child, failure };
+}
+
+async function waitHttp(url, timeoutMs = 30000, signal) {
   const deadline = Date.now() + timeoutMs;
   let last = "not requested";
   while (Date.now() < deadline) {
+    if (signal && signal.aborted) throw new Error("preview stopped before HTTP readiness");
     try {
       const response = await fetch(url, { redirect: "follow" });
       if (response.status === 200) return response;
@@ -164,23 +225,21 @@ async function main() {
     return;
   }
   let preview;
+  let previewFailure;
   try {
     const baseUrl = options.liveUrl || `http://127.0.0.1:4173${options.basePath}`;
+    const waitAbort = new AbortController();
     if (!options.liveUrl) {
-      const env = {
-        PATH: process.env.PATH || "/usr/bin:/bin",
-        HOME: process.env.HOME || "/tmp",
-        LANG: process.env.LANG || "C.UTF-8",
-        CI: "1",
-      };
-      preview = spawn("npm", ["run", "preview", "--", "--host", "127.0.0.1", "--port", "4173"], {
-        cwd: options.workdir,
-        env,
-        detached: true,
-        stdio: "ignore",
-      });
+      const started = startPreview(options.workdir);
+      preview = started.child;
+      previewFailure = started.failure;
+      // Отменяем HTTP-ожидание сразу: иначе его таймеры держат процесс ещё
+      // 30 секунд после уже понятной ошибки preview.
+      previewFailure.catch(() => waitAbort.abort());
     }
-    await waitHttp(baseUrl);
+    const ready = waitHttp(baseUrl, 30000, waitAbort.signal);
+    ready.catch(() => { /* отказ уже вернул Promise.race */ });
+    await (previewFailure ? Promise.race([ready, previewFailure]) : ready);
     await checkHtmlAssets(baseUrl);
     await browserSmoke(baseUrl, options.liveUrl ? "live-smoke" : "production-smoke");
     console.log(`production browser smoke passed: ${baseUrl}`);
@@ -201,4 +260,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { isLoadingPlaceholder, validateHtml, waitForRendered };
+module.exports = { isLoadingPlaceholder, validateHtml, waitForRendered, previewCommand, startPreview };

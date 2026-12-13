@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -60,6 +61,93 @@ class LoadingPlaceholderTest(unittest.TestCase):
         results = json.loads(proc.stdout)
         for text, got, want in results:
             self.assertEqual(got, want, f"isLoadingPlaceholder({text!r}) = {got}, want {want}")
+
+
+class PreviewLaunchTest(unittest.TestCase):
+    """#172: отсутствие preview script не должно превращаться в `fetch failed`.
+
+    preview берётся из `npm run preview`, иначе из локального vite binary.
+    Если запускать нечего — мгновенная внятная ошибка; если preview умер —
+    его stderr сразу попадает в отказ, без 30-секундного ожидания HTTP.
+    """
+
+    def workdir(self, root: Path, preview: str | None = None) -> None:
+        scripts = {"build": "vite build"}
+        if preview is not None:
+            scripts["preview"] = preview
+        (root / "package.json").write_text(json.dumps({"scripts": scripts}))
+
+    def resolve(self, root: Path) -> dict:
+        code = (
+            f"const {{ previewCommand }} = require({json.dumps(str(SCRIPT))});"
+            f"console.log(JSON.stringify(previewCommand({json.dumps(str(root))})));"
+        )
+        proc = subprocess.run(["node", "-e", code], text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_package_preview_script_takes_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.workdir(root, preview="vite preview")
+            spec = self.resolve(root)
+            self.assertEqual(spec["command"], "npm")
+            self.assertEqual(spec["args"][:2], ["run", "preview"])
+            self.assertIn("4173", spec["args"])
+
+    def test_falls_back_to_local_vite_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.workdir(root)
+            vite = root / "node_modules" / ".bin" / "vite"
+            vite.parent.mkdir(parents=True)
+            vite.write_text("")
+            spec = self.resolve(root)
+            self.assertEqual(Path(spec["command"]), vite)
+            self.assertEqual(spec["args"][:1], ["preview"])
+
+    def smoke(self, root: Path) -> tuple[subprocess.CompletedProcess[str], float]:
+        env = dict(os.environ)
+        env["RUNNER_TEMP"] = str(root / "runner")
+        started = time.monotonic()
+        proc = subprocess.run(
+            [
+                "node", str(SCRIPT),
+                "--workdir", str(root),
+                "--base-path", "/repo/",
+                "--render-timeout", "2000",
+            ],
+            text=True, capture_output=True, env=env, timeout=60,
+        )
+        return proc, time.monotonic() - started
+
+    def test_no_preview_and_no_vite_fails_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.workdir(root)
+            proc, elapsed = self.smoke(root)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("preview unavailable", proc.stderr)
+            self.assertLess(elapsed, 10, "отсутствие preview не должно ждать HTTP-таймаут")
+
+    def test_crashed_preview_reports_stderr_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.workdir(root)
+            vite = root / "node_modules" / ".bin" / "vite"
+            vite.parent.mkdir(parents=True)
+            vite.write_text(
+                "#!/bin/sh\n"
+                "echo 'npm error Missing script: \"preview\"' >&2\n"
+                "echo 'vite preview failed' >&2\n"
+                "exit 1\n"
+            )
+            vite.chmod(0o755)
+            proc, elapsed = self.smoke(root)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("preview exited:", proc.stderr)
+            self.assertIn('Missing script: "preview"', proc.stderr)
+            self.assertLess(elapsed, 10, "упавший preview не должен ждать HTTP-таймаут")
 
 
 class BrowserSmokeFixtureTest(unittest.TestCase):
