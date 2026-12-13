@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""P-H2.7b: независимый LLM-ревьюер meta-edit и kernel PR.
+"""P-H2.7b: независимый LLM-ревьюер meta-edit, kernel и manual-channel PR.
 
 Ревьюер живёт во внешнем репозитории проверяющего, куда у ворка агента нет
 пути. Он читает diff PR и публикует check run ``meta-review`` на head SHA PR.
-Два режима (выбор по самому PR, без параметров):
+Существующие режимы выбираются по самому PR, без параметров:
 
 - **meta-edit** (label ``harness:meta-edit``): читает урок-источник
   (lesson id из тела PR + снимок ``memory/published.json`` в
@@ -13,6 +13,11 @@
   на соответствие задаче из issue (body PR → ``issues/<n>`` → issue в том же
   репозитории) и на безопасность (immune-пути ``manage-settings/`` и
   ``verify/`` запрещены).
+
+Дополнительно существует **manual-channel**: этот режим включается только
+явным CLI-флагом ``--mode manual-channel`` и никогда не выводится из имени
+ветки. Он требует строгий channel id и точный head SHA; issue-контекст можно
+передать из другого репозитория явно.
 
 Fail-closed по всем фронтам:
 
@@ -47,6 +52,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROMPT_PATH = ROOT / "review" / "meta_review_prompt.md"
 KERNEL_PROMPT_PATH = ROOT / "review" / "kernel_review_prompt.md"
 TARGET_REGISTER_PROMPT_PATH = ROOT / "review" / "target_register_review_prompt.md"
+MANUAL_CHANNEL_PROMPT_PATH = ROOT / "review" / "manual_channel_review_prompt.md"
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = "moonshotai/kimi-k3.1-pro"
@@ -59,6 +65,8 @@ DEFAULT_MODEL = "moonshotai/kimi-k3.1-pro"
 FALLBACK_MODELS = ("z-ai/glm-5.3-flash",)
 CHECK_RUN_NAME = "meta-review"
 PR_LABEL = "harness:meta-edit"
+MODE_AUTO = "auto"
+MODE_MANUAL_CHANNEL = "manual-channel"
 
 # Allow-list P-H2.5: только literal exact paths относительно корня
 # target-репозитория (именно так их отдаёт GitHub PR files API). Никакой
@@ -88,6 +96,14 @@ _KERNEL_BRANCH_RE = re.compile(r"^harness/issue-\d+(-[A-Za-z0-9_.-]+)*$")
 _TARGET_REGISTER_BRANCH_RE = re.compile(r"^harness/target-register/([a-z0-9-]+)$")
 _ISSUE_REF_RE = re.compile(r"issues/(\d+)")
 _KERNEL_ISSUE_BRANCH_RE = re.compile(r"^harness/issue-(\d+)")
+# Manual-channel принимает только короткий lowercase-id без path/shell-символов.
+# Имя ветки сюда намеренно не попадает: manual-channel включается только явным
+# CLI-флагом.
+_MANUAL_CHANNEL_ID_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$"
+)
+_EXACT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_REPO_FULL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Immune-пути (manage-settings/, verify/) — kernel PR не должен их трогать;
 # дублирует одноимённый гейт merger'а (defense in depth).
 _IMMUNE_PATH_EXACT = frozenset({"manage-settings", "verify"})
@@ -311,6 +327,48 @@ def find_lesson(snapshot: Any, lesson_id: str) -> dict[str, Any] | None:
     return None
 
 
+# ------------------------------------------------------- manual-channel guards
+def validate_manual_channel_context(
+    *,
+    channel_id: str,
+    head_sha: str,
+    issue_repo: str = "",
+    issue_number: int = 0,
+) -> tuple[str, str, str, int]:
+    """Проверить явный контракт manual-channel.
+
+    Возвращает нормализованные строки без изменения их значения: пробелы,
+    другой регистр или неполный issue-контекст считаются ошибкой, а не
+    молчаливым исправлением. Пустой channel id и неполный SHA запрещены.
+    """
+    raw_channel = str(channel_id or "")
+    if not _MANUAL_CHANNEL_ID_RE.fullmatch(raw_channel):
+        raise ReviewError(
+            "manual-channel requires a strict channel_id "
+            "(1-64 lowercase chars, [a-z0-9._-], alphanumeric boundaries)"
+        )
+
+    raw_sha = str(head_sha or "")
+    if not _EXACT_SHA_RE.fullmatch(raw_sha):
+        raise ReviewError(
+            "manual-channel requires an exact 40-character lowercase head SHA"
+        )
+
+    raw_issue_repo = str(issue_repo or "")
+    issue_num = int(issue_number or 0)
+    if bool(raw_issue_repo) != bool(issue_num):
+        raise ReviewError(
+            "manual-channel issue context requires both issue_repo and issue_number"
+        )
+    if raw_issue_repo and not _REPO_FULL_NAME_RE.fullmatch(raw_issue_repo):
+        raise ReviewError(
+            f"manual-channel issue_repo must be owner/name, got {raw_issue_repo!r}"
+        )
+    if issue_num < 0:
+        raise ReviewError("manual-channel issue_number must be positive")
+    return raw_channel, raw_sha, raw_issue_repo, issue_num
+
+
 # ---------------------------------------------------------------- kernel mode
 def detect_mode(pr: dict[str, Any], labels: set[str]) -> str:
     """Режим ревью: ``meta-edit`` (старое поведение) или ``kernel``.
@@ -457,6 +515,45 @@ def build_target_register_prompt(
     )
 
 
+def build_manual_channel_prompt(
+    template: str,
+    *,
+    channel_id: str,
+    issue_title: str,
+    issue_body: str,
+    issue_repo: str,
+    issue_number: int,
+    diff: str,
+    title: str,
+    body: str,
+) -> str:
+    """Собрать prompt manual-channel с явно ограниченным контекстом.
+
+    Если issue не передан, ``{{ISSUE}}`` явно сообщает ревьюеру, что
+    догадываться о задаче нельзя и единственный источник контекста — PR.
+    """
+    issue_text = ""
+    if issue_number and issue_repo:
+        issue_text = f"{issue_repo}#{issue_number}\n\n{issue_title}\n\n{issue_body}".strip()
+    else:
+        issue_text = (
+            "Issue-контекст не передан. Используй только заголовок и тело PR; "
+            "не восстанавливай отсутствующую задачу по догадкам."
+        )
+    if len(issue_text) > MAX_LESSON_CHARS:
+        issue_text = issue_text[:MAX_LESSON_CHARS] + "\n... (обрезано)"
+    diff_text = diff or ""
+    if len(diff_text) > MAX_DIFF_CHARS:
+        diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
+    return (
+        template.replace("{{CHANNEL_ID}}", str(channel_id or "")[:64])
+        .replace("{{ISSUE}}", issue_text)
+        .replace("{{DIFF}}", diff_text)
+        .replace("{{PR_TITLE}}", str(title or "")[:500])
+        .replace("{{PR_BODY}}", str(body or "")[:MAX_BODY_CHARS])
+    )
+
+
 def call_nvidia(
     api_key: str,
     *,
@@ -582,11 +679,12 @@ def format_comment(
         "reject": "meta-review: reject",
         "unavailable": "meta-review: reviewer unavailable",
     }.get(verdict, "meta-review")
-    subject = (
-        f"- Issue: `{lesson_id or 'unknown'}`"
-        if mode == "kernel"
-        else f"- Lesson id: `{lesson_id or 'unknown'}`"
-    )
+    if mode == MODE_MANUAL_CHANNEL:
+        subject = f"- Channel: `{lesson_id or 'unknown'}`"
+    elif mode in ("kernel", "target-register"):
+        subject = f"- Issue: `{lesson_id or 'unknown'}`"
+    else:
+        subject = f"- Lesson id: `{lesson_id or 'unknown'}`"
     lines = [
         f"## {title}",
         "",
@@ -616,11 +714,12 @@ def _publish(
 ) -> dict[str, Any]:
     """Опубликовать комментарий и check run по готовому вердикту."""
     mode = str(result.get("mode") or "meta-edit")
-    subject = (
-        f"issue #{result.get('issue')}"
-        if mode in ("kernel", "target-register")
-        else str(result.get("lesson_id") or "")
-    )
+    if mode == MODE_MANUAL_CHANNEL:
+        subject = str(result.get("channel_id") or "unknown")
+    elif mode in ("kernel", "target-register"):
+        subject = f"issue #{result.get('issue')}"
+    else:
+        subject = str(result.get("lesson_id") or "")
     comment_body = format_comment(
         verdict=str(result.get("verdict") or "reject"),
         reasons=list(result.get("reasons") or []),
@@ -639,6 +738,11 @@ def _publish(
 
     summary = "\n".join(f"- {reason}" for reason in result.get("reasons") or []) or "- (без причин)"
     verdict = str(result.get("verdict") or "reject")
+    context_kind = (
+        "Channel"
+        if mode == MODE_MANUAL_CHANNEL
+        else ("Issue" if mode in ("kernel", "target-register") else "Lesson")
+    )
     gh.create_check_run(
         repo,
         head_sha,
@@ -649,8 +753,7 @@ def _publish(
             else "meta-review: reviewer unavailable"
         ),
         summary=(
-            f"{'Issue' if mode in ('kernel', 'target-register') else 'Lesson'}: "
-            f"`{subject or 'unknown'}`\n\n"
+            f"{context_kind}: `{subject or 'unknown'}`\n\n"
             f"Verdict: `{verdict}`\n\n{summary}"
         ),
         details_url=run_url,
@@ -670,6 +773,10 @@ def review_pull(
     run_url: str = "",
     prompt_template: str | None = None,
     llm: Any = call_nvidia,
+    requested_mode: str = MODE_AUTO,
+    channel_id: str = "",
+    issue_repo: str = "",
+    issue_number: int = 0,
 ) -> dict[str, Any]:
     """Провести ревью PR и опубликовать вердикт (check run + комментарий).
 
@@ -684,8 +791,12 @@ def review_pull(
         "reasons": [],
         "lesson_id": "",
         "issue": None,
-        "mode": "meta-edit",
+        "issue_repo": "",
+        "issue_number": 0,
+        "channel_id": "",
+        "mode": MODE_AUTO,
         "head_sha": "",
+        "dispatched_head_sha": head_sha_hint,
         "check_posted": False,
         "comment_posted": False,
         "model": model,
@@ -701,7 +812,35 @@ def review_pull(
     if not head_sha:
         raise ReviewError("PR has no head SHA")
 
+    publication_sha = head_sha
     try:
+        requested = str(requested_mode or MODE_AUTO).strip().lower()
+        if requested == MODE_MANUAL_CHANNEL:
+            result["mode"] = MODE_MANUAL_CHANNEL
+            result["channel_id"] = str(channel_id or "")
+            result["issue_repo"] = str(issue_repo or "")
+            result["issue_number"] = int(issue_number or 0)
+            (
+                channel_id,
+                expected_sha,
+                issue_repo,
+                issue_number,
+            ) = validate_manual_channel_context(
+                channel_id=channel_id,
+                head_sha=head_sha_hint,
+                issue_repo=issue_repo,
+                issue_number=issue_number,
+            )
+            result["channel_id"] = channel_id
+            result["issue_repo"] = issue_repo
+            result["issue_number"] = issue_number
+            result["dispatched_head_sha"] = expected_sha
+            # Failure manual-channel относится к отправленному snapshot, а не
+            # к новому head, который мог появиться после dispatch.
+            publication_sha = expected_sha
+        elif requested != MODE_AUTO:
+            raise ReviewError(f"unsupported review mode {requested!r}")
+
         if head_sha_hint and head_sha_hint != head_sha:
             # Событие устарело (PR перезапушен после label/dispatch). Check run
             # всё равно ставим на актуальный head PR: merger смотрит именно его.
@@ -718,7 +857,11 @@ def review_pull(
             if isinstance(item, dict)
         }
         result["labels"] = sorted(labels)
-        mode = detect_mode(pr, labels)
+        mode = (
+            MODE_MANUAL_CHANNEL
+            if requested == MODE_MANUAL_CHANNEL
+            else detect_mode(pr, labels)
+        )
         result["mode"] = mode
 
         files_raw = gh.get_pull_files(repo, pr_number)
@@ -801,6 +944,61 @@ def review_pull(
                 issue_body=issue_body,
                 diff=diff,
                 title=str(pr.get("title") or ""),
+                body=body,
+            )
+        elif mode == MODE_MANUAL_CHANNEL:
+            if not file_names:
+                raise ReviewError("manual-channel PR has no changed files")
+            diff = gh.get_pull_diff(repo, pr_number)
+            if not diff.strip():
+                raise ReviewError("manual-channel PR diff is empty")
+
+            title = str(pr.get("title") or "").strip()
+            issue_title = ""
+            issue_body = ""
+            if issue_number:
+                result["issue"] = issue_number
+                try:
+                    issue = gh.get_issue(issue_repo, issue_number)
+                except Exception as exc:
+                    raise ReviewError(
+                        "manual-channel: cannot fetch issue "
+                        f"{issue_repo}#{issue_number}: {exc}"
+                    ) from exc
+                if str(issue.get("pull_request") or ""):
+                    raise ReviewError(
+                        "manual-channel: "
+                        f"{issue_repo}#{issue_number} is a pull request, not an issue"
+                    )
+                issue_title = str(issue.get("title") or "").strip()
+                issue_body = str(issue.get("body") or "").strip()
+                if not issue_title and not issue_body:
+                    raise ReviewError(
+                        "manual-channel: issue context is empty; "
+                        "reviewer must not guess the task"
+                    )
+            elif not title or not body.strip():
+                # Без явного issue допустимы только title+body PR. Пустой
+                # контекст нельзя превращать в approve по догадкам.
+                raise ReviewError(
+                    "manual-channel without issue context requires non-empty "
+                    "PR title and body; reviewer must not guess the task"
+                )
+
+            template = (
+                prompt_template
+                if prompt_template is not None
+                else MANUAL_CHANNEL_PROMPT_PATH.read_text(encoding="utf-8")
+            )
+            prompt = build_manual_channel_prompt(
+                template,
+                channel_id=channel_id,
+                issue_title=issue_title,
+                issue_body=issue_body,
+                issue_repo=issue_repo,
+                issue_number=issue_number,
+                diff=diff,
+                title=title,
                 body=body,
             )
         else:
@@ -915,7 +1113,7 @@ def review_pull(
         gh,
         repo=repo,
         pr_number=pr_number,
-        head_sha=head_sha,
+        head_sha=publication_sha,
         result=result,
         run_url=run_url,
     )
@@ -929,6 +1127,10 @@ def post_failure_check(
     reason: str,
     pr_number: int | None = None,
     run_url: str = "",
+    mode: str = MODE_AUTO,
+    channel_id: str = "",
+    issue_repo: str = "",
+    issue_number: int = 0,
 ) -> dict[str, Any]:
     """Fail-closed fallback: check run ``failure`` + комментарий (если можно)."""
     result: dict[str, Any] = {
@@ -938,6 +1140,11 @@ def post_failure_check(
         "conclusion": "failure",
         "reasons": [reason],
         "lesson_id": "",
+        "issue": issue_number or None,
+        "issue_repo": issue_repo,
+        "issue_number": issue_number,
+        "channel_id": channel_id,
+        "mode": mode,
         "head_sha": head_sha,
         "check_posted": False,
         "comment_posted": False,
@@ -946,9 +1153,10 @@ def post_failure_check(
         body = format_comment(
             verdict="unavailable",
             reasons=[reason],
-            lesson_id="",
+            lesson_id=channel_id,
             head_sha=head_sha,
             run_url=run_url,
+            mode=mode,
         )
         try:
             gh.comment(repo, pr_number, body)
@@ -994,6 +1202,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True, help="owner/<work-repo>")
     parser.add_argument("--pr", type=int, default=0, help="номер PR")
     parser.add_argument("--head-sha", default="", help="ожидаемый head SHA PR")
+    parser.add_argument(
+        "--mode",
+        choices=(MODE_AUTO, MODE_MANUAL_CHANNEL),
+        default=MODE_AUTO,
+        help=(
+            "режим ревью; manual-channel включается только явно, "
+            "auto сохраняет meta-edit/kernel/target-register semantics"
+        ),
+    )
+    parser.add_argument(
+        "--channel-id",
+        default="",
+        help="строгий id manual-channel (обязателен в этом режиме)",
+    )
+    parser.add_argument(
+        "--issue-repo",
+        default="",
+        help="owner/name репозитория issue для manual-channel",
+    )
+    parser.add_argument(
+        "--issue-number",
+        type=int,
+        default=0,
+        help="номер issue для manual-channel",
+    )
     parser.add_argument("--run-url", default="", help="ссылка на прогон workflow")
     parser.add_argument("--out", default="", help="куда писать JSON-результат")
     parser.add_argument("--model", default=os.environ.get("REVIEW_MODEL", DEFAULT_MODEL))
@@ -1024,6 +1257,10 @@ def main(argv: list[str] | None = None) -> int:
                 reason=args.reason,
                 pr_number=args.pr or None,
                 run_url=args.run_url,
+                mode=args.mode,
+                channel_id=args.channel_id,
+                issue_repo=args.issue_repo,
+                issue_number=args.issue_number,
             )
         except Exception as exc:  # noqa: BLE001
             print(
@@ -1049,6 +1286,10 @@ def main(argv: list[str] | None = None) -> int:
             review_api_key=review_api_key,
             model=args.model,
             run_url=args.run_url,
+            requested_mode=args.mode,
+            channel_id=args.channel_id,
+            issue_repo=args.issue_repo,
+            issue_number=args.issue_number,
         )
     except Exception as exc:  # noqa: BLE001 — любой сбой = failure, не success
         reason = f"reviewer unavailable: {type(exc).__name__}: {str(exc)[:300]}"
@@ -1060,6 +1301,11 @@ def main(argv: list[str] | None = None) -> int:
             "conclusion": "failure",
             "reasons": [reason],
             "lesson_id": "",
+            "issue": args.issue_number or None,
+            "issue_repo": args.issue_repo,
+            "issue_number": args.issue_number,
+            "channel_id": args.channel_id,
+            "mode": args.mode,
             "head_sha": args.head_sha,
             "check_posted": False,
             "comment_posted": False,
@@ -1074,6 +1320,10 @@ def main(argv: list[str] | None = None) -> int:
                     reason=reason,
                     pr_number=args.pr,
                     run_url=args.run_url,
+                    mode=args.mode,
+                    channel_id=args.channel_id,
+                    issue_repo=args.issue_repo,
+                    issue_number=args.issue_number,
                 )
                 result["check_posted"] = fallback["check_posted"]
                 result["comment_posted"] = fallback["comment_posted"]
