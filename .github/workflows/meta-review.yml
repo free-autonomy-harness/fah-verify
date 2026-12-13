@@ -60,7 +60,10 @@ jobs:
       (github.event.label.name == 'harness:meta-edit' &&
        github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 25 мин, а не 20: fallback-цепочка (primary + GLM) может дать два
+    # read timeout по LLM_TIMEOUT=600s; бюджет нужен, чтобы после обоих
+    # всё равно успеть опубликовать failure check run (fail-closed).
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:

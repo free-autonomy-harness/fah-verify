@@ -50,6 +50,13 @@ TARGET_REGISTER_PROMPT_PATH = ROOT / "review" / "target_register_review_prompt.m
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = "moonshotai/kimi-k3.1-pro"
+# Fallback-цепочка ревьюера: REVIEW_MODEL (--model) — первичная модель, затем
+# известная рабочая GLM. Нужна для больших diff, где первичная модель уходит
+# в read timeout (живой факт 2026-12-12: inkling-2-small на ~48KB > 600s).
+# Fail-closed сохраняется: fallback только при ОТКАЗЕ вызова модели; вердикт
+# reject/approve уже полученной модели не переспрашивается у другой, а
+# недоступность всех моделей даёт conclusion=failure, не approve.
+FALLBACK_MODELS = ("z-ai/glm-5.3-flash",)
 CHECK_RUN_NAME = "meta-review"
 PR_LABEL = "harness:meta-edit"
 
@@ -508,6 +515,21 @@ def call_nvidia(
     return content
 
 
+def reviewer_models(primary: str) -> list[str]:
+    """Упорядоченный список моделей ревьюера: primary, затем fallback.
+
+    Дубликаты убираются (если ``REVIEW_MODEL`` уже GLM, цепочка из одной
+    модели), пустые имена отбрасываются. Порядок = приоритет: первая
+    доступная модель, давшая разборчивый вердикт, побеждает.
+    """
+    ordered: list[str] = []
+    for candidate in (primary, *FALLBACK_MODELS):
+        name = str(candidate or "").strip()
+        if name and name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
 def parse_verdict(content: str) -> tuple[str, list[str]]:
     """Разобрать ответ LLM в (verdict, reasons). Fail-closed при мусоре."""
     text = str(content or "").strip()
@@ -821,23 +843,69 @@ def review_pull(
             result["reasons"] = ["reviewer unavailable: REVIEW_API_KEY is not set"]
             result["unavailable"] = True
         else:
-            try:
-                answer = llm(review_api_key, prompt=prompt, model=model)
-                verdict, reasons = parse_verdict(answer)
-            except ReviewError as exc:
-                result["verdict"] = "unavailable"
-                result["reasons"] = [f"reviewer unavailable: {exc}"]
-                result["unavailable"] = True
-            except Exception as exc:  # noqa: BLE001 — любой сбой LLM = failure
-                result["verdict"] = "unavailable"
-                result["reasons"] = [
-                    f"reviewer unavailable: {type(exc).__name__}: {str(exc)[:200]}"
-                ]
-                result["unavailable"] = True
-            else:
+            models = reviewer_models(model)
+            attempts: list[dict[str, Any]] = []
+            last_exc: Exception | None = None
+            for attempt_model in models:
+                try:
+                    answer = llm(review_api_key, prompt=prompt, model=attempt_model)
+                except Exception as exc:  # noqa: BLE001 — недоступность модели
+                    # Сюда попадают read timeout, сетевые/HTTP-ошибки, пустой
+                    # ответ reasoning-модели (ReviewError) и прочие сбои вызова.
+                    # Это недоступность МОДЕЛИ, а не вердикт: пробуем следующую.
+                    last_exc = exc
+                    attempts.append(
+                        {
+                            "model": attempt_model,
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                        }
+                    )
+                    print(
+                        f"meta_review: model {attempt_model} unavailable: "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
+                    continue
+                # Ответ получен: разбор окончателен. Не переспрашиваем другую
+                # модель, иначе reject одной модели можно обойти approve'ом
+                # другой — это снизило бы fail-closed.
+                try:
+                    verdict, reasons = parse_verdict(answer)
+                except ReviewError as exc:
+                    attempts.append(
+                        {
+                            "model": attempt_model,
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                        }
+                    )
+                    result["verdict"] = "unavailable"
+                    result["reasons"] = [f"reviewer unavailable: {exc}"]
+                    result["unavailable"] = True
+                    break
+                result["model"] = attempt_model
                 result["verdict"] = verdict
                 result["reasons"] = reasons
                 result["conclusion"] = "success" if verdict == "approve" else "failure"
+                attempts.append({"model": attempt_model, "ok": True})
+                break
+            else:
+                # Ни одна модель не ответила — fail-closed: failure, не approve.
+                detail = (
+                    f"{type(last_exc).__name__}: {str(last_exc)[:300]}"
+                    if last_exc is not None
+                    else "no reviewer model configured"
+                )
+                result["verdict"] = "unavailable"
+                result["conclusion"] = "failure"
+                result["reasons"] = [
+                    "reviewer unavailable: all models failed ("
+                    + ", ".join(models)
+                    + f"); last error: {detail}"
+                ]
+                result["unavailable"] = True
+            result["model_attempts"] = attempts
     except ReviewError as exc:
         result["verdict"] = "reject"
         result["conclusion"] = "failure"

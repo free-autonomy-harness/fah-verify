@@ -496,6 +496,98 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(result["conclusion"], "failure")
 
 
+class ReviewerFallbackTest(unittest.TestCase):
+    """Модель-цепочка ревьюера: primary → GLM, fail-closed при полном отказе."""
+
+    PRIMARY = "thinkingmachines/inkling-2-small"
+    FALLBACK = "z-ai/glm-5.3-flash"
+
+    def test_timeout_primary_falls_back_to_glm(self) -> None:
+        gh = FakeGH()
+        calls: list[str] = []
+
+        def flaky_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            if model == self.PRIMARY:
+                # Живой сценарий 2026-12-12: read timeout на ~48KB diff.
+                raise TimeoutError("The read operation timed out")
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=flaky_llm,
+        )
+
+        self.assertEqual(calls, [self.PRIMARY, self.FALLBACK])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["model"], self.FALLBACK)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "success")
+        self.assertFalse(result["model_attempts"][0]["ok"])
+        self.assertTrue(result["model_attempts"][1]["ok"])
+
+    def test_all_models_unavailable_fails_closed(self) -> None:
+        gh = FakeGH()
+        calls: list[str] = []
+
+        def dead_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            raise TimeoutError("upstream read timeout")
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=dead_llm,
+        )
+
+        # Обе модели цепочки попробованы, но approve невозможен.
+        self.assertEqual(calls, [self.PRIMARY, self.FALLBACK])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("all models failed", result["reasons"][0])
+        self.assertIn(self.PRIMARY, result["reasons"][0])
+        self.assertIn(self.FALLBACK, result["reasons"][0])
+        self.assertFalse(any(a["ok"] for a in result["model_attempts"]))
+
+    def test_reject_from_primary_is_not_retried(self) -> None:
+        # Fail-closed: reject первой модели не переспрашивается у fallback,
+        # иначе approve второй модели обошёл бы reject.
+        gh = FakeGH()
+        calls: list[str] = []
+
+        def reject_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            return json.dumps({"verdict": "reject", "reasons": ["не решает задачу"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=reject_llm,
+        )
+
+        self.assertEqual(calls, [self.PRIMARY])
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+
+    def test_reviewer_models_dedupes_primary_equal_to_fallback(self) -> None:
+        self.assertEqual(meta_review.reviewer_models(self.FALLBACK), [self.FALLBACK])
+        self.assertEqual(
+            meta_review.reviewer_models(self.PRIMARY), [self.PRIMARY, self.FALLBACK]
+        )
+
+
 class MainTest(unittest.TestCase):
     def _run(self, gh: FakeGH, argv: list[str], env: dict[str, str]) -> tuple[int, dict]:
         with tempfile.TemporaryDirectory() as tmp:

@@ -77,7 +77,10 @@ Verifier всегда выставляет `external/verify` (success/failure), 
 - Модель по умолчанию: переменная `REVIEW_MODEL` (текущее значение
   `z-ai/glm-5.3-flash`; до этого minimax — дважды unavailable на kernel PR
   core#59, max_tokens поднят до 16384).
-- Fail-closed: нет `REVIEW_API_KEY` → failure; непарсимый ответ → failure.
+- Модель-цепочка: `REVIEW_MODEL`, затем `z-ai/glm-5.3-flash` (fallback при
+  timeout/недоступности primary; уже полученный вердикт не переспрашивается).
+- Fail-closed: нет `REVIEW_API_KEY` → failure; непарсимый ответ → failure;
+  недоступность всех моделей цепочки → failure (не approve).
 - Результат публикуется обычным комментарием в PR; GitHub review
   (`APPROVE`/`REQUEST_CHANGES`) не создаётся. Merge-гейт — только check run
   `meta-review` на head SHA.

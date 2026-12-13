@@ -114,9 +114,15 @@ Branch protection для `fah-verify` применяется автоматич�
 вердикта. GitHub review (`APPROVE`/`REQUEST_CHANGES`) не создаётся:
 единственным merge-гейтом остаётся check run `meta-review`.
 
+Модель-цепочка: сначала `REVIEW_MODEL` (primary), затем известная рабочая
+`z-ai/glm-5.3-flash` — на случай read timeout первичной модели на большом
+diff. Fallback срабатывает только при отказе вызова (timeout/сеть/пустой
+ответ); уже полученный вердикт другой моделью не переспрашивается.
+
 Fail-closed: нет `REVIEW_API_KEY` → failure («reviewer unavailable»);
-непарсимый ответ LLM → failure; любой сбой → failure с причиной; fallback-шаг
-в workflow ставит failure, если скрипт не успел опубликовать check run.
+непарсимый ответ LLM → failure; недоступность всех моделей цепочки → failure
+(не approve); любой сбой → failure с причиной; fallback-шаг в workflow ставит
+failure, если скрипт не успел опубликовать check run.
 
 Триггеры: `repository_dispatch` (`meta-review`), `pull_request` с label
 `harness:meta-edit`, `workflow_dispatch`.
