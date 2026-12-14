@@ -261,6 +261,114 @@ class DiffBudgetTest(unittest.TestCase):
         self.assertIn("diff обрезан", prompt)
 
 
+class LegacyPromptSinglePassTest(unittest.TestCase):
+    """Значения — недоверенные данные: плейсхолдеры внутри них не раскрываются повторно."""
+
+    def test_build_prompt_does_not_reexpand_placeholders_in_values(self) -> None:
+        lesson = {"note": "{{DIFF}} {{PR_TITLE}}"}
+        diff = "diff[{{PR_TITLE}} {{PR_BODY}}]"
+        title = "title[{{PR_BODY}}]"
+        body = "body[{{LESSON_JSON}}|{{DIFF}}]"
+        prompt = meta_review.build_prompt(
+            "lesson={{LESSON_JSON}}\ndiff={{DIFF}}\ntitle={{PR_TITLE}}\nbody={{PR_BODY}}",
+            lesson=lesson,
+            diff=diff,
+            title=title,
+            body=body,
+        )
+        lesson_json = json.dumps(lesson, ensure_ascii=False, indent=2)
+        self.assertEqual(
+            prompt,
+            f"lesson={lesson_json}\ndiff={diff}\ntitle={title}\nbody={body}",
+        )
+
+    def test_build_kernel_prompt_does_not_reexpand_placeholders_in_values(self) -> None:
+        issue_title = "issue-title {{DIFF}}"
+        issue_body = "issue-body {{PR_TITLE}} {{PR_BODY}}"
+        diff = "diff[{{PR_TITLE}} {{PR_BODY}}]"
+        title = "title[{{PR_BODY}}]"
+        body = "body[{{ISSUE}}|{{DIFF}}]"
+        prompt = meta_review.build_kernel_prompt(
+            "issue={{ISSUE}}\ndiff={{DIFF}}\ntitle={{PR_TITLE}}\nbody={{PR_BODY}}"
+            "\nunknown={{UNKNOWN}}",
+            issue_title=issue_title,
+            issue_body=issue_body,
+            diff=diff,
+            title=title,
+            body=body,
+        )
+        issue_text = f"{issue_title}\n\n{issue_body}".strip()
+        self.assertEqual(
+            prompt,
+            f"issue={issue_text}\ndiff={diff}\ntitle={title}\nbody={body}"
+            "\nunknown={{UNKNOWN}}",
+        )
+
+    def test_build_target_register_prompt_does_not_reexpand_placeholders_in_values(
+        self,
+    ) -> None:
+        issue_title = "issue-title {{DIFF}} {{ALIAS}}"
+        issue_body = "issue-body {{PR_TITLE}} {{PR_BODY}} {{ALIAS}}"
+        diff = "diff[{{PR_TITLE}} {{PR_BODY}} {{ALIAS}}]"
+        title = "title[{{PR_BODY}} {{ALIAS}}]"
+        body = "body[{{ISSUE}}|{{DIFF}}|{{ALIAS}}]"
+        alias = "alias[{{DIFF}}]"
+        prompt = meta_review.build_target_register_prompt(
+            "issue={{ISSUE}}\ndiff={{DIFF}}\ntitle={{PR_TITLE}}\nbody={{PR_BODY}}"
+            "\nalias={{ALIAS}}",
+            issue_title=issue_title,
+            issue_body=issue_body,
+            diff=diff,
+            title=title,
+            body=body,
+            alias=alias,
+        )
+        issue_text = f"{issue_title}\n\n{issue_body}".strip()
+        self.assertEqual(
+            prompt,
+            f"issue={issue_text}\ndiff={diff}\ntitle={title}\nbody={body}"
+            f"\nalias={alias}",
+        )
+
+    def test_legacy_builders_keep_title_and_body_limits(self) -> None:
+        title = "T" * (meta_review.MAX_TITLE_CHARS + 100)
+        body = "B" * (meta_review.MAX_BODY_CHARS + 100)
+        expected = (
+            "T" * meta_review.MAX_TITLE_CHARS
+            + "\n"
+            + "B" * meta_review.MAX_BODY_CHARS
+        )
+        prompts = {
+            "build_prompt": meta_review.build_prompt(
+                "{{PR_TITLE}}\n{{PR_BODY}}",
+                lesson={},
+                diff="diff",
+                title=title,
+                body=body,
+            ),
+            "build_kernel_prompt": meta_review.build_kernel_prompt(
+                "{{PR_TITLE}}\n{{PR_BODY}}",
+                issue_title="issue",
+                issue_body="body",
+                diff="diff",
+                title=title,
+                body=body,
+            ),
+            "build_target_register_prompt": meta_review.build_target_register_prompt(
+                "{{PR_TITLE}}\n{{PR_BODY}}",
+                issue_title="issue",
+                issue_body="body",
+                diff="diff",
+                title=title,
+                body=body,
+                alias="alias",
+            ),
+        }
+        for name, prompt in prompts.items():
+            with self.subTest(builder=name):
+                self.assertEqual(prompt, expected)
+
+
 class GuardTest(unittest.TestCase):
     def test_allow_list_accepts_single_component(self) -> None:
         self.assertEqual(
