@@ -172,7 +172,7 @@ class MainTest(unittest.TestCase):
 
     def test_match_and_mismatch_paths(self) -> None:
         pem = _gen_rsa_key()
-        env = {"EXPECTED_APP_ID": "99", "REVIEWER_APP_PRIVATE_KEY": pem}
+        env = {"EXPECTED_APP_ID": "99", "APP_PRIVATE_KEY": pem}
         real_verify = identity.verify_app_id
 
         def fake_verify(expected, token, urlopen_fn=None):

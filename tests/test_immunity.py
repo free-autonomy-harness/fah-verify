@@ -59,7 +59,7 @@ class VerifyImmunityTest(unittest.TestCase):
         )
         self.assertEqual(
             token_with["private-key"],
-            "${{ secrets.REVIEWER_APP_PRIVATE_KEY }}",
+            "${{ secrets.APP_PRIVATE_KEY }}",
         )
         self.assertEqual(token_with["permission-contents"], "read")
         self.assertEqual(token_with["permission-checks"], "write")
@@ -69,6 +69,9 @@ class VerifyImmunityTest(unittest.TestCase):
     def test_meta_review_app_identity_preflight(self) -> None:
         # Preflight обязан проверить явно заданный reviewer App до создания
         # токена: ID fallback на APP_ID не должен молча принять чужой App.
+        # Приватный ключ — существующий организационный APP_PRIVATE_KEY
+        # (ключ reviewer App); от его подмены защищает pin по id, а не
+        # отдельный секрет.
         workflow = yaml.safe_load(
             (ROOT / ".github" / "workflows" / "meta-review.yml").read_text(
                 encoding="utf-8"
@@ -89,12 +92,12 @@ class VerifyImmunityTest(unittest.TestCase):
             "${{ vars.EXPECTED_REVIEWER_APP_ID }}",
         )
         self.assertEqual(
-            env["REVIEWER_APP_PRIVATE_KEY"],
-            "${{ secrets.REVIEWER_APP_PRIVATE_KEY }}",
+            env["APP_PRIVATE_KEY"],
+            "${{ secrets.APP_PRIVATE_KEY }}",
         )
         run = preflight["run"]
         self.assertIn('[ -z "$SELECTED_APP_ID" ] || [ -z "$EXPECTED_APP_ID" ]', run)
-        self.assertIn('[ -z "$REVIEWER_APP_PRIVATE_KEY" ]', run)
+        self.assertIn('[ -z "$APP_PRIVATE_KEY" ]', run)
         self.assertIn('[ "$SELECTED_APP_ID" != "$EXPECTED_APP_ID" ]', run)
         self.assertIn("exit 1", run)
         # Секрет не печатается: значения идут только через env; приватный
@@ -102,8 +105,8 @@ class VerifyImmunityTest(unittest.TestCase):
         self.assertNotIn("secrets.", run)
         self.assertNotIn("$SELECTED_APP_ID", run.replace('"$SELECTED_APP_ID"', ""))
         self.assertNotIn(
-            "$REVIEWER_APP_PRIVATE_KEY",
-            run.replace('[ -z "$REVIEWER_APP_PRIVATE_KEY" ]', ""),
+            "$APP_PRIVATE_KEY",
+            run.replace('[ -z "$APP_PRIVATE_KEY" ]', ""),
         )
         token_step = next(
             step
