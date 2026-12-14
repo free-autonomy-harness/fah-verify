@@ -97,17 +97,20 @@ jobs:
           python-version: "3.12"
 
       # Fail-closed preflight ДО создания App-токена: явно заданный reviewer
-      # App (REVIEWER_APP_ID, без fallback) обязан совпасть с ожидаемым id.
-      # Иначе fallback молча принял бы произвольный App, а merger
-      # аутентифицирует вердикт по App id. Значения идут через env и не
-      # печатаются: в лог попадает только факт несовпадения.
+      # App (REVIEWER_APP_ID, без fallback) обязан совпасть с ожидаемым id
+      # (vars.EXPECTED_REVIEWER_APP_ID), а приватный ключ reviewer App
+      # (REVIEWER_APP_PRIVATE_KEY, без fallback на APP_PRIVATE_KEY) обязан
+      # присутствовать. Иначе fallback молча принял бы произвольный App, а
+      # merger аутентифицирует вердикт по App id. Значения идут через env и
+      # не печатаются: в лог попадает только факт несовпадения/отсутствия.
       - name: Preflight reviewer App identity
         env:
           SELECTED_APP_ID: ${{ secrets.REVIEWER_APP_ID }}
           EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID }}
+          REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
         run: |
-          if [ -z "$SELECTED_APP_ID" ] || [ -z "$EXPECTED_APP_ID" ]; then
-            echo "error: reviewer App id is not configured" >&2
+          if [ -z "$SELECTED_APP_ID" ] || [ -z "$EXPECTED_APP_ID" ] || [ -z "$REVIEWER_APP_PRIVATE_KEY" ]; then
+            echo "error: reviewer App identity is not configured" >&2
             exit 1
           fi
           if [ "$SELECTED_APP_ID" != "$EXPECTED_APP_ID" ]; then
@@ -229,23 +232,70 @@ jobs:
 
       # Токен независимого reviewer App: только PR-репозиторий и, для
       # manual-channel с cross-repo issue, явно указанный issue-репозиторий.
-      # App merger'а (MANAGE_APP_*) здесь никогда не используется.
+      # Только REVIEWER_APP_ID + REVIEWER_APP_PRIVATE_KEY, без fallback на
+      # организационные APP_ID/APP_PRIVATE_KEY. App merger'а (MANAGE_APP_*)
+      # здесь никогда не используется.
       # У комментария к PR должен быть effective pull-requests: write — без
-      # него GitHub отвечает 403. issues: write остаётся для чтения issue.
-      # Права узкие: contents read, checks write, issues write,
+      # него GitHub отвечает 403. issues: read достаточно для чтения
+      # issue-контекста; запись в issues не нужна.
+      # Права узкие: contents read, checks write, issues read,
       # pull-requests write.
       - name: Reviewer App token
         id: work
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.REVIEWER_APP_ID }}
-          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY || secrets.APP_PRIVATE_KEY }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.pr.outputs.repositories }}
           permission-contents: read
           permission-checks: write
-          permission-issues: write
+          permission-issues: read
           permission-pull-requests: write
+
+      # Identity-check выпущенного токена ДО review: GET /installation
+      # выданным токеном подтверждает, что token принадлежит именно
+      # ожидаемому reviewer App (app_id == vars.EXPECTED_REVIEWER_APP_ID).
+      # Ошибка запроса тоже fail-closed. В лог попадает только
+      # match/mismatch: сами id, payload и токен не печатаются.
+      - name: Verify reviewer App token identity
+        env:
+          GH_TOKEN: ${{ steps.work.outputs.token }}
+          EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.request
+
+          expected = os.environ.get("EXPECTED_APP_ID", "")
+          token = os.environ.get("GH_TOKEN", "")
+          if not expected or not token:
+              print("reviewer App token identity: mismatch", file=sys.stderr)
+              sys.exit(1)
+          request = urllib.request.Request(
+              "https://api.github.com/installation",
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "User-Agent": "harness-meta-review/1.0",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+              method="GET",
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  payload = json.load(response)
+          except Exception:
+              print("reviewer App token identity: mismatch", file=sys.stderr)
+              sys.exit(1)
+          actual = payload.get("app_id", "") if isinstance(payload, dict) else ""
+          if str(actual) != expected:
+              print("reviewer App token identity: mismatch", file=sys.stderr)
+              sys.exit(1)
+          print("reviewer App token identity: match")
+          PY
 
       - name: Review PR
         id: review

@@ -151,8 +151,18 @@ approve модели до reject. Если при усечении files API н�
 `harness:meta-edit`, `workflow_dispatch`.
 
 Настройка: секрет `REVIEW_API_KEY` (отдельный ключ ревьюера, не ключ агента);
-App `free-autonomy-harness-bot` установлен на репо с meta-edit PR с правами
-`Checks: write` + `Issues: write` + `Pull requests: write` + `Contents: read`.
+отдельный reviewer App установлен на репо с meta-edit PR. Токен выпускается
+только по `REVIEWER_APP_ID` + `REVIEWER_APP_PRIVATE_KEY`
+(repo-секреты `fah-verify`), без fallback на организационные
+`APP_ID`/`APP_PRIVATE_KEY`. Preflight до выпуска токена fail-closed требует
+selected id, переменную `EXPECTED_REVIEWER_APP_ID` (vars) и наличие
+приватного ключа; без repo-секрета `REVIEWER_APP_PRIVATE_KEY` meta-review
+токен не выпустит. После выпуска токена identity-check делает
+`GET /installation` выданным токеном и сверяет `app_id` с
+`EXPECTED_REVIEWER_APP_ID`: mismatch или ошибка запроса — fail, в лог
+попадает только match/mismatch (без id). Права токена:
+`Checks: write` + `Issues: read` + `Pull requests: write` +
+`Contents: read` (`Issues: read` достаточно для чтения issue-контекста).
 `Pull requests: write` обязателен GitHub App для комментария к PR; скрипт
 публикует именно обычный issue-comment, а не GitHub review.
 

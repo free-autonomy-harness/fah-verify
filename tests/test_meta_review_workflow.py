@@ -123,6 +123,9 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("MANAGE_APP_ID", text)
         self.assertNotIn("MANAGE_APP_PRIVATE_KEY", text)
+        # Без fallback на организационные APP_*: только reviewer-секреты.
+        self.assertNotIn("secrets.APP_ID", text)
+        self.assertNotIn("secrets.APP_PRIVATE_KEY", text)
 
         doc = _workflow()
         token = _step(doc, "Reviewer App token")
@@ -131,14 +134,60 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             with_values["app-id"],
             "${{ secrets.REVIEWER_APP_ID }}",
         )
-        self.assertNotIn("secrets.APP_ID }}", text)
         self.assertEqual(
             with_values["private-key"],
-            "${{ secrets.REVIEWER_APP_PRIVATE_KEY || secrets.APP_PRIVATE_KEY }}",
+            "${{ secrets.REVIEWER_APP_PRIVATE_KEY }}",
         )
         self.assertEqual(
             with_values["repositories"], "${{ steps.pr.outputs.repositories }}"
         )
+        self.assertEqual(with_values["permission-contents"], "read")
+        self.assertEqual(with_values["permission-checks"], "write")
+        self.assertEqual(with_values["permission-issues"], "read")
+        self.assertEqual(with_values["permission-pull-requests"], "write")
+
+    def test_reviewer_token_identity_is_verified_after_issue(self) -> None:
+        doc = _workflow()
+        steps = _steps(doc)
+        names = [step.get("name") for step in steps]
+        identity = _step(doc, "Verify reviewer App token identity")
+
+        self.assertLess(
+            names.index("Reviewer App token"),
+            names.index("Verify reviewer App token identity"),
+            "identity-check обязан идти после выпуска токена",
+        )
+        self.assertLess(
+            names.index("Verify reviewer App token identity"),
+            names.index("Review PR"),
+            "identity-check обязан блокировать review при несовпадении",
+        )
+        self.assertNotIn("always()", str(identity.get("if") or ""))
+
+        env = identity["env"]
+        self.assertEqual(env["GH_TOKEN"], "${{ steps.work.outputs.token }}")
+        self.assertEqual(
+            env["EXPECTED_APP_ID"], "${{ vars.EXPECTED_REVIEWER_APP_ID }}"
+        )
+
+        run = identity["run"]
+        self.assertIn("https://api.github.com/installation", run)
+        self.assertIn('payload.get("app_id"', run)
+        self.assertIn("mismatch", run)
+        self.assertIn("match", run)
+        self.assertIn("sys.exit(1)", run)
+        # В лог — только постоянные строки match/mismatch: ни actual/expected
+        # id, ни payload, ни токен в print-выводе не участвуют.
+        for line in run.splitlines():
+            if "print(" not in line:
+                continue
+            self.assertNotIn("expected", line)
+            self.assertNotIn("actual", line)
+            self.assertNotIn("payload", line)
+            self.assertNotIn("os.environ", line)
+            self.assertNotIn("{token}", line)
+        self.assertNotIn('echo "$EXPECTED_APP_ID"', run)
+        self.assertNotIn("echo \"$GH_TOKEN\"", run)
 
     def test_review_pr_env_pins_qualitative_model_chain_defaults(self) -> None:
         doc = _workflow()
