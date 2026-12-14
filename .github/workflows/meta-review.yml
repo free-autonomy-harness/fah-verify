@@ -253,49 +253,21 @@ jobs:
           permission-issues: read
           permission-pull-requests: write
 
-      # Identity-check выпущенного токена ДО review: GET /installation
-      # выданным токеном подтверждает, что token принадлежит именно
-      # ожидаемому reviewer App (app_id == vars.EXPECTED_REVIEWER_APP_ID).
-      # Ошибка запроса тоже fail-closed. В лог попадает только
-      # match/mismatch: сами id, payload и токен не печатаются.
+      # Identity-check ДО review: скрипт минтит RS256 JWT из
+      # REVIEWER_APP_PRIVATE_KEY (openssl subprocess, без новых
+      # зависимостей), делает GET /app этим JWT и сверяет id ответа с
+      # vars.EXPECTED_REVIEWER_APP_ID. Preflight выше гарантирует
+      # selected id == ожидаемому, а шаг выпуска токена выше работает
+      # только парой REVIEWER_APP_ID + REVIEWER_APP_PRIVATE_KEY,
+      # поэтому проверка ключа закрывает цепочку целиком.
+      # Ошибка/mismatch — fail-closed до Review PR (fallback failure
+      # check ниже всё равно публикует failure). В лог — только
+      # match/mismatch: ни id, ни ключ, ни JWT, ни payload не печатаются.
       - name: Verify reviewer App token identity
         env:
-          GH_TOKEN: ${{ steps.work.outputs.token }}
           EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import sys
-          import urllib.request
-
-          expected = os.environ.get("EXPECTED_APP_ID", "")
-          token = os.environ.get("GH_TOKEN", "")
-          if not expected or not token:
-              print("reviewer App token identity: mismatch", file=sys.stderr)
-              sys.exit(1)
-          request = urllib.request.Request(
-              "https://api.github.com/installation",
-              headers={
-                  "Accept": "application/vnd.github+json",
-                  "Authorization": f"Bearer {token}",
-                  "User-Agent": "harness-meta-review/1.0",
-                  "X-GitHub-Api-Version": "2022-11-28",
-              },
-              method="GET",
-          )
-          try:
-              with urllib.request.urlopen(request, timeout=30) as response:
-                  payload = json.load(response)
-          except Exception:
-              print("reviewer App token identity: mismatch", file=sys.stderr)
-              sys.exit(1)
-          actual = payload.get("app_id", "") if isinstance(payload, dict) else ""
-          if str(actual) != expected:
-              print("reviewer App token identity: mismatch", file=sys.stderr)
-              sys.exit(1)
-          print("reviewer App token identity: match")
-          PY
+          REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+        run: python scripts/reviewer_app_identity.py
 
       - name: Review PR
         id: review
