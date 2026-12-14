@@ -152,10 +152,11 @@ approve модели до reject. Если при усечении files API н�
 `APP_ID`/`APP_PRIVATE_KEY`. Preflight до выпуска токена fail-closed требует
 selected id, переменную `EXPECTED_REVIEWER_APP_ID` (vars) и наличие
 приватного ключа; без repo-секрета `REVIEWER_APP_PRIVATE_KEY` meta-review
-токен не выпустит. После выпуска токена identity-check делает
-`GET /installation` выданным токеном и сверяет `app_id` с
-`EXPECTED_REVIEWER_APP_ID`: mismatch или ошибка запроса — fail, в лог
-попадает только match/mismatch (без id). Права токена:
+токен не выпустит. После выпуска токена identity-check минтит RS256 JWT
+из `REVIEWER_APP_PRIVATE_KEY` (`openssl` subprocess, без новых
+зависимостей), делает `GET /app` этим JWT и сверяет `id` ответа с
+`EXPECTED_REVIEWER_APP_ID`: mismatch или ошибка — fail, в лог попадает
+только match/mismatch (без id/ключей/токенов). Права токена:
 `Checks: write` + `Issues: read` + `Pull requests: write` +
 `Contents: read` (`Issues: read` достаточно для чтения issue-контекста).
 `Pull requests: write` обязателен GitHub App для комментария к PR; скрипт
