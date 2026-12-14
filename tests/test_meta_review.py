@@ -799,12 +799,12 @@ class FakeClock:
 
 
 class ReviewerFallbackTest(unittest.TestCase):
-    """Модель-цепочка ревьюера: primary → GLM, fail-closed при полном отказе."""
+    """Модель-цепочка ревьюера: primary → MiniMax, fail-closed при полном отказе."""
 
     PRIMARY = "thinkingmachines/inkling-2-small"
-    FALLBACK = "z-ai/glm-5.3-flash"
+    FALLBACK = "minimaxai/minimax-m3.1-flash"
 
-    def test_timeout_primary_falls_back_to_glm(self) -> None:
+    def test_timeout_primary_falls_back_to_minimax(self) -> None:
         gh = FakeGH()
         calls: list[str] = []
 
@@ -889,7 +889,7 @@ class ReviewerFallbackTest(unittest.TestCase):
             meta_review.reviewer_models(self.PRIMARY), [self.PRIMARY, self.FALLBACK]
         )
 
-    def test_garbage_primary_answer_falls_back_to_glm_approve(self) -> None:
+    def test_garbage_primary_answer_falls_back_to_minimax_approve(self) -> None:
         # Непарсимый ответ — недоступность модели, а не вердикт: fallback
         # обязан попробовать следующую модель и вернуть её approve.
         gh = FakeGH()
@@ -1110,14 +1110,16 @@ class ReviewConfigEnvTest(unittest.TestCase):
         )
 
     def test_unset_env_uses_defaults(self) -> None:
+        self.assertEqual(meta_review.DEFAULT_MODEL, "z-ai/glm-5.3-flash")
         self.assertEqual(
-            meta_review.parse_fallback_models(None), ["z-ai/glm-5.3-flash"]
+            meta_review.parse_fallback_models(None),
+            ["minimaxai/minimax-m3.1-flash"],
         )
         cfg = meta_review.review_config_from_env({})
-        self.assertEqual(cfg.fallback_models, ("z-ai/glm-5.3-flash",))
+        self.assertEqual(cfg.fallback_models, ("minimaxai/minimax-m3.1-flash",))
         self.assertEqual(cfg.budget_seconds, 1500)
         self.assertEqual(cfg.llm_timeout, 600)
-        self.assertEqual(cfg.max_attempts, 3)
+        self.assertEqual(cfg.max_attempts, 2)
         self.assertEqual(cfg.publish_reserve_seconds, 60)
 
     def test_fallback_models_garbage_fails_closed(self) -> None:
