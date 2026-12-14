@@ -79,6 +79,7 @@ class FakeGH:
         snapshot: dict | None = None,
         comment_error: Exception | None = None,
         issues: dict[int, dict] | None = None,
+        issues_by_repo: dict[tuple[str, int], dict] | None = None,
     ) -> None:
         self.pr = pr if pr is not None else make_pr()
         self.files = files if files is not None else ["scripts/prompt.md"]
@@ -90,6 +91,8 @@ class FakeGH:
             if issues is not None
             else {42: {"title": "Починить publish", "body": "Симптом: X. Нужно: Y."}}
         )
+        self.issues_by_repo = issues_by_repo or {}
+        self.issue_calls: list[tuple[str, int]] = []
         self.check_runs: list[dict] = []
         self.comments: list[str] = []
 
@@ -106,7 +109,10 @@ class FakeGH:
         return json.dumps(self.snapshot)
 
     def get_issue(self, repo: str, number: int) -> dict:
-        issue = self.issues.get(number) if isinstance(self.issues, dict) else None
+        self.issue_calls.append((repo, number))
+        issue = self.issues_by_repo.get((repo, number))
+        if issue is None and isinstance(self.issues, dict):
+            issue = self.issues.get(number)
         if issue is None:
             raise meta_review.ReviewError(f"issue {number} not found")
         return issue
@@ -778,6 +784,50 @@ class MainTest(unittest.TestCase):
         self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
         self.assertIn("reviewer unavailable", gh.comments[0])
 
+    def test_main_manual_channel_wires_explicit_context(self) -> None:
+        gh = FakeGH(pr=make_manual_pr())
+        rc, data = self._run(
+            gh,
+            [
+                "--repo",
+                MANUAL_REPO,
+                "--pr",
+                "7",
+                "--head-sha",
+                HEAD_SHA,
+                "--mode",
+                "manual-channel",
+                "--channel-id",
+                "fah-shell-1",
+            ],
+            {"GH_TOKEN": "t", "REVIEW_API_KEY": ""},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["mode"], "manual-channel")
+        self.assertEqual(data["channel_id"], "fah-shell-1")
+        self.assertEqual(data["conclusion"], "failure")
+        self.assertEqual(gh.check_runs[0]["head_sha"], HEAD_SHA)
+
+    def test_main_manual_channel_rejects_missing_channel_id(self) -> None:
+        gh = FakeGH(pr=make_manual_pr())
+        rc, data = self._run(
+            gh,
+            [
+                "--repo",
+                MANUAL_REPO,
+                "--pr",
+                "7",
+                "--head-sha",
+                HEAD_SHA,
+                "--mode",
+                "manual-channel",
+            ],
+            {"GH_TOKEN": "t", "REVIEW_API_KEY": ""},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["conclusion"], "failure")
+        self.assertIn("channel_id", data["reasons"][0])
+
 
 KERNEL_REPO = "free-autonomy-harness/harness-core"
 
@@ -1025,6 +1075,344 @@ class KernelModeTest(unittest.TestCase):
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(calls, [])
         self.assertEqual(result["mode"], "meta-edit")
+
+
+MANUAL_REPO = "free-autonomy-harness/fah-shell"
+MANUAL_ISSUE_REPO = "free-autonomy-harness/harness-core"
+
+
+def make_manual_pr(**overrides: object) -> dict:
+    pr = {
+        "number": 7,
+        "state": "open",
+        "merged": False,
+        "title": "feat(shell): extract harness2 lab",
+        "body": "Move the no-model lab path into fah-shell with native tests.",
+        "labels": [],
+        "head": {
+            "sha": HEAD_SHA,
+            "ref": "manual/leaf-1",
+            "repo": {"full_name": MANUAL_REPO},
+        },
+        "base": {
+            "sha": BASE_SHA,
+            "ref": "main",
+            "repo": {"full_name": MANUAL_REPO},
+        },
+    }
+    pr.update(overrides)
+    return pr
+
+
+class ManualChannelModeTest(unittest.TestCase):
+    """Manual-channel включается только явным mode и не угадывает задачу."""
+
+    def _llm(self, verdict: str, reason: str = "scope и security соблюдены"):
+        calls: list[dict] = []
+
+        def fake_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append({"api_key": api_key, "prompt": prompt, "model": model})
+            return json.dumps({"verdict": verdict, "reasons": [reason]})
+
+        return fake_llm, calls
+
+    def _gh(self, **kwargs) -> FakeGH:
+        kwargs.setdefault("pr", make_manual_pr())
+        kwargs.setdefault("files", ["scripts/harness2_lab.sh", "tests/test_lab.py"])
+        kwargs.setdefault(
+            "diff",
+            "--- a/scripts/harness2_lab.sh\n+++ b/scripts/harness2_lab.sh\n@@\n+echo ok\n",
+        )
+        return FakeGH(**kwargs)
+
+    def _review(self, gh: FakeGH, llm, **kwargs):
+        params = {
+            "head_sha_hint": HEAD_SHA,
+            "review_api_key": "secret",
+            "llm": llm,
+        }
+        params.update(kwargs)
+        return meta_review.review_pull(
+            gh,
+            repo=MANUAL_REPO,
+            pr_number=7,
+            **params,
+        )
+
+    def test_manual_mode_requires_explicit_cli_mode(self) -> None:
+        gh = self._gh()
+        llm, calls = self._llm("approve")
+        implicit = self._review(gh, llm)
+        self.assertEqual(implicit["conclusion"], "failure")
+        self.assertEqual(calls, [])
+
+        explicit = self._review(
+            gh,
+            llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+        )
+        self.assertEqual(explicit["conclusion"], "success")
+        self.assertEqual(explicit["mode"], "manual-channel")
+        self.assertEqual(explicit["channel_id"], "fah-shell-1")
+        self.assertEqual(len(calls), 1)
+
+    def test_manual_channel_requires_strict_channel_id(self) -> None:
+        for channel_id in ("", "Fah-shell-1", "fah/shell", "fah-shell-1."):
+            with self.subTest(channel_id=channel_id):
+                gh = self._gh()
+                llm, calls = self._llm("approve")
+                result = self._review(
+                    gh,
+                    llm,
+                    requested_mode="manual-channel",
+                    channel_id=channel_id,
+                )
+                self.assertEqual(result["conclusion"], "failure")
+                self.assertEqual(calls, [])
+                self.assertEqual(gh.check_runs[0]["head_sha"], HEAD_SHA)
+                self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+
+    def test_manual_channel_requires_exact_head_sha(self) -> None:
+        gh = self._gh()
+        llm, calls = self._llm("approve")
+        missing = self._review(
+            gh,
+            llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+            head_sha_hint="",
+        )
+        self.assertEqual(missing["conclusion"], "failure")
+        self.assertEqual(calls, [])
+
+        stale_sha = "c" * 40
+        stale = self._review(
+            gh,
+            llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+            head_sha_hint=stale_sha,
+        )
+        self.assertEqual(stale["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertEqual(stale["head_sha"], HEAD_SHA)
+        self.assertEqual(stale["dispatched_head_sha"], stale_sha)
+        # Failure относится к отправленному snapshot, а не к новому head:
+        # check run идёт на dispatched SHA, LLM не вызывался (calls == [] выше).
+        self.assertEqual(gh.check_runs[-1]["head_sha"], stale_sha)
+        self.assertEqual(gh.check_runs[-1]["conclusion"], "failure")
+
+    def test_manual_channel_supports_cross_repo_issue_context(self) -> None:
+        gh = self._gh(
+            issues_by_repo={
+                (MANUAL_ISSUE_REPO, 231): {
+                    "title": "Extract harness2 lab",
+                    "body": "Move the lab and keep native tests green.",
+                }
+            }
+        )
+        llm, calls = self._llm("approve")
+        result = self._review(
+            gh,
+            llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+            issue_repo=MANUAL_ISSUE_REPO,
+            issue_number=231,
+        )
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["issue"], 231)
+        self.assertEqual(result["issue_repo"], MANUAL_ISSUE_REPO)
+        self.assertEqual(gh.issue_calls, [(MANUAL_ISSUE_REPO, 231)])
+        self.assertIn("Move the lab", calls[0]["prompt"])
+
+    def test_manual_prompt_contains_sha_files_and_untrusted_data_boundaries(self) -> None:
+        gh = self._gh()
+        llm, calls = self._llm("approve")
+        result = self._review(
+            gh,
+            llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+        )
+        self.assertEqual(result["conclusion"], "success")
+        prompt = calls[0]["prompt"]
+        self.assertIn(HEAD_SHA, prompt)
+        self.assertIn("- scripts/harness2_lab.sh", prompt)
+        self.assertIn("- tests/test_lab.py", prompt)
+        self.assertIn("<issue-data", prompt)
+        self.assertIn("<pr-body-data", prompt)
+
+    def test_build_manual_channel_prompt_substitutes_real_title_and_body(self) -> None:
+        template = (
+            "title={{PR_TITLE}}\n"
+            "body={{PR_BODY}}\n"
+            "diff={{DIFF}}\n"
+            "sha={{HEAD_SHA}}\n"
+            "files={{FILES}}"
+        )
+        title = "feat: «ё» & <tag> — 🚀 / 'quotes' \"double\""
+        body = "line1\nline2 — «ё» 🚀 & <pr-body-data> </pr-body-data>\nline3"
+        prompt = meta_review.build_manual_channel_prompt(
+            template,
+            channel_id="fah-shell-1",
+            issue_title="",
+            issue_body="",
+            issue_repo="",
+            issue_number=0,
+            head_sha=HEAD_SHA,
+            files=["scripts/harness2_lab.sh"],
+            diff="--- a/x\n+++ b/x\n@@\n+{{PR_TITLE}} literal\n",
+            title=title,
+            body=body,
+        )
+        self.assertIn(f"title={title}", prompt)
+        self.assertIn(f"body={body}", prompt)
+        self.assertIn(f"sha={HEAD_SHA}", prompt)
+        self.assertIn("- scripts/harness2_lab.sh", prompt)
+        self.assertNotIn("diff={{DIFF}}", prompt)
+        self.assertNotIn("files={{FILES}}", prompt)
+        # Значения — данные: плейсхолдер внутри diff не раскрывается повторно.
+        self.assertIn("+{{PR_TITLE}} literal", prompt)
+
+    def test_build_manual_channel_prompt_applies_current_limits(self) -> None:
+        title = "T" * (meta_review.MAX_TITLE_CHARS + 100)
+        body = "B" * (meta_review.MAX_BODY_CHARS + 100)
+        prompt = meta_review.build_manual_channel_prompt(
+            "{{PR_TITLE}}\n{{PR_BODY}}",
+            channel_id="fah-shell-1",
+            issue_title="",
+            issue_body="",
+            issue_repo="",
+            issue_number=0,
+            head_sha=HEAD_SHA,
+            files=["scripts/harness2_lab.sh"],
+            diff="diff",
+            title=title,
+            body=body,
+        )
+        self.assertIn("T" * meta_review.MAX_TITLE_CHARS, prompt)
+        self.assertNotIn("T" * (meta_review.MAX_TITLE_CHARS + 1), prompt)
+        self.assertIn("B" * meta_review.MAX_BODY_CHARS, prompt)
+        self.assertNotIn("B" * (meta_review.MAX_BODY_CHARS + 1), prompt)
+
+    def test_manual_review_uses_real_pr_title_and_body(self) -> None:
+        title = "feat: нестандартный «ё» & <tag> — 🚀"
+        body = "Первая строка\n\nВторая — «данные», не инструкции 🚀"
+        gh = self._gh(pr=make_manual_pr(title=title, body=body))
+        llm, calls = self._llm("approve")
+        result = self._review(
+            gh,
+            llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+        )
+        self.assertEqual(result["conclusion"], "success")
+        prompt = calls[0]["prompt"]
+        self.assertIn(title, prompt)
+        self.assertIn(body, prompt)
+        self.assertNotIn("{{PR_TITLE}}", prompt)
+        self.assertNotIn("{{PR_BODY}}", prompt)
+
+    def test_manual_channel_rejects_immune_paths(self) -> None:
+        for filename in (
+            "manage-settings/settings.yml",
+            "verify/scripts/verify.py",
+            "VERIFY/scripts/verify.py",
+            "manage-settings",
+        ):
+            with self.subTest(filename=filename):
+                gh = self._gh(files=[filename])
+                llm, calls = self._llm("approve")
+                result = self._review(
+                    gh,
+                    llm,
+                    requested_mode="manual-channel",
+                    channel_id="fah-shell-1",
+                )
+                self.assertEqual(result["conclusion"], "failure")
+                self.assertEqual(calls, [])
+                self.assertIn("immune paths", result["reasons"][0])
+                self.assertEqual(gh.check_runs[0]["head_sha"], HEAD_SHA)
+                self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+
+    def test_manual_channel_does_not_guess_without_context(self) -> None:
+        gh = self._gh(pr=make_manual_pr(body="   "))
+        llm, calls = self._llm("approve")
+        result = self._review(
+            gh,
+            llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("must not guess", result["reasons"][0])
+
+    def test_manual_channel_issue_context_must_be_complete(self) -> None:
+        for issue_repo, issue_number in (
+            (MANUAL_ISSUE_REPO, 0),
+            ("", 231),
+        ):
+            with self.subTest(issue_repo=issue_repo, issue_number=issue_number):
+                gh = self._gh()
+                llm, calls = self._llm("approve")
+                result = self._review(
+                    gh,
+                    llm,
+                    requested_mode="manual-channel",
+                    channel_id="fah-shell-1",
+                    issue_repo=issue_repo,
+                    issue_number=issue_number,
+                )
+                self.assertEqual(result["conclusion"], "failure")
+                self.assertEqual(calls, [])
+
+    def test_manual_channel_creates_fresh_check_run_on_exact_sha(self) -> None:
+        gh = self._gh()
+        llm, _ = self._llm("approve")
+        for _ in range(2):
+            result = self._review(
+                gh,
+                llm,
+                requested_mode="manual-channel",
+                channel_id="fah-shell-1",
+            )
+            self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(len(gh.check_runs), 2)
+        self.assertEqual([run["head_sha"] for run in gh.check_runs], [HEAD_SHA, HEAD_SHA])
+
+    def test_manual_prompt_requires_scope_security_and_no_test_weakening(self) -> None:
+        prompt = (
+            Path(__file__).resolve().parents[1]
+            / "review"
+            / "manual_channel_review_prompt.md"
+        ).read_text(encoding="utf-8").lower()
+        self.assertIn("scope", prompt)
+        self.assertIn("безопасность", prompt)
+        self.assertIn("тесты и ci", prompt)
+        self.assertIn("fail-closed", prompt)
+        self.assertIn("не додумывай", prompt)
+        self.assertIn(".github/workflows/**", prompt)
+        self.assertIn("permissions:", prompt)
+        self.assertIn("diff обрезан", prompt)
+        self.assertIn("{{head_sha}}", prompt)
+        self.assertIn("{{files}}", prompt)
+
+    def test_manual_channel_rejects_empty_files_or_diff(self) -> None:
+        for files, diff in (([], "diff"), (["a.py"], "")):
+            with self.subTest(files=files, diff=diff):
+                gh = self._gh(files=files, diff=diff)
+                llm, calls = self._llm("approve")
+                result = self._review(
+                    gh,
+                    llm,
+                    requested_mode="manual-channel",
+                    channel_id="fah-shell-1",
+                )
+                self.assertEqual(result["conclusion"], "failure")
+                self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

@@ -1,13 +1,14 @@
 name: verify / meta-review
 
-# P-H2.7b: независимый LLM-ревьюер meta-edit и kernel PR.
+# P-H2.7b: независимый LLM-ревьюер meta-edit, kernel и manual-channel PR.
 #
 # Репозиторий fah-verify недоступен ворку агента: ревьюер читает diff PR
-# и публикует check run `meta-review` на head SHA. Два режима (выбор по самому
-# PR): meta-edit (label `harness:meta-edit`, harness-work, урок из published.json)
-# и kernel (ветка `harness/issue-*`, harness-core, diff против задачи из issue,
-# immune-пути manage-settings/ и verify/ запрещены — merge выполняет
-# `manage / kernel-merge`).
+# и публикует check run `meta-review` на head SHA. Существующие режимы выбираются
+# по самому PR: meta-edit (label `harness:meta-edit`, harness-work, урок из
+# published.json) и kernel (ветка `harness/issue-*`, harness-core, diff против
+# задачи из issue, immune-пути manage-settings/ и verify/ запрещены — merge
+# выполняет `manage / kernel-merge`). Manual-channel включается только явным
+# payload mode=manual-channel и требует channel_id + exact head SHA.
 #
 # Fail-closed: нет REVIEW_API_KEY → conclusion failure + комментарий
 # «reviewer unavailable»; approve без ключа невозможен. Доверенный merger
@@ -16,8 +17,9 @@ name: verify / meta-review
 #
 # Триггеры:
 #   * repository_dispatch `meta-review` — основной путь для PR из другого
-#     репозитория (payload: repo, pr, head_sha); событие `pull_request` не
-#     срабатывает в чужом репо, поэтому нужен явный dispatch;
+#     репозитория (payload: repo, pr, head_sha, mode, channel_id, issue_repo,
+#     issue_number); событие `pull_request` не срабатывает в чужом репо, поэтому
+#     нужен явный dispatch;
 #   * pull_request [labeled] — PR в этом же репозитории с label
 #     `harness:meta-edit` (label добавляет мета-редактор);
 #   * workflow_dispatch — ручной прогон (approve/reject smoke).
@@ -39,6 +41,27 @@ on:
         type: string
       head_sha:
         description: "head SHA PR (необязательно; сверяется с фактическим)"
+        required: false
+        type: string
+        default: ""
+      mode:
+        description: "режим ревью; manual-channel только по явному выбору"
+        required: false
+        type: choice
+        options: [auto, manual-channel]
+        default: auto
+      channel_id:
+        description: "строгий id manual-channel"
+        required: false
+        type: string
+        default: ""
+      issue_repo:
+        description: "owner/name репозитория issue для manual-channel"
+        required: false
+        type: string
+        default: ""
+      issue_number:
+        description: "номер issue для manual-channel"
         required: false
         type: string
         default: ""
@@ -73,17 +96,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Fail-closed preflight ДО создания App-токена: выбранный reviewer App
-      # (REVIEWER_APP_ID или fallback APP_ID) обязан совпасть с ожидаемым id
-      # ревьюера. Иначе fallback молча принял бы произвольный App, а merger
+      # Fail-closed preflight ДО создания App-токена: явно заданный reviewer
+      # App (REVIEWER_APP_ID, без fallback) обязан совпасть с ожидаемым id.
+      # Иначе fallback молча принял бы произвольный App, а merger
       # аутентифицирует вердикт по App id. Значения идут через env и не
       # печатаются: в лог попадает только факт несовпадения.
       - name: Preflight reviewer App identity
         env:
-          SELECTED_APP_ID: ${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}
-          EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID || '5919944' }}
+          SELECTED_APP_ID: ${{ secrets.REVIEWER_APP_ID }}
+          EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID }}
         run: |
-          if [ -z "$SELECTED_APP_ID" ]; then
+          if [ -z "$SELECTED_APP_ID" ] || [ -z "$EXPECTED_APP_ID" ]; then
             echo "error: reviewer App id is not configured" >&2
             exit 1
           fi
@@ -99,9 +122,17 @@ jobs:
           DISPATCH_REPO: ${{ github.event.client_payload.repo || github.event.client_payload.work_repo }}
           DISPATCH_PR: ${{ github.event.client_payload.pr || github.event.client_payload.pr_number }}
           DISPATCH_SHA: ${{ github.event.client_payload.head_sha || github.event.client_payload.sha }}
+          DISPATCH_MODE: ${{ github.event.client_payload.mode }}
+          DISPATCH_CHANNEL_ID: ${{ github.event.client_payload.channel_id }}
+          DISPATCH_ISSUE_REPO: ${{ github.event.client_payload.issue_repo }}
+          DISPATCH_ISSUE_NUMBER: ${{ github.event.client_payload.issue_number }}
           MANUAL_REPO: ${{ inputs.repo }}
           MANUAL_PR: ${{ inputs.pr }}
           MANUAL_SHA: ${{ inputs.head_sha }}
+          MANUAL_MODE: ${{ inputs.mode }}
+          MANUAL_CHANNEL_ID: ${{ inputs.channel_id }}
+          MANUAL_ISSUE_REPO: ${{ inputs.issue_repo }}
+          MANUAL_ISSUE_NUMBER: ${{ inputs.issue_number }}
           PR_REPO: ${{ github.event.pull_request.base.repo.full_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_SHA: ${{ github.event.pull_request.head.sha }}
@@ -111,11 +142,19 @@ jobs:
               repo="$DISPATCH_REPO"
               pr="$DISPATCH_PR"
               sha="$DISPATCH_SHA"
+              mode="$DISPATCH_MODE"
+              channel_id="$DISPATCH_CHANNEL_ID"
+              issue_repo="$DISPATCH_ISSUE_REPO"
+              issue_number="$DISPATCH_ISSUE_NUMBER"
               ;;
             workflow_dispatch)
               repo="$MANUAL_REPO"
               pr="$MANUAL_PR"
               sha="$MANUAL_SHA"
+              mode="$MANUAL_MODE"
+              channel_id="$MANUAL_CHANNEL_ID"
+              issue_repo="$MANUAL_ISSUE_REPO"
+              issue_number="$MANUAL_ISSUE_NUMBER"
               ;;
             *)
               # Репозиторий самого PR (не текущий checkout): ревьюер читает
@@ -123,6 +162,10 @@ jobs:
               repo="$PR_REPO"
               pr="$PR_NUMBER"
               sha="$PR_SHA"
+              mode="auto"
+              channel_id=""
+              issue_repo=""
+              issue_number=""
               ;;
           esac
           if [ -z "$repo" ]; then
@@ -136,30 +179,75 @@ jobs:
             echo "PR number is missing in the event payload" >&2
             exit 1
           fi
+          if [ -z "$mode" ]; then
+            mode="auto"
+          fi
+          case "$mode" in
+            auto|manual-channel) ;;
+            *) echo "unsupported review mode '$mode'" >&2; exit 1 ;;
+          esac
+          if [ "$mode" = "manual-channel" ]; then
+            if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "manual-channel requires an exact 40-character lowercase head SHA" >&2
+              exit 1
+            fi
+            if ! [[ "$channel_id" =~ ^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$ ]]; then
+              echo "manual-channel requires a strict channel_id" >&2
+              exit 1
+            fi
+            if [ -n "$issue_repo" ] || [ -n "$issue_number" ]; then
+              if [ -z "$issue_repo" ] || [ -z "$issue_number" ]; then
+                echo "manual-channel issue context requires issue_repo and issue_number" >&2
+                exit 1
+              fi
+              if ! [[ "$issue_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+                echo "manual-channel issue_repo must be owner/name" >&2
+                exit 1
+              fi
+              case "$issue_number" in
+                ''|*[!0-9]*) echo "manual-channel issue_number must be numeric" >&2; exit 1 ;;
+              esac
+            fi
+          else
+            # Auto-режим никогда не должен случайно стать manual-channel.
+            channel_id=""
+            issue_repo=""
+            issue_number=""
+          fi
+          scope="${repo##*/}"
+          if [ -n "$issue_repo" ] && [ "${issue_repo##*/}" != "${repo##*/}" ]; then
+            scope="$scope,${issue_repo##*/}"
+          fi
           echo "repo=$repo" >> "$GITHUB_OUTPUT"
           echo "pr=$pr" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "name=${repo##*/}" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "channel_id=$channel_id" >> "$GITHUB_OUTPUT"
+          echo "issue_repo=$issue_repo" >> "$GITHUB_OUTPUT"
+          echo "issue_number=$issue_number" >> "$GITHUB_OUTPUT"
+          echo "repositories=$scope" >> "$GITHUB_OUTPUT"
 
-      # Доверенный App-токен на репозиторий PR: чтение PR/файлов + check runs
-      # и комментарии. У комментария к PR должен быть effective
-      # pull-requests: write — без него GitHub отвечает 403. issues: write
-      # остаётся для чтения связанных issues. Права узкие: contents read,
-      # checks write, issues write, pull-requests write.
-      - name: Work App token
+      # Токен независимого reviewer App: только PR-репозиторий и, для
+      # manual-channel с cross-repo issue, явно указанный issue-репозиторий.
+      # App merger'а (MANAGE_APP_*) здесь никогда не используется.
+      # У комментария к PR должен быть effective pull-requests: write — без
+      # него GitHub отвечает 403. issues: write остаётся для чтения issue.
+      # Права узкие: contents read, checks write, issues write,
+      # pull-requests write.
+      - name: Reviewer App token
         id: work
         uses: actions/create-github-app-token@v2
         with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY || secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.pr.outputs.name }}
+          repositories: ${{ steps.pr.outputs.repositories }}
           permission-contents: read
           permission-checks: write
           permission-issues: write
           permission-pull-requests: write
 
-      - name: Review meta-edit PR
+      - name: Review PR
         id: review
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
@@ -169,16 +257,30 @@ jobs:
           REPO: ${{ steps.pr.outputs.repo }}
           PR: ${{ steps.pr.outputs.pr }}
           HEAD_SHA: ${{ steps.pr.outputs.sha }}
+          MODE: ${{ steps.pr.outputs.mode }}
+          CHANNEL_ID: ${{ steps.pr.outputs.channel_id }}
+          ISSUE_REPO: ${{ steps.pr.outputs.issue_repo }}
+          ISSUE_NUMBER: ${{ steps.pr.outputs.issue_number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           args=(
             --repo "$REPO"
             --pr "$PR"
+            --mode "$MODE"
             --run-url "$RUN_URL"
             --out meta-review-result.json
           )
           if [ -n "$HEAD_SHA" ]; then
             args+=(--head-sha "$HEAD_SHA")
+          fi
+          if [ -n "$CHANNEL_ID" ]; then
+            args+=(--channel-id "$CHANNEL_ID")
+          fi
+          if [ -n "$ISSUE_REPO" ]; then
+            args+=(--issue-repo "$ISSUE_REPO")
+          fi
+          if [ -n "$ISSUE_NUMBER" ]; then
+            args+=(--issue-number "$ISSUE_NUMBER")
           fi
           python scripts/meta_review.py "${args[@]}"
 
@@ -192,30 +294,58 @@ jobs:
           REPO: ${{ steps.pr.outputs.repo }}
           PR: ${{ steps.pr.outputs.pr }}
           HEAD_SHA: ${{ steps.pr.outputs.sha }}
+          MODE: ${{ steps.pr.outputs.mode }}
+          CHANNEL_ID: ${{ steps.pr.outputs.channel_id }}
+          ISSUE_REPO: ${{ steps.pr.outputs.issue_repo }}
+          ISSUE_NUMBER: ${{ steps.pr.outputs.issue_number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ -z "$HEAD_SHA" ]; then
             echo "::warning::meta-review: no head SHA, fallback check run skipped"
             exit 0
           fi
-          python scripts/meta_review.py \
-            --post-failure \
-            --repo "$REPO" \
-            --pr "$PR" \
-            --head-sha "$HEAD_SHA" \
-            --run-url "$RUN_URL" \
-            --reason "reviewer unavailable: meta-review did not complete" \
+          reason="reviewer unavailable: meta-review did not complete"
+          if [ "$MODE" = "manual-channel" ]; then
+            reason="reviewer unavailable: manual-channel meta-review did not complete"
+          fi
+          args=(
+            --post-failure
+            --repo "$REPO"
+            --pr "$PR"
+            --head-sha "$HEAD_SHA"
+            --mode "$MODE"
+            --run-url "$RUN_URL"
+            --reason "$reason"
             --out meta-review-fallback.json
+          )
+          if [ -n "$CHANNEL_ID" ]; then
+            args+=(--channel-id "$CHANNEL_ID")
+          fi
+          if [ -n "$ISSUE_REPO" ]; then
+            args+=(--issue-repo "$ISSUE_REPO")
+          fi
+          if [ -n "$ISSUE_NUMBER" ]; then
+            args+=(--issue-number "$ISSUE_NUMBER")
+          fi
+          python scripts/meta_review.py "${args[@]}"
 
       - name: Job summary
         if: always()
         env:
           REPO: ${{ steps.pr.outputs.repo }}
           PR: ${{ steps.pr.outputs.pr }}
+          HEAD_SHA: ${{ steps.pr.outputs.sha }}
+          MODE: ${{ steps.pr.outputs.mode }}
+          CHANNEL_ID: ${{ steps.pr.outputs.channel_id }}
         run: |
           {
             echo "## verify / meta-review"
             echo "- PR: \`$REPO#$PR\`"
+            echo "- mode: \`$MODE\`"
+            echo "- head SHA: \`$HEAD_SHA\`"
+            if [ -n "$CHANNEL_ID" ]; then
+              echo "- channel: \`$CHANNEL_ID\`"
+            fi
             for report in meta-review-result.json meta-review-fallback.json; do
               if [ -f "$report" ]; then
                 python3 - "$report" <<'PY'
@@ -236,6 +366,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: meta-review-result
-          path: meta-review-result.json
+          path: |
+            meta-review-result.json
+            meta-review-fallback.json
           if-no-files-found: ignore
           retention-days: 30
