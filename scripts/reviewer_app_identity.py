@@ -109,7 +109,7 @@ def verify_app_id(expected_app_id: str, jwt_token: str, urlopen_fn=None) -> bool
 
 def main() -> int:
     expected = os.environ.get("EXPECTED_APP_ID", "")
-    private_key = os.environ.get("REVIEWER_APP_PRIVATE_KEY", "")
+    private_key = os.environ.get("APP_PRIVATE_KEY", "")
     try:
         jwt_token = mint_jwt(private_key, expected)
     except IdentityError:

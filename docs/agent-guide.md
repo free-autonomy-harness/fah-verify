@@ -91,13 +91,14 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   получают полный манифест файлов; при усечении approve запрещён (reject
   «diff truncated», код понижает approve модели), а файл без `patch` по files
   API при усечении — reject до LLM независимо от модели.
-- Token reviewer App — только `REVIEWER_APP_ID` +
-  `REVIEWER_APP_PRIVATE_KEY`, без fallback на организационные `APP_*`.
-  Preflight до выпуска токена требует selected id == переменной
-  `EXPECTED_REVIEWER_APP_ID` и наличие приватного ключа (fail-closed,
-  значения не печатаются). После выпуска токена identity-check минтит
-  RS256 JWT из `REVIEWER_APP_PRIVATE_KEY` (openssl subprocess, без новых
-  зависимостей), делает `GET /app` этим JWT и сверяет `id` с
+- Token reviewer App — `REVIEWER_APP_ID` (repo-секрет уже задан) +
+  существующий организационный `APP_PRIVATE_KEY` (ключ именно reviewer App,
+  отдельный секрет не нужен). Fallback id на `APP_ID` запрещён; от подмены
+  защищает pin по id. Preflight до выпуска токена требует непустые
+  selected id, переменную `EXPECTED_REVIEWER_APP_ID` и `APP_PRIVATE_KEY`
+  (fail-closed, значения не печатаются). После выпуска токена
+  identity-check минтит RS256 JWT из `APP_PRIVATE_KEY` (openssl subprocess,
+  без новых зависимостей), делает `GET /app` этим JWT и сверяет `id` с
   `EXPECTED_REVIEWER_APP_ID`: mismatch/ошибка → fail, в логе только
   match/mismatch без id/ключей/токенов. Права токена: `Contents: read`,
   `Checks: write`, `Issues: read`, `Pull requests: write`.
