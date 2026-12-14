@@ -1,5 +1,12 @@
 name: external / verify
 on:
+  # Самопроверка PR в этом репозитории. workflow_dispatch/repository_dispatch
+  # check run не попадает в rollup PR, поэтому обязательный job `verify`
+  # должен запускаться и на pull_request — иначе branch protection ждёт
+  # контекст, которого нет в PR. Секреты доступны только same-repo PR
+  # (guard ниже), форки пропускаются.
+  pull_request:
+    branches: [main]
   repository_dispatch:
     types: [verify-patch, verify-ref, verify-live]
   workflow_dispatch:
@@ -49,19 +56,27 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # pull_request из форка не получает секреты и head SHA может отсутствовать
+    # в базовом репо — не запускаем и не публикуем ложный failure.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     env:
-      MODE: ${{ github.event.client_payload.mode || inputs.mode || ((github.event.action == 'verify-live' || github.event.action == 'verify-ref') && 'ref') || 'patch' }}
-      TARGET: ${{ github.event.client_payload.target || inputs.target }}
-      TARGET_REPO: ${{ github.event.client_payload.target_repo || inputs.target_repo }}
+      # pull_request self-verify: exact head уже запушен, поэтому режим ref,
+      # target core и собственный репозиторий; agent artifact не нужен.
+      MODE: ${{ (github.event_name == 'pull_request' && 'ref') || github.event.client_payload.mode || inputs.mode || ((github.event.action == 'verify-live' || github.event.action == 'verify-ref') && 'ref') || 'patch' }}
+      TARGET: ${{ (github.event_name == 'pull_request' && 'core') || github.event.client_payload.target || inputs.target }}
+      TARGET_REPO: ${{ (github.event_name == 'pull_request' && github.repository) || github.event.client_payload.target_repo || inputs.target_repo }}
       WORK_REPO: ${{ github.event.client_payload.work_repo || inputs.work_repo }}
       RUN_ID: ${{ github.event.client_payload.run_id || inputs.run_id }}
-      HEAD_SHA: ${{ github.event.client_payload.head_sha || inputs.head_sha }}
+      HEAD_SHA: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.sha) || github.event.client_payload.head_sha || inputs.head_sha }}
       LIVE_URL: ${{ github.event.client_payload.live_url || inputs.live_url }}
       PROFILE: ${{ github.event.client_payload.profile || inputs.profile }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # Для PR — точный head, не синтетический merge-ref; для dispatch
+          # поведение прежнее (github.sha выбранного ref).
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - uses: actions/setup-python@v5
         with:

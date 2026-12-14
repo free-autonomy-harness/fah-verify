@@ -14,7 +14,7 @@
 | `scripts/node_vite_smoke.cjs` | доверенный браузерный smoke (Playwright) |
 | `scripts/post_verify_status.py` | публикация commit status |
 | `review/meta_review_prompt.md`, `review/kernel_review_prompt.md` | промпты ревьюера |
-| `.github/workflows/verify.yml` | `verify-patch`, `verify-ref`, `verify-live` |
+| `.github/workflows/verify.yml` | `verify-patch`, `verify-ref`, `verify-live`, `pull_request` self-verify |
 | `.github/workflows/meta-review.yml` | `verify / meta-review` |
 | `.github/workflows/ci.yml` | нативный CI |
 | `tests/` | юнит-тесты без сети |

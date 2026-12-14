@@ -68,6 +68,13 @@ PR нет artifact, но branch protection требует `external/verify`. П�
 подтверждён вживую 2026-12-04 (revert PR `fah-sandbox#14`,
 run `47321590439`).
 
+Тот же режим `ref` запускается на `pull_request` в самом `fah-verify`:
+`workflow_dispatch`/`repository_dispatch` check run не попадает в rollup PR,
+поэтому job `verify` на PR проверяет exact head (`MODE=ref`, `TARGET=core`,
+`TARGET_REPO=github.repository`, `HEAD_SHA=<PR head>`) без agent artifact.
+Форки пропускаются: у них нет секретов, а head SHA может отсутствовать в
+базовом репозитории.
+
 Verifier всегда выставляет `external/verify` (success/failure), даже если
 упал clone/fetch/apply. Шаг `if: always()` поставит failure, если `verify.py`
 не запустился, чтобы publish не висел на «missing status».
