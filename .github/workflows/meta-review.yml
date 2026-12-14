@@ -97,19 +97,22 @@ jobs:
           python-version: "3.12"
 
       # Fail-closed preflight ДО создания App-токена: явно заданный reviewer
-      # App (REVIEWER_APP_ID, без fallback) обязан совпасть с ожидаемым id
-      # (vars.EXPECTED_REVIEWER_APP_ID), а приватный ключ reviewer App
-      # (REVIEWER_APP_PRIVATE_KEY, без fallback на APP_PRIVATE_KEY) обязан
-      # присутствовать. Иначе fallback молча принял бы произвольный App, а
-      # merger аутентифицирует вердикт по App id. Значения идут через env и
-      # не печатаются: в лог попадает только факт несовпадения/отсутствия.
+      # App (REVIEWER_APP_ID, без fallback на APP_ID) обязан совпасть с
+      # ожидаемым id (vars.EXPECTED_REVIEWER_APP_ID), а существующий
+      # организационный приватный ключ (APP_PRIVATE_KEY — ключ reviewer
+      # App, им meta-review работает и прежде) обязан присутствовать.
+      # Отдельный секрет не нужен: от подмены ключа защищает pin по id —
+      # чужой ключ даст чужой id в GET /app ниже. Иначе fallback молча
+      # принял бы произвольный App, а merger аутентифицирует вердикт по
+      # App id. Значения идут через env и не печатаются: в лог попадает
+      # только факт несовпадения/отсутствия.
       - name: Preflight reviewer App identity
         env:
           SELECTED_APP_ID: ${{ secrets.REVIEWER_APP_ID }}
           EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID }}
-          REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
         run: |
-          if [ -z "$SELECTED_APP_ID" ] || [ -z "$EXPECTED_APP_ID" ] || [ -z "$REVIEWER_APP_PRIVATE_KEY" ]; then
+          if [ -z "$SELECTED_APP_ID" ] || [ -z "$EXPECTED_APP_ID" ] || [ -z "$APP_PRIVATE_KEY" ]; then
             echo "error: reviewer App identity is not configured" >&2
             exit 1
           fi
@@ -232,9 +235,10 @@ jobs:
 
       # Токен независимого reviewer App: только PR-репозиторий и, для
       # manual-channel с cross-repo issue, явно указанный issue-репозиторий.
-      # Только REVIEWER_APP_ID + REVIEWER_APP_PRIVATE_KEY, без fallback на
-      # организационные APP_ID/APP_PRIVATE_KEY. App merger'а (MANAGE_APP_*)
-      # здесь никогда не используется.
+      # App-id только REVIEWER_APP_ID (repo-секрет уже задан), приватный ключ —
+      # существующий организационный APP_PRIVATE_KEY (ключ этого reviewer
+      # App). Fallback id на APP_ID запрещён: именно pin по id защищает от
+      # подмены. App merger'а (MANAGE_APP_*) здесь никогда не используется.
       # У комментария к PR должен быть effective pull-requests: write — без
       # него GitHub отвечает 403. issues: read достаточно для чтения
       # issue-контекста; запись в issues не нужна.
@@ -245,7 +249,7 @@ jobs:
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.REVIEWER_APP_ID }}
-          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.pr.outputs.repositories }}
           permission-contents: read
@@ -253,20 +257,20 @@ jobs:
           permission-issues: read
           permission-pull-requests: write
 
-      # Identity-check ДО review: скрипт минтит RS256 JWT из
-      # REVIEWER_APP_PRIVATE_KEY (openssl subprocess, без новых
-      # зависимостей), делает GET /app этим JWT и сверяет id ответа с
-      # vars.EXPECTED_REVIEWER_APP_ID. Preflight выше гарантирует
-      # selected id == ожидаемому, а шаг выпуска токена выше работает
-      # только парой REVIEWER_APP_ID + REVIEWER_APP_PRIVATE_KEY,
-      # поэтому проверка ключа закрывает цепочку целиком.
+      # Identity-check ДО review: скрипт минтит RS256 JWT из APP_PRIVATE_KEY
+      # (openssl subprocess, без новых зависимостей), делает GET /app этим
+      # JWT и сверяет id ответа с vars.EXPECTED_REVIEWER_APP_ID. Preflight
+      # выше гарантирует selected id == ожидаемому, а шаг выпуска токена
+      # выше работает только парой REVIEWER_APP_ID + APP_PRIVATE_KEY,
+      # поэтому проверка ключа закрывает цепочку целиком: подмена
+      # организационного ключа чужим App даст чужой id в GET /app.
       # Ошибка/mismatch — fail-closed до Review PR (fallback failure
       # check ниже всё равно публикует failure). В лог — только
       # match/mismatch: ни id, ни ключ, ни JWT, ни payload не печатаются.
       - name: Verify reviewer App token identity
         env:
           EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID }}
-          REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
         run: python scripts/reviewer_app_identity.py
 
       - name: Review PR
