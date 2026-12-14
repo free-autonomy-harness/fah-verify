@@ -27,7 +27,10 @@ Fail-closed по всем фронтам:
 - guard- провал (label, allow-list, immune-пути, lesson/issue) → ``failure``
   с причиной;
 - любой сбой до вердикта → ``failure`` (никаких «мягких» success);
-- вердикт LLM — единственный путь к ``success``.
+- вердикт LLM — единственный путь к ``success``;
+- усечённый diff (``prepare_diff`` > ``MAX_DIFF_CHARS``): approve запрещён
+  (``diff truncated``), а файл без ``patch`` по files API при усечении —
+  детерминированный reject до LLM независимо от модели.
 
 Контракт с доверенным merger'ом (``fah-manage-settings``): merger требует, чтобы
 check run ``meta-review`` на том же head SHA был ``success`` и создан строго
@@ -75,6 +78,13 @@ MODE_MANUAL_CHANNEL = "manual-channel"
 ALLOWED_FILES = frozenset({"scripts/prompt.md", "memory/playbook.md"})
 
 MAX_DIFF_CHARS = 120_000
+# Усечение сигнализируется заголовком ДО diff-контента (модель видит это
+# первой строкой блока, а не только в хвосте) и прежним маркером в конце.
+DIFF_TRUNCATED_HEADER = (
+    "... (diff обрезан / diff truncated: показан только префикс diff, "
+    "остаток не виден ревьюеру)"
+)
+DIFF_TRUNCATED_MARKER = "... (diff обрезан)"
 MAX_LESSON_CHARS = 16_000
 MAX_TITLE_CHARS = 500
 MAX_BODY_CHARS = 4_000
@@ -463,6 +473,75 @@ def render_prompt(template: str, values: dict[str, str]) -> str:
     return _PROMPT_PLACEHOLDER_RE.sub(replace, template)
 
 
+def prepare_diff(diff: str | None) -> tuple[str, bool]:
+    """Обрезать diff до ``MAX_DIFF_CHARS``; вернуть ``(text, truncated)``.
+
+    Единая точка усечения для всех четырёх prompt'ов: содержимое diff по-прежнему
+    режется ровно на ``MAX_DIFF_CHARS`` (лимит не ослабляется), но при усечении
+    подготовленный текст начинается с заголовка ``DIFF_TRUNCATED_HEADER`` ДО
+    самого diff и заканчивается прежним маркером ``DIFF_TRUNCATED_MARKER``.
+    Неусечённый diff возвращается как есть с ``truncated=False``.
+    """
+    text = diff or ""
+    if len(text) <= MAX_DIFF_CHARS:
+        return text, False
+    return (
+        f"{DIFF_TRUNCATED_HEADER}\n{text[:MAX_DIFF_CHARS]}\n{DIFF_TRUNCATED_MARKER}",
+        True,
+    )
+
+
+def _resolve_prepared_diff(
+    diff: str | None, diff_truncated: bool | None
+) -> tuple[str, bool]:
+    """Diff для билдера с безусловным соблюдением ``MAX_DIFF_CHARS``.
+
+    ``diff_truncated=None`` (legacy-вызовы) или сырой diff с любым флагом —
+    обычный ``prepare_diff``: лимит не обходится неверным флагом. Уже
+    подготовленный вызывающим текст (``review_pull``) опознаётся строго —
+    заголовок + ровно ``MAX_DIFF_CHARS`` префикса + прежний маркер — и не
+    режется повторно (иначе заголовок/маркер встали бы дважды).
+    """
+    if diff_truncated is None:
+        return prepare_diff(diff)
+    text = diff or ""
+    prefix = DIFF_TRUNCATED_HEADER + "\n"
+    suffix = "\n" + DIFF_TRUNCATED_MARKER
+    if (
+        diff_truncated
+        and text.startswith(prefix)
+        and text.endswith(suffix)
+        and len(text) - len(prefix) - len(suffix) == MAX_DIFF_CHARS
+    ):
+        return text, True
+    return prepare_diff(text)
+
+
+def format_files_manifest(files: list[str] | None) -> str:
+    """Полный манифест изменённых файлов: по одной строке ``- <path>`` на файл.
+
+    Манифест не усекается даже при усечённом diff (иначе ревьюер не узнает
+    о файлах за пределами показанного префикса). Формат — как в manual-channel.
+    """
+    return "\n".join(f"- {name}" for name in (files or []))
+
+
+def files_without_patch(files_raw: list[dict[str, Any]]) -> list[str]:
+    """Файлы, для которых files API не отдал ``patch`` (binary / too large).
+
+    GitHub опускает ``patch`` у бинарных и слишком больших файлов; пустой или
+    нестроковый patch считаем отсутствующим (fail-closed).
+    """
+    missing: list[str] = []
+    for item in files_raw:
+        if not isinstance(item, dict):
+            continue
+        patch = item.get("patch")
+        if not isinstance(patch, str) or not patch.strip():
+            missing.append(str(item.get("filename") or ""))
+    return missing
+
+
 def build_prompt(
     template: str,
     *,
@@ -470,22 +549,24 @@ def build_prompt(
     diff: str,
     title: str,
     body: str,
+    files: list[str] | None = None,
+    diff_truncated: bool | None = None,
 ) -> str:
     lesson_json = json.dumps(lesson, ensure_ascii=False, indent=2)
     if len(lesson_json) > MAX_LESSON_CHARS:
         lesson_json = lesson_json[:MAX_LESSON_CHARS] + "\n... (обрезано)"
-    diff_text = diff or ""
-    if len(diff_text) > MAX_DIFF_CHARS:
-        diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
-    return render_prompt(
-        template,
-        {
-            "LESSON_JSON": lesson_json,
-            "DIFF": diff_text,
-            "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-            "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
-        },
-    )
+    diff_text, _truncated = _resolve_prepared_diff(diff, diff_truncated)
+    values: dict[str, str] = {
+        "LESSON_JSON": lesson_json,
+        "DIFF": diff_text,
+        "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
+        "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+    }
+    # files=None — legacy-вызов без манифеста: {{FILES}} остаётся неизвестным
+    # плейсхолдером (как в render_prompt), а не заменяется молча пустотой.
+    if files is not None:
+        values["FILES"] = format_files_manifest(files)
+    return render_prompt(template, values)
 
 
 def build_kernel_prompt(
@@ -496,22 +577,22 @@ def build_kernel_prompt(
     diff: str,
     title: str,
     body: str,
+    files: list[str] | None = None,
+    diff_truncated: bool | None = None,
 ) -> str:
     issue_text = f"{issue_title}\n\n{issue_body}".strip()
     if len(issue_text) > MAX_LESSON_CHARS:
         issue_text = issue_text[:MAX_LESSON_CHARS] + "\n... (обрезано)"
-    diff_text = diff or ""
-    if len(diff_text) > MAX_DIFF_CHARS:
-        diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
-    return render_prompt(
-        template,
-        {
-            "ISSUE": issue_text,
-            "DIFF": diff_text,
-            "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-            "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
-        },
-    )
+    diff_text, _truncated = _resolve_prepared_diff(diff, diff_truncated)
+    values: dict[str, str] = {
+        "ISSUE": issue_text,
+        "DIFF": diff_text,
+        "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
+        "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+    }
+    if files is not None:
+        values["FILES"] = format_files_manifest(files)
+    return render_prompt(template, values)
 
 
 def build_target_register_prompt(
@@ -523,23 +604,23 @@ def build_target_register_prompt(
     title: str,
     body: str,
     alias: str,
+    files: list[str] | None = None,
+    diff_truncated: bool | None = None,
 ) -> str:
     issue_text = f"{issue_title}\n\n{issue_body}".strip()
     if len(issue_text) > MAX_LESSON_CHARS:
         issue_text = issue_text[:MAX_LESSON_CHARS] + "\n... (обрезано)"
-    diff_text = diff or ""
-    if len(diff_text) > MAX_DIFF_CHARS:
-        diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
-    return render_prompt(
-        template,
-        {
-            "ISSUE": issue_text,
-            "DIFF": diff_text,
-            "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-            "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
-            "ALIAS": alias,
-        },
-    )
+    diff_text, _truncated = _resolve_prepared_diff(diff, diff_truncated)
+    values: dict[str, str] = {
+        "ISSUE": issue_text,
+        "DIFF": diff_text,
+        "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
+        "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+        "ALIAS": alias,
+    }
+    if files is not None:
+        values["FILES"] = format_files_manifest(files)
+    return render_prompt(template, values)
 
 
 def build_manual_channel_prompt(
@@ -555,6 +636,7 @@ def build_manual_channel_prompt(
     diff: str,
     title: str,
     body: str,
+    diff_truncated: bool | None = None,
 ) -> str:
     """Собрать prompt manual-channel с явно ограниченным контекстом.
 
@@ -571,10 +653,8 @@ def build_manual_channel_prompt(
         )
     if len(issue_text) > MAX_LESSON_CHARS:
         issue_text = issue_text[:MAX_LESSON_CHARS] + "\n... (обрезано)"
-    diff_text = diff or ""
-    if len(diff_text) > MAX_DIFF_CHARS:
-        diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
-    files_text = "\n".join(f"- {name}" for name in files)
+    diff_text, _truncated = _resolve_prepared_diff(diff, diff_truncated)
+    files_text = format_files_manifest(files)
     return render_prompt(
         template,
         {
@@ -789,7 +869,9 @@ def _publish(
         ),
         summary=(
             f"{context_kind}: `{subject or 'unknown'}`\n\n"
-            f"Verdict: `{verdict}`\n\n{summary}"
+            f"Verdict: `{verdict}`\n\n"
+            f"diff_truncated: {str(bool(result.get('diff_truncated'))).lower()}\n\n"
+            f"{summary}"
         ),
         details_url=run_url,
     )
@@ -831,6 +913,7 @@ def review_pull(
         "channel_id": "",
         "mode": MODE_AUTO,
         "head_sha": "",
+        "diff_truncated": False,
         "dispatched_head_sha": head_sha_hint,
         "check_posted": False,
         "comment_posted": False,
@@ -848,6 +931,7 @@ def review_pull(
         raise ReviewError("PR has no head SHA")
 
     publication_sha = head_sha
+    diff_truncated = False
     try:
         requested = str(requested_mode or MODE_AUTO).strip().lower()
         if requested == MODE_MANUAL_CHANNEL:
@@ -905,6 +989,27 @@ def review_pull(
         result["files"] = file_names
         body = str(pr.get("body") or "")
 
+        def _prepare_review_diff(raw_diff: str) -> tuple[str, bool]:
+            """prepare_diff + детерминированный reject без patch при усечении.
+
+            Флаг пишется в result JSON (и дальше в summary check run) сразу,
+            до вызова LLM. Если diff усечён, а files API не отдал ``patch``
+            для какого-то файла (binary/too large), содержимое этого файла
+            ревьюер не увидит в принципе — reject здесь, независимо от модели.
+            """
+            nonlocal diff_truncated
+            prepared, truncated = prepare_diff(raw_diff)
+            diff_truncated = truncated
+            result["diff_truncated"] = truncated
+            if truncated:
+                missing = files_without_patch(files_raw)
+                if missing:
+                    raise ReviewError(
+                        "diff truncated: files API returned no patch "
+                        "(binary/too large) for: " + ", ".join(missing)
+                    )
+            return prepared, truncated
+
         if mode == "target-register":
             check_kernel_files(file_names)
             check_target_register_files(pr, file_names)
@@ -930,6 +1035,7 @@ def review_pull(
             diff = gh.get_pull_diff(repo, pr_number)
             if not diff.strip():
                 raise ReviewError("PR diff is empty")
+            prepared_diff, is_truncated = _prepare_review_diff(diff)
             alias = _TARGET_REGISTER_BRANCH_RE.fullmatch(
                 str(head.get("ref") or "")
             ).group(1)  # detect_mode уже подтвердил формат ветки
@@ -942,10 +1048,12 @@ def review_pull(
                 template,
                 issue_title=issue_title,
                 issue_body=issue_body,
-                diff=diff,
+                diff=prepared_diff,
                 title=str(pr.get("title") or ""),
                 body=body,
                 alias=alias,
+                files=file_names,
+                diff_truncated=is_truncated,
             )
         elif mode == "kernel":
             check_kernel_files(file_names)
@@ -969,6 +1077,7 @@ def review_pull(
             diff = gh.get_pull_diff(repo, pr_number)
             if not diff.strip():
                 raise ReviewError("PR diff is empty")
+            prepared_diff, is_truncated = _prepare_review_diff(diff)
             template = (
                 prompt_template
                 if prompt_template is not None
@@ -978,9 +1087,11 @@ def review_pull(
                 template,
                 issue_title=issue_title,
                 issue_body=issue_body,
-                diff=diff,
+                diff=prepared_diff,
                 title=str(pr.get("title") or ""),
                 body=body,
+                files=file_names,
+                diff_truncated=is_truncated,
             )
         elif mode == MODE_MANUAL_CHANNEL:
             if not file_names:
@@ -992,6 +1103,9 @@ def review_pull(
             diff = gh.get_pull_diff(repo, pr_number)
             if not diff.strip():
                 raise ReviewError("manual-channel PR diff is empty")
+            # Флаг усечения фиксируем сразу: даже если дальше сработает
+            # guard контекста, result/summary честно покажут diff_truncated.
+            prepared_diff, is_truncated = _prepare_review_diff(diff)
 
             title = str(pr.get("title") or "").strip()
             issue_title = ""
@@ -1039,9 +1153,10 @@ def review_pull(
                 issue_number=issue_number,
                 head_sha=publication_sha,
                 files=file_names,
-                diff=diff,
+                diff=prepared_diff,
                 title=title,
                 body=body,
+                diff_truncated=is_truncated,
             )
         else:
             check_allow_list(file_names)
@@ -1064,6 +1179,7 @@ def review_pull(
             diff = gh.get_pull_diff(repo, pr_number)
             if not diff.strip():
                 raise ReviewError("PR diff is empty")
+            prepared_diff, is_truncated = _prepare_review_diff(diff)
 
             template = (
                 prompt_template
@@ -1073,9 +1189,11 @@ def review_pull(
             prompt = build_prompt(
                 template,
                 lesson=lesson,
-                diff=diff,
+                diff=prepared_diff,
                 title=str(pr.get("title") or ""),
                 body=body,
+                files=file_names,
+                diff_truncated=is_truncated,
             )
 
         if not review_api_key.strip():
@@ -1125,9 +1243,21 @@ def review_pull(
                     result["unavailable"] = True
                     break
                 result["model"] = attempt_model
-                result["verdict"] = verdict
-                result["reasons"] = reasons
-                result["conclusion"] = "success" if verdict == "approve" else "failure"
+                if diff_truncated and verdict == "approve":
+                    # Fail-closed контракт усечения: approve запрещён, даже
+                    # если модель его всё равно выдала (prompt-инжекция в diff
+                    # или ошибка модели не должны открывать непоказанный хвост).
+                    result["verdict"] = "reject"
+                    result["conclusion"] = "failure"
+                    result["reasons"] = [
+                        "diff truncated: approve запрещён при усечённом diff"
+                    ]
+                else:
+                    result["verdict"] = verdict
+                    result["reasons"] = reasons
+                    result["conclusion"] = (
+                        "success" if verdict == "approve" else "failure"
+                    )
                 attempts.append({"model": attempt_model, "ok": True})
                 break
             else:
@@ -1173,6 +1303,7 @@ def post_failure_check(
     channel_id: str = "",
     issue_repo: str = "",
     issue_number: int = 0,
+    diff_truncated: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed fallback: check run ``failure`` + комментарий (если можно)."""
     result: dict[str, Any] = {
@@ -1188,6 +1319,7 @@ def post_failure_check(
         "channel_id": channel_id,
         "mode": mode,
         "head_sha": head_sha,
+        "diff_truncated": bool(diff_truncated),
         "check_posted": False,
         "comment_posted": False,
     }
@@ -1211,7 +1343,9 @@ def post_failure_check(
         head_sha,
         conclusion="failure",
         title="meta-review: reviewer unavailable",
-        summary=reason,
+        summary=(
+            f"diff_truncated: {str(bool(diff_truncated)).lower()}\n\n{reason}"
+        ),
         details_url=run_url,
     )
     result["check_posted"] = True
@@ -1349,6 +1483,7 @@ def main(argv: list[str] | None = None) -> int:
             "channel_id": args.channel_id,
             "mode": args.mode,
             "head_sha": args.head_sha,
+            "diff_truncated": False,
             "check_posted": False,
             "comment_posted": False,
             "error": reason,
