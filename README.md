@@ -77,6 +77,9 @@ Verifier всегда выставляет `external/verify` (success/failure), 
 ## Живые ссылки
 
 - Организация: https://github.com/free-autonomy-harness
+- Ядро харнеса: https://github.com/free-autonomy-harness/fah-core
+- Воркер: https://github.com/free-autonomy-harness/fah-work
+- Консоль: https://github.com/free-autonomy-harness/fah-console
 - Целевой проект fain: https://free-autonomy-harness.github.io/fain/
 - Хроника: https://free-autonomy-harness.github.io/fah-chronicle/
 
@@ -160,8 +163,9 @@ App `free-autonomy-harness-bot` установлен на репо с meta-edit 
 
 ## Устаревшее (не использовать)
 
-- Старые имена `harness-*` заменяются на `fah-*` (CV156); на GitHub уже
-  `fah-verify`.
+- Старые имена `harness-core` / `harness-work` / `harness-console` заменены на
+  `fah-core` / `fah-work` / `fah-console` (CV156); в живых конфигах, коде и
+  документах их быть не должно.
 - sandbox/lab удалены 2026-12-09; манифесты остались архивными (`enabled:
   false`) только как фикстуры тестов.
 - Gemini заменён на одну `NVIDIA_API_KEY` (CV148).

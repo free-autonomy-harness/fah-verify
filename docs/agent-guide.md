@@ -102,8 +102,9 @@ Verifier всегда выставляет `external/verify` (success/failure), 
 
 ## Устаревшее (не использовать)
 
-- Старые имена `harness-*` заменяются на `fah-*` (CV156); на GitHub уже
-  `fah-verify`.
+- Старые имена `harness-core` / `harness-work` / `harness-console` заменены на
+  `fah-core` / `fah-work` / `fah-console` (CV156); в живых конфигах, коде и
+  документах их быть не должно.
 - sandbox/lab удалены 2026-12-09 (манифесты архивные, `enabled: false`).
 - Gemini заменён на одну `NVIDIA_API_KEY` (CV148).
 - Ручной merge не norma: авто-merge контуром AI-review + trusted merger.

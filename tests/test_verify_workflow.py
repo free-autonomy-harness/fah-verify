@@ -161,6 +161,14 @@ class VerifyWorkflowTest(unittest.TestCase):
         fallback = _step(doc, "Fallback failure status")
         self.assertIn("steps.preflight.outcome == 'success'", str(fallback["if"]))
 
+    def test_input_descriptions_use_renamed_repositories(self) -> None:
+        triggers = _triggers(_workflow())
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertIn("fah-core", inputs["target_repo"]["description"])
+        self.assertNotIn("harness-core", inputs["target_repo"]["description"])
+        self.assertIn("fah-work", inputs["work_repo"]["description"])
+        self.assertNotIn("harness-work", inputs["work_repo"]["description"])
+
     def test_no_pull_request_target(self) -> None:
         self.assertNotIn(
             "pull_request_target",
