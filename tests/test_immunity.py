@@ -78,10 +78,10 @@ class VerifyImmunityTest(unittest.TestCase):
         )
         self.assertEqual(
             env["EXPECTED_APP_ID"],
-            "${{ vars.EXPECTED_REVIEWER_APP_ID || '5919944' }}",
+            "${{ vars.EXPECTED_REVIEWER_APP_ID }}",
         )
         run = preflight["run"]
-        self.assertIn('[ -z "$SELECTED_APP_ID" ]', run)
+        self.assertIn('[ -z "$SELECTED_APP_ID" ] || [ -z "$EXPECTED_APP_ID" ]', run)
         self.assertIn('[ "$SELECTED_APP_ID" != "$EXPECTED_APP_ID" ]', run)
         self.assertIn("exit 1", run)
         # Секрет не печатается: значения идут только через env.

@@ -104,9 +104,9 @@ jobs:
       - name: Preflight reviewer App identity
         env:
           SELECTED_APP_ID: ${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}
-          EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID || '5919944' }}
+          EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID }}
         run: |
-          if [ -z "$SELECTED_APP_ID" ]; then
+          if [ -z "$SELECTED_APP_ID" ] || [ -z "$EXPECTED_APP_ID" ]; then
             echo "error: reviewer App id is not configured" >&2
             exit 1
           fi

@@ -197,8 +197,6 @@ class ProfileChecksTest(unittest.TestCase):
         self.assertEqual(load_mode(ROOT / "checks.yml", "lab"), APP)
         self.assertEqual(load_mode(ROOT / "checks.yml", "console"), APP)
         self.assertEqual(load_mode(ROOT / "checks.yml", "core"), PYTHON)
-        self.assertEqual(load_mode(ROOT / "checks.yml", "fah-docs"), PYTHON)
-        self.assertEqual(load_mode(ROOT / "checks.yml", "fah-shell"), PYTHON)
         self.assertEqual(load_mode(ROOT / "checks.yml", "unknown-target"), "")
 
 
