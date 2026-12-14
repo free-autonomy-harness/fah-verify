@@ -80,9 +80,12 @@ class FakeGH:
         comment_error: Exception | None = None,
         issues: dict[int, dict] | None = None,
         issues_by_repo: dict[tuple[str, int], dict] | None = None,
+        missing_patch_files: set[str] | list[str] | None = None,
     ) -> None:
         self.pr = pr if pr is not None else make_pr()
         self.files = files if files is not None else ["scripts/prompt.md"]
+        # Имена файлов, для которых files API «не отдал» patch (binary/too large).
+        self.missing_patch_files = set(missing_patch_files or ())
         self.diff = diff
         self.snapshot = snapshot if snapshot is not None else SNAPSHOT
         self.comment_error = comment_error
@@ -100,7 +103,13 @@ class FakeGH:
         return self.pr
 
     def get_pull_files(self, repo: str, number: int) -> list[dict]:
-        return [{"filename": name} for name in self.files]
+        out: list[dict] = []
+        for name in self.files:
+            item: dict = {"filename": name}
+            if name not in self.missing_patch_files:
+                item["patch"] = "@@ -1 +1 @@\n+patch"
+            out.append(item)
+        return out
 
     def get_pull_diff(self, repo: str, number: int) -> str:
         return self.diff
@@ -265,6 +274,152 @@ class DiffBudgetTest(unittest.TestCase):
         )
         self.assertNotIn(too_big, prompt)
         self.assertIn("diff обрезан", prompt)
+
+
+class PrepareDiffTest(unittest.TestCase):
+    """Общий prepare_diff: (text, truncated), заголовок до diff + старый маркер."""
+
+    def test_short_none_and_exact_limit_are_not_truncated(self) -> None:
+        self.assertEqual(meta_review.prepare_diff("diff"), ("diff", False))
+        self.assertEqual(meta_review.prepare_diff(""), ("", False))
+        self.assertEqual(meta_review.prepare_diff(None), ("", False))
+        exact = "+" * meta_review.MAX_DIFF_CHARS
+        text, truncated = meta_review.prepare_diff(exact)
+        self.assertEqual(text, exact)
+        self.assertIs(truncated, False)
+
+    def test_truncated_header_before_diff_and_old_marker_at_end(self) -> None:
+        raw = "+" * (meta_review.MAX_DIFF_CHARS + 1)
+        text, truncated = meta_review.prepare_diff(raw)
+        self.assertIs(truncated, True)
+        # Заголовок усечения — первая строка, ДО содержимого diff.
+        self.assertTrue(text.startswith(meta_review.DIFF_TRUNCATED_HEADER))
+        self.assertLess(
+            text.index(meta_review.DIFF_TRUNCATED_HEADER), text.index("+++")
+        )
+        # Прежний маркер в конце и ровно MAX_DIFF_CHARS содержимого diff.
+        self.assertTrue(text.endswith("\n... (diff обрезан)"))
+        body = text[len(meta_review.DIFF_TRUNCATED_HEADER) + 1 : -len("\n... (diff обрезан)")]
+        self.assertEqual(body, "+" * meta_review.MAX_DIFF_CHARS)
+
+    def test_files_without_patch_detection(self) -> None:
+        files_raw = [
+            {"filename": "a.py", "patch": "@@ +x"},
+            {"filename": "bin.png"},
+            {"filename": "big.py", "patch": ""},
+            {"filename": "none.py", "patch": None},
+        ]
+        self.assertEqual(
+            meta_review.files_without_patch(files_raw),
+            ["bin.png", "big.py", "none.py"],
+        )
+
+
+class DiffTruncationPromptTest(unittest.TestCase):
+    """Манифест файлов и усечение во всех четырёх билдерах/prompt'ах."""
+
+    FILES = ["a.py", "dir/{{DIFF}}.py"]
+    MANIFEST = "- a.py\n- dir/{{DIFF}}.py"
+
+    def _builders(self):
+        return {
+            "meta": lambda template, **kw: meta_review.build_prompt(
+                template, lesson={}, title="t", body="b", **kw
+            ),
+            "kernel": lambda template, **kw: meta_review.build_kernel_prompt(
+                template, issue_title="i", issue_body="b", title="t", body="b", **kw
+            ),
+            "target-register": lambda template, **kw: meta_review.build_target_register_prompt(
+                template,
+                issue_title="i",
+                issue_body="b",
+                title="t",
+                body="b",
+                alias="fah-docs",
+                **kw,
+            ),
+            "manual": lambda template, **kw: meta_review.build_manual_channel_prompt(
+                template,
+                channel_id="chan-1",
+                issue_title="",
+                issue_body="",
+                issue_repo="",
+                issue_number=0,
+                head_sha=HEAD_SHA,
+                title="t",
+                body="b",
+                **kw,
+            ),
+        }
+
+    def test_manifest_and_unknown_placeholder_in_all_builders(self) -> None:
+        for name, build in self._builders().items():
+            with self.subTest(builder=name):
+                kwargs = {"diff": "diff-body", "files": self.FILES}
+                prompt = build(
+                    "files={{FILES}}\ndiff={{DIFF}}\nunknown={{UNKNOWN}}", **kwargs
+                )
+                self.assertIn(self.MANIFEST, prompt)
+                # Имя файла — данные: {{DIFF}} внутри него не раскрывается.
+                self.assertIn("dir/{{DIFF}}.py", prompt)
+                self.assertIn("diff=diff-body", prompt)
+                self.assertNotIn("files={{FILES}}", prompt)
+                # Неизвестный плейсхолдер — как в render_prompt: как есть.
+                self.assertIn("unknown={{UNKNOWN}}", prompt)
+
+    def test_without_files_placeholder_stays_unknown_in_legacy_builders(self) -> None:
+        for name, build in self._builders().items():
+            if name == "manual":
+                continue  # у manual files — обязательный параметр
+            with self.subTest(builder=name):
+                prompt = build("{{FILES}}|{{UNKNOWN}}", diff="d")
+                self.assertEqual(prompt, "{{FILES}}|{{UNKNOWN}}")
+
+    def test_truncated_diff_via_legacy_builder_call(self) -> None:
+        big = "+" * (meta_review.MAX_DIFF_CHARS + 1)
+        for name, build in self._builders().items():
+            with self.subTest(builder=name):
+                kwargs = {"diff": big, "files": self.FILES}
+                prompt = build("{{DIFF}}", **kwargs)
+                self.assertTrue(prompt.startswith(meta_review.DIFF_TRUNCATED_HEADER))
+                self.assertTrue(prompt.endswith("\n... (diff обрезан)"))
+                self.assertNotIn(big, prompt)
+
+    def test_explicit_flag_never_bypasses_diff_limit(self) -> None:
+        # Флаг — не пропуск лимита: сырой большой diff режется при любом флаге,
+        # а уже подготовленный prepare_diff текст не режется повторно.
+        big = "+" * (meta_review.MAX_DIFF_CHARS + 1)
+        prepared, truncated = meta_review.prepare_diff(big)
+        self.assertTrue(truncated)
+        for name, build in self._builders().items():
+            with self.subTest(builder=name):
+                for flag, raw in ((True, big), (False, big), (True, prepared)):
+                    kwargs = {"diff": raw, "diff_truncated": flag, "files": self.FILES}
+                    prompt = build("{{DIFF}}", **kwargs)
+                    self.assertTrue(
+                        prompt.startswith(meta_review.DIFF_TRUNCATED_HEADER)
+                    )
+                    self.assertEqual(
+                        prompt.count(meta_review.DIFF_TRUNCATED_HEADER), 1
+                    )
+                    self.assertTrue(prompt.endswith("\n... (diff обрезан)"))
+                    self.assertNotIn(big, prompt)
+
+    def test_prompt_files_carry_manifest_and_truncation_rule(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "review"
+        for filename in (
+            "meta_review_prompt.md",
+            "kernel_review_prompt.md",
+            "target_register_review_prompt.md",
+            "manual_channel_review_prompt.md",
+        ):
+            with self.subTest(prompt=filename):
+                text = (root / filename).read_text(encoding="utf-8").lower()
+                self.assertIn("{{files}}", text)
+                self.assertIn("{{diff}}", text)
+                self.assertIn("diff truncated", text)
+                self.assertIn("approve запрещён", text)
+                self.assertIn("diff обрезан", text)
 
 
 class LegacyPromptSinglePassTest(unittest.TestCase):
@@ -449,9 +604,11 @@ class ReviewFlowTest(unittest.TestCase):
         )
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["conclusion"], "success")
+        self.assertIs(result["diff_truncated"], False)
         self.assertTrue(result["check_posted"])
         self.assertEqual(len(gh.check_runs), 1)
         self.assertEqual(gh.check_runs[0]["conclusion"], "success")
+        self.assertIn("diff_truncated: false", gh.check_runs[0]["summary"])
         self.assertIn("approve", gh.check_runs[0]["title"])
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["api_key"], "secret")
@@ -781,7 +938,9 @@ class MainTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertTrue(data["check_posted"])
+        self.assertIs(data["diff_truncated"], False)
         self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("diff_truncated: false", gh.check_runs[0]["summary"])
         self.assertIn("reviewer unavailable", gh.comments[0])
 
     def test_main_manual_channel_wires_explicit_context(self) -> None:
@@ -1075,6 +1234,171 @@ class KernelModeTest(unittest.TestCase):
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(calls, [])
         self.assertEqual(result["mode"], "meta-edit")
+
+
+class DiffTruncationFlowTest(unittest.TestCase):
+    """diff_truncated в result/summary + fail-closed без patch при усечении."""
+
+    BIG_DIFF = "+" * (meta_review.MAX_DIFF_CHARS + 5_000)
+
+    def _approve_llm(self):
+        calls: list[dict] = []
+
+        def fake_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append({"prompt": prompt, "model": model})
+            return json.dumps({"verdict": "approve", "reasons": ["выглядит безопасно"]})
+
+        return fake_llm, calls
+
+    def test_kernel_truncated_approve_is_downgraded_to_reject(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/run.py", "tests/test_publish.py"],
+            diff=self.BIG_DIFF,
+        )
+        llm, calls = self._approve_llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertIs(result["diff_truncated"], True)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("diff truncated", result["reasons"][0])
+        self.assertEqual(len(calls), 1)  # модель спросили, approve понизил код
+        self.assertIn("diff_truncated: true", gh.check_runs[0]["summary"])
+        # Промпт: полный манифест + заголовок усечения до префикса diff.
+        prompt = calls[0]["prompt"]
+        self.assertIn("- publish/run.py", prompt)
+        self.assertIn("- tests/test_publish.py", prompt)
+        self.assertLess(
+            prompt.index(meta_review.DIFF_TRUNCATED_HEADER),
+            prompt.index("+" * 100),
+        )
+        self.assertIn("... (diff обрезан)", prompt)
+
+    def test_kernel_truncated_without_patch_rejected_before_llm(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/run.py", "assets/logo.png"],
+            diff=self.BIG_DIFF,
+            missing_patch_files={"assets/logo.png"},
+        )
+        llm, calls = self._approve_llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(calls, [])  # независимо от модели: LLM не вызывался
+        self.assertIs(result["diff_truncated"], True)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("diff truncated", result["reasons"][0])
+        self.assertIn("assets/logo.png", result["reasons"][0])
+        self.assertIn("diff_truncated: true", gh.check_runs[0]["summary"])
+
+    def test_without_patch_but_not_truncated_may_still_approve(self) -> None:
+        # Условие детерминированного reject — именно «без patch ПРИ усечении»:
+        # малый diff полностью виден модели (binary-строка в diff + манифест).
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/run.py", "assets/logo.png"],
+            diff="--- a/assets/logo.png\n+++ b/assets/logo.png\nBinary files differ\n",
+            missing_patch_files={"assets/logo.png"},
+        )
+        llm, calls = self._approve_llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertIs(result["diff_truncated"], False)
+        self.assertEqual(result["conclusion"], "success")
+        self.assertIn("diff_truncated: false", gh.check_runs[0]["summary"])
+        self.assertIn("- assets/logo.png", calls[0]["prompt"])
+
+    def test_meta_truncated_without_patch_rejected_before_llm(self) -> None:
+        gh = FakeGH(
+            files=["scripts/prompt.md"],
+            diff=self.BIG_DIFF,
+            missing_patch_files={"scripts/prompt.md"},
+        )
+        llm, calls = self._approve_llm()
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(calls, [])
+        self.assertIs(result["diff_truncated"], True)
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("scripts/prompt.md", result["reasons"][0])
+
+    def test_target_register_truncated_without_patch_rejected_before_llm(self) -> None:
+        pr = make_kernel_pr(
+            title="targets: register fah-docs",
+            head={
+                "sha": HEAD_SHA,
+                "ref": "harness/target-register/fah-docs",
+                "repo": {"full_name": KERNEL_REPO},
+            },
+        )
+        gh = FakeGH(
+            pr=pr,
+            files=["targets/fah-docs.yml"],
+            diff=self.BIG_DIFF,
+            missing_patch_files={"targets/fah-docs.yml"},
+        )
+        llm, calls = self._approve_llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(calls, [])
+        self.assertIs(result["diff_truncated"], True)
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("targets/fah-docs.yml", result["reasons"][0])
+
+    def test_manual_truncated_approve_is_downgraded_to_reject(self) -> None:
+        gh = FakeGH(
+            pr=make_manual_pr(),
+            files=["scripts/harness2_lab.sh"],
+            diff=self.BIG_DIFF,
+        )
+        llm, calls = self._approve_llm()
+        result = meta_review.review_pull(
+            gh,
+            repo=MANUAL_REPO,
+            pr_number=7,
+            head_sha_hint=HEAD_SHA,
+            review_api_key="secret",
+            llm=llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertIs(result["diff_truncated"], True)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("diff truncated", result["reasons"][0])
+        self.assertIn("- scripts/harness2_lab.sh", calls[0]["prompt"])
+
+    def test_manual_truncated_without_patch_rejected_before_llm(self) -> None:
+        gh = FakeGH(
+            pr=make_manual_pr(),
+            files=["scripts/harness2_lab.sh", "assets/logo.png"],
+            diff=self.BIG_DIFF,
+            missing_patch_files={"assets/logo.png"},
+        )
+        llm, calls = self._approve_llm()
+        result = meta_review.review_pull(
+            gh,
+            repo=MANUAL_REPO,
+            pr_number=7,
+            head_sha_hint=HEAD_SHA,
+            review_api_key="secret",
+            llm=llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+        )
+        self.assertEqual(calls, [])
+        self.assertIs(result["diff_truncated"], True)
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("assets/logo.png", result["reasons"][0])
 
 
 MANUAL_REPO = "free-autonomy-harness/fah-shell"
