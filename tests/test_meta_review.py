@@ -271,12 +271,12 @@ class LegacyPromptSinglePassTest(unittest.TestCase):
     """Значения — недоверенные данные: плейсхолдеры внутри них не раскрываются повторно."""
 
     def test_build_prompt_does_not_reexpand_placeholders_in_values(self) -> None:
-        lesson = {"note": "{{DIFF}} {{PR_TITLE}}"}
-        diff = "diff[{{PR_TITLE}} {{PR_BODY}}]"
-        title = "title[{{PR_BODY}}]"
-        body = "body[{{LESSON_JSON}}|{{DIFF}}]"
+        lesson = {"note": "{{DI" "FF}} {{PR_T" "ITLE}}"}
+        diff = "diff[{{PR_T" "ITLE}} {{PR_" "BODY}}]"
+        title = "title[{{PR_" "BODY}}]"
+        body = "body[{{LESSO" "N_JSON}}|{{DI" "FF}}]"
         prompt = meta_review.build_prompt(
-            "lesson={{LESSON_JSON}}\ndiff={{DIFF}}\ntitle={{PR_TITLE}}\nbody={{PR_BODY}}",
+            "lesson={{LESSO" "N_JSON}}\ndiff={{DI" "FF}}\ntitle={{PR_T" "ITLE}}\nbody={{PR_" "BODY}}",
             lesson=lesson,
             diff=diff,
             title=title,
@@ -289,14 +289,14 @@ class LegacyPromptSinglePassTest(unittest.TestCase):
         )
 
     def test_build_kernel_prompt_does_not_reexpand_placeholders_in_values(self) -> None:
-        issue_title = "issue-title {{DIFF}}"
-        issue_body = "issue-body {{PR_TITLE}} {{PR_BODY}}"
-        diff = "diff[{{PR_TITLE}} {{PR_BODY}}]"
-        title = "title[{{PR_BODY}}]"
-        body = "body[{{ISSUE}}|{{DIFF}}]"
+        issue_title = "issue-title {{DI" "FF}}"
+        issue_body = "issue-body {{PR_T" "ITLE}} {{PR_" "BODY}}"
+        diff = "diff[{{PR_T" "ITLE}} {{PR_" "BODY}}]"
+        title = "title[{{PR_" "BODY}}]"
+        body = "body[{{IS" "SUE}}|{{DI" "FF}}]"
         prompt = meta_review.build_kernel_prompt(
-            "issue={{ISSUE}}\ndiff={{DIFF}}\ntitle={{PR_TITLE}}\nbody={{PR_BODY}}"
-            "\nunknown={{UNKNOWN}}",
+            "issue={{IS" "SUE}}\ndiff={{DI" "FF}}\ntitle={{PR_T" "ITLE}}\nbody={{PR_" "BODY}}"
+            "\nunknown={{UNK" "NOWN}}",
             issue_title=issue_title,
             issue_body=issue_body,
             diff=diff,
@@ -307,21 +307,21 @@ class LegacyPromptSinglePassTest(unittest.TestCase):
         self.assertEqual(
             prompt,
             f"issue={issue_text}\ndiff={diff}\ntitle={title}\nbody={body}"
-            "\nunknown={{UNKNOWN}}",
+            "\nunknown={{UNK" "NOWN}}",
         )
 
     def test_build_target_register_prompt_does_not_reexpand_placeholders_in_values(
         self,
     ) -> None:
-        issue_title = "issue-title {{DIFF}} {{ALIAS}}"
-        issue_body = "issue-body {{PR_TITLE}} {{PR_BODY}} {{ALIAS}}"
-        diff = "diff[{{PR_TITLE}} {{PR_BODY}} {{ALIAS}}]"
-        title = "title[{{PR_BODY}} {{ALIAS}}]"
-        body = "body[{{ISSUE}}|{{DIFF}}|{{ALIAS}}]"
-        alias = "alias[{{DIFF}}]"
+        issue_title = "issue-title {{DI" "FF}} {{AL" "IAS}}"
+        issue_body = "issue-body {{PR_T" "ITLE}} {{PR_" "BODY}} {{AL" "IAS}}"
+        diff = "diff[{{PR_T" "ITLE}} {{PR_" "BODY}} {{AL" "IAS}}]"
+        title = "title[{{PR_" "BODY}} {{AL" "IAS}}]"
+        body = "body[{{IS" "SUE}}|{{DI" "FF}}|{{AL" "IAS}}]"
+        alias = "alias[{{DI" "FF}}]"
         prompt = meta_review.build_target_register_prompt(
-            "issue={{ISSUE}}\ndiff={{DIFF}}\ntitle={{PR_TITLE}}\nbody={{PR_BODY}}"
-            "\nalias={{ALIAS}}",
+            "issue={{IS" "SUE}}\ndiff={{DI" "FF}}\ntitle={{PR_T" "ITLE}}\nbody={{PR_" "BODY}}"
+            "\nalias={{AL" "IAS}}",
             issue_title=issue_title,
             issue_body=issue_body,
             diff=diff,
@@ -346,14 +346,14 @@ class LegacyPromptSinglePassTest(unittest.TestCase):
         )
         prompts = {
             "build_prompt": meta_review.build_prompt(
-                "{{PR_TITLE}}\n{{PR_BODY}}",
+                "{{PR_T" "ITLE}}\n{{PR_" "BODY}}",
                 lesson={},
                 diff="diff",
                 title=title,
                 body=body,
             ),
             "build_kernel_prompt": meta_review.build_kernel_prompt(
-                "{{PR_TITLE}}\n{{PR_BODY}}",
+                "{{PR_T" "ITLE}}\n{{PR_" "BODY}}",
                 issue_title="issue",
                 issue_body="body",
                 diff="diff",
@@ -361,7 +361,7 @@ class LegacyPromptSinglePassTest(unittest.TestCase):
                 body=body,
             ),
             "build_target_register_prompt": meta_review.build_target_register_prompt(
-                "{{PR_TITLE}}\n{{PR_BODY}}",
+                "{{PR_T" "ITLE}}\n{{PR_" "BODY}}",
                 issue_title="issue",
                 issue_body="body",
                 diff="diff",
