@@ -108,21 +108,27 @@ Branch protection для `fah-verify` применяется автоматич�
   Merge выполняет `manage / kernel-merge` при зелёных гейтах.
 
 Ревьюер читает diff PR, урок/issue из `memory/published.json`, спрашивает LLM
-по NVIDIA-маршруту (модель по умолчанию переопределяется переменной
-`REVIEW_MODEL`, 현재 `z-ai/glm-5.3-flash`), публикует check run `meta-review`
+по NVIDIA-маршруту (модель по умолчанию — `moonshotai/kimi-k3.1-pro`,
+переопределяется переменной `REVIEW_MODEL`), публикует check run `meta-review`
 (success = approve, failure = reject) и обычный комментарий в PR с причинами
 вердикта. GitHub review (`APPROVE`/`REQUEST_CHANGES`) не создаётся:
 единственным merge-гейтом остаётся check run `meta-review`.
 
-Модель-цепочка: сначала `REVIEW_MODEL` (primary), затем известная рабочая
-`z-ai/glm-5.3-flash` — на случай read timeout первичной модели на большом
-diff. Fallback срабатывает только при отказе вызова (timeout/сеть/пустой
-ответ); уже полученный вердикт другой моделью не переспрашивается.
+Модель-цепочка: сначала `REVIEW_MODEL` (primary), затем fallback-модели
+(по умолчанию известная рабочая `z-ai/glm-5.3-flash`; env
+`REVIEW_FALLBACK_MODELS` — comma-list, `REVIEW_MAX_ATTEMPTS` — максимум
+попыток, default 3) — на случай отказа первичной модели на большом diff.
+Fallback срабатывает при ошибке вызова (timeout/сеть/пустой ответ) и при
+непарсимом ответе; уже распарсенный вердикт (approve/reject) другой моделью
+не переспрашивается. Цепочка deadline-aware: env `REVIEW_BUDGET_SECONDS`
+(default 1500 с от начала review) и `REVIEW_LLM_TIMEOUT` (default 600 с на
+попытку); timeout попытки не выходит за остаток бюджета минус резерв на
+публикацию, при остатке <60 с цепочка останавливается с failure.
 
 Fail-closed: нет `REVIEW_API_KEY` → failure («reviewer unavailable»);
-непарсимый ответ LLM → failure; недоступность всех моделей цепочки → failure
-(не approve); любой сбой → failure с причиной; fallback-шаг в workflow ставит
-failure, если скрипт не успел опубликовать check run.
+непарсимый ответ всех моделей цепочки → failure; недоступность всех моделей
+цепочки → failure (не approve); любой сбой → failure с причиной; fallback-шаг
+в workflow ставит failure, если скрипт не успел опубликовать check run.
 
 Триггеры: `repository_dispatch` (`meta-review`), `pull_request` с label
 `harness:meta-edit`, `workflow_dispatch`.

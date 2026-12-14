@@ -628,6 +628,19 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(result["conclusion"], "failure")
 
 
+class FakeClock:
+    """Детерминированные монотонные часы: время двигает только тест/LLM."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = float(start)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += float(seconds)
+
+
 class ReviewerFallbackTest(unittest.TestCase):
     """Модель-цепочка ревьюера: primary → GLM, fail-closed при полном отказе."""
 
@@ -718,6 +731,328 @@ class ReviewerFallbackTest(unittest.TestCase):
         self.assertEqual(
             meta_review.reviewer_models(self.PRIMARY), [self.PRIMARY, self.FALLBACK]
         )
+
+    def test_garbage_primary_answer_falls_back_to_glm_approve(self) -> None:
+        # Непарсимый ответ — недоступность модели, а не вердикт: fallback
+        # обязан попробовать следующую модель и вернуть её approve.
+        gh = FakeGH()
+        clock = FakeClock()
+        calls: list[str] = []
+        timeouts: list[object] = []
+
+        def garbage_then_approve(
+            api_key: str, *, prompt: str, model: str = "", **kwargs
+        ) -> str:
+            calls.append(model)
+            timeouts.append(kwargs.get("timeout"))
+            clock.advance(1.25)
+            if model == self.PRIMARY:
+                return "точно approve, доверься мне"
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=garbage_then_approve,
+            budget_seconds=1500,
+            clock=clock,
+        )
+
+        self.assertEqual(calls, [self.PRIMARY, self.FALLBACK])
+        self.assertEqual(timeouts, [600, 600])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["model"], self.FALLBACK)
+        self.assertEqual(result["model_chain"], [self.PRIMARY, self.FALLBACK])
+        self.assertEqual(result["budget_seconds"], 1500)
+        self.assertEqual(len(result["model_attempts"]), 2)
+        self.assertFalse(result["model_attempts"][0]["ok"])
+        self.assertTrue(result["model_attempts"][1]["ok"])
+        self.assertEqual(
+            [a["duration_ms"] for a in result["model_attempts"]], [1250, 1250]
+        )
+
+    def test_parsed_reject_is_final_exactly_one_call(self) -> None:
+        # Распарсенный reject финален: ровно один вызов, fallback не зовём.
+        gh = FakeGH()
+        clock = FakeClock()
+        calls: list[str] = []
+
+        def reject_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            clock.advance(0.5)
+            return json.dumps({"verdict": "reject", "reasons": ["не решает задачу"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=reject_llm,
+            budget_seconds=1500,
+            clock=clock,
+        )
+
+        self.assertEqual(calls, [self.PRIMARY])
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(result["model_chain"], [self.PRIMARY, self.FALLBACK])
+        self.assertEqual(result["budget_seconds"], 1500)
+        self.assertEqual(len(result["model_attempts"]), 1)
+        self.assertTrue(result["model_attempts"][0]["ok"])
+        self.assertEqual(result["model_attempts"][0]["duration_ms"], 500)
+
+    def test_budget_exhausted_before_first_attempt_makes_no_call(self) -> None:
+        # Остаток < 60 с от начала review — ни одного вызова LLM.
+        gh = FakeGH()
+        clock = FakeClock()
+        calls: list[str] = []
+
+        def recording_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=recording_llm,
+            budget_seconds=30,
+            clock=clock,
+        )
+
+        self.assertEqual(calls, [])
+        self.assertEqual(result["model_attempts"], [])
+        self.assertEqual(result["model_chain"], [self.PRIMARY, self.FALLBACK])
+        self.assertEqual(result["budget_seconds"], 30)
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("budget exhausted", result["reasons"][0])
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+
+    def test_budget_exhausted_after_first_attempt_stops_chain(self) -> None:
+        # Первая попытка съела бюджет до остатка <60с: второй модели не зовём,
+        # а её timeout первой попытки был min(600, remaining-reserve)=40.
+        gh = FakeGH()
+        clock = FakeClock()
+        calls: list[str] = []
+        timeouts: list[object] = []
+
+        def slow_dead_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            timeouts.append(kwargs.get("timeout"))
+            clock.advance(50)
+            raise TimeoutError("upstream read timeout")
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=slow_dead_llm,
+            budget_seconds=100,
+            clock=clock,
+        )
+
+        self.assertEqual(calls, [self.PRIMARY])
+        self.assertEqual(timeouts, [40])
+        self.assertEqual(len(result["model_attempts"]), 1)
+        self.assertEqual(result["model_attempts"][0]["duration_ms"], 50_000)
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("budget exhausted", result["reasons"][0])
+
+    def test_attempt_timeout_uses_remaining_minus_publish_reserve(self) -> None:
+        # Бюджет идёт от начала review: get_pull съел 1000с из 1500с,
+        # значит timeout попытки = min(600, 500-60) = 440.
+        gh = FakeGH()
+        clock = FakeClock()
+        original_get_pull = gh.get_pull
+
+        def slow_get_pull(repo: str, number: int) -> dict:
+            clock.advance(1000)
+            return original_get_pull(repo, number)
+
+        gh.get_pull = slow_get_pull  # type: ignore[method-assign]
+        timeouts: list[object] = []
+
+        def approve_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            timeouts.append(kwargs.get("timeout"))
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=approve_llm,
+            budget_seconds=1500,
+            llm_timeout=600,
+            clock=clock,
+        )
+
+        self.assertEqual(timeouts, [440])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["budget_seconds"], 1500)
+
+    def test_env_fallbacks_and_max_attempts_cap_chain(self) -> None:
+        # REVIEW_FALLBACK_MODELS + REVIEW_MAX_ATTEMPTS из env реально
+        # управляют цепочкой review_pull (max_attempts режет третью модель).
+        gh = FakeGH()
+        clock = FakeClock()
+        calls: list[str] = []
+
+        def garbage_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            if model == "fb-two":
+                return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+            return "мусор"
+
+        env = {
+            "REVIEW_FALLBACK_MODELS": " fb-one , fb-two, fb-one ",
+            "REVIEW_MAX_ATTEMPTS": "2",
+            "REVIEW_BUDGET_SECONDS": "1500",
+            "REVIEW_LLM_TIMEOUT": "600",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            result = meta_review.review_pull(
+                gh,
+                repo=REPO,
+                pr_number=7,
+                review_api_key="secret",
+                model=self.PRIMARY,
+                llm=garbage_llm,
+                clock=clock,
+            )
+
+        self.assertEqual(calls, [self.PRIMARY, "fb-one"])
+        self.assertEqual(result["model_chain"], [self.PRIMARY, "fb-one"])
+        self.assertEqual(result["budget_seconds"], 1500)
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(len(result["model_attempts"]), 2)
+
+
+class ReviewConfigEnvTest(unittest.TestCase):
+    """Env-разбор цепочки ревьюера: trim/dedupe, мусор — fail-closed."""
+
+    def test_parse_fallback_models_trims_and_dedupes(self) -> None:
+        self.assertEqual(
+            meta_review.parse_fallback_models(
+                " z-ai/glm-5.3-flash , moonshotai/kimi-k3.1-pro , z-ai/glm-5.3-flash "
+            ),
+            ["z-ai/glm-5.3-flash", "moonshotai/kimi-k3.1-pro"],
+        )
+
+    def test_unset_env_uses_defaults(self) -> None:
+        self.assertEqual(
+            meta_review.parse_fallback_models(None), ["z-ai/glm-5.3-flash"]
+        )
+        cfg = meta_review.review_config_from_env({})
+        self.assertEqual(cfg.fallback_models, ("z-ai/glm-5.3-flash",))
+        self.assertEqual(cfg.budget_seconds, 1500)
+        self.assertEqual(cfg.llm_timeout, 600)
+        self.assertEqual(cfg.max_attempts, 3)
+        self.assertEqual(cfg.publish_reserve_seconds, 60)
+
+    def test_fallback_models_garbage_fails_closed(self) -> None:
+        for raw in (
+            "",
+            "   ",
+            ",,",
+            "a,,b",
+            ",a-model",
+            "a-model,",
+            "bad model",
+            "model;rm",
+            "/abs/model",
+            "model/",
+            "a//b",
+            "model..x",
+            "model.",
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(meta_review.ReviewError):
+                    meta_review.parse_fallback_models(raw)
+
+    def test_int_env_parsing_and_garbage(self) -> None:
+        cfg = meta_review.review_config_from_env(
+            {
+                "REVIEW_BUDGET_SECONDS": " 1200 ",
+                "REVIEW_LLM_TIMEOUT": "240",
+                "REVIEW_MAX_ATTEMPTS": "2",
+                "REVIEW_PUBLISH_RESERVE_SECONDS": "45",
+            }
+        )
+        self.assertEqual(cfg.budget_seconds, 1200)
+        self.assertEqual(cfg.llm_timeout, 240)
+        self.assertEqual(cfg.max_attempts, 2)
+        self.assertEqual(cfg.publish_reserve_seconds, 45)
+
+        garbage_envs = (
+            {"REVIEW_BUDGET_SECONDS": "abc"},
+            {"REVIEW_BUDGET_SECONDS": "12.5"},
+            {"REVIEW_BUDGET_SECONDS": "-5"},
+            {"REVIEW_BUDGET_SECONDS": ""},
+            {"REVIEW_LLM_TIMEOUT": "0"},
+            {"REVIEW_LLM_TIMEOUT": "soon"},
+            {"REVIEW_MAX_ATTEMPTS": "0"},
+            {"REVIEW_MAX_ATTEMPTS": "three"},
+            {"REVIEW_MAX_ATTEMPTS": "+3"},
+        )
+        for env in garbage_envs:
+            with self.subTest(env=env):
+                with self.assertRaises(meta_review.ReviewError):
+                    meta_review.review_config_from_env(env)
+
+    def test_reviewer_models_uses_env_fallbacks(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"REVIEW_FALLBACK_MODELS": "x-model, y-model, x-model"},
+            clear=False,
+        ):
+            self.assertEqual(
+                meta_review.reviewer_models("primary-model"),
+                ["primary-model", "x-model", "y-model"],
+            )
+
+    def test_garbage_env_in_review_makes_no_llm_call(self) -> None:
+        gh = FakeGH()
+        calls: list[str] = []
+
+        def recording_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        with mock.patch.dict(
+            os.environ,
+            {"REVIEW_BUDGET_SECONDS": "not-a-number"},
+            clear=False,
+        ):
+            result = meta_review.review_pull(
+                gh,
+                repo=REPO,
+                pr_number=7,
+                review_api_key="secret",
+                model="thinkingmachines/inkling-2-small",
+                llm=recording_llm,
+                clock=FakeClock(),
+            )
+
+        self.assertEqual(calls, [])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(result["model_attempts"], [])
+        self.assertIn("invalid review configuration", result["reasons"][0])
+        self.assertIn("REVIEW_BUDGET_SECONDS", result["reasons"][0])
 
 
 class MainTest(unittest.TestCase):
