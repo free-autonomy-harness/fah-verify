@@ -523,6 +523,8 @@ def build_manual_channel_prompt(
     issue_body: str,
     issue_repo: str,
     issue_number: int,
+    head_sha: str,
+    files: list[str],
     diff: str,
     title: str,
     body: str,
@@ -545,8 +547,11 @@ def build_manual_channel_prompt(
     diff_text = diff or ""
     if len(diff_text) > MAX_DIFF_CHARS:
         diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
+    files_text = "\n".join(f"- {name}" for name in files)
     return (
         template.replace("{{CHANNEL_ID}}", str(channel_id or "")[:64])
+        .replace("{{HEAD_SHA}}", str(head_sha or ""))
+        .replace("{{FILES}}", files_text)
         .replace("{{ISSUE}}", issue_text)
         .replace("{{DIFF}}", diff_text)
         .replace("{{PR_TITLE}}", str(title or "")[:500])
@@ -997,6 +1002,8 @@ def review_pull(
                 issue_body=issue_body,
                 issue_repo=issue_repo,
                 issue_number=issue_number,
+                head_sha=publication_sha,
+                files=file_names,
                 diff=diff,
                 title=title,
                 body=body,

@@ -1099,6 +1099,23 @@ class ManualChannelModeTest(unittest.TestCase):
         self.assertEqual(gh.issue_calls, [(MANUAL_ISSUE_REPO, 231)])
         self.assertIn("Move the lab", calls[0]["prompt"])
 
+    def test_manual_prompt_contains_sha_files_and_untrusted_data_boundaries(self) -> None:
+        gh = self._gh()
+        llm, calls = self._llm("approve")
+        result = self._review(
+            gh,
+            llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+        )
+        self.assertEqual(result["conclusion"], "success")
+        prompt = calls[0]["prompt"]
+        self.assertIn(HEAD_SHA, prompt)
+        self.assertIn("- scripts/harness2_lab.sh", prompt)
+        self.assertIn("- tests/test_lab.py", prompt)
+        self.assertIn("<issue-data", prompt)
+        self.assertIn("<pr-body-data", prompt)
+
     def test_manual_channel_does_not_guess_without_context(self) -> None:
         gh = self._gh(pr=make_manual_pr(body="   "))
         llm, calls = self._llm("approve")
@@ -1156,6 +1173,11 @@ class ManualChannelModeTest(unittest.TestCase):
         self.assertIn("тесты и ci", prompt)
         self.assertIn("fail-closed", prompt)
         self.assertIn("не додумывай", prompt)
+        self.assertIn(".github/workflows/**", prompt)
+        self.assertIn("permissions:", prompt)
+        self.assertIn("diff обрезан", prompt)
+        self.assertIn("{{head_sha}}", prompt)
+        self.assertIn("{{files}}", prompt)
 
     def test_manual_channel_rejects_empty_files_or_diff(self) -> None:
         for files, diff in (([], "diff"), (["a.py"], "")):
