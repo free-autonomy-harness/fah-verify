@@ -243,6 +243,24 @@ class VerdictParseTest(unittest.TestCase):
             meta_review.parse_verdict('{"verdict": "approve", "reasons": []}')
 
 
+class DiffBudgetTest(unittest.TestCase):
+    """Регрессия: полный 84k diff следующего PR не должен обрезаться."""
+
+    def test_diff_budget_covers_84k_and_truncates_beyond(self) -> None:
+        self.assertEqual(meta_review.MAX_DIFF_CHARS, 120_000)
+        full_84k = "+" * 84_000
+        prompt = meta_review.build_prompt(
+            "{{DIFF}}", lesson={}, diff=full_84k, title="t", body="b"
+        )
+        self.assertEqual(prompt, full_84k)
+        too_big = "+" * (meta_review.MAX_DIFF_CHARS + 1)
+        prompt = meta_review.build_prompt(
+            "{{DIFF}}", lesson={}, diff=too_big, title="t", body="b"
+        )
+        self.assertNotIn(too_big, prompt)
+        self.assertIn("diff обрезан", prompt)
+
+
 class GuardTest(unittest.TestCase):
     def test_allow_list_accepts_single_component(self) -> None:
         self.assertEqual(
