@@ -123,9 +123,13 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("MANAGE_APP_ID", text)
         self.assertNotIn("MANAGE_APP_PRIVATE_KEY", text)
-        # Без fallback на организационные APP_*: только reviewer-секреты.
+        # Id — только REVIEWER_APP_ID, без fallback на организационный
+        # APP_ID. Приватный ключ — существующий организационный
+        # APP_PRIVATE_KEY (ключ reviewer App); отдельный секрет не нужен,
+        # от подмены защищает pin id (preflight + GET /app ниже).
         self.assertNotIn("secrets.APP_ID", text)
-        self.assertNotIn("secrets.APP_PRIVATE_KEY", text)
+        self.assertNotIn("REVIEWER_APP_PRIVATE_KEY", text)
+        self.assertIn("secrets.APP_PRIVATE_KEY", text)
 
         doc = _workflow()
         token = _step(doc, "Reviewer App token")
@@ -136,7 +140,7 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         )
         self.assertEqual(
             with_values["private-key"],
-            "${{ secrets.REVIEWER_APP_PRIVATE_KEY }}",
+            "${{ secrets.APP_PRIVATE_KEY }}",
         )
         self.assertEqual(
             with_values["repositories"], "${{ steps.pr.outputs.repositories }}"
@@ -174,8 +178,8 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             env["EXPECTED_APP_ID"], "${{ vars.EXPECTED_REVIEWER_APP_ID }}"
         )
         self.assertEqual(
-            env["REVIEWER_APP_PRIVATE_KEY"],
-            "${{ secrets.REVIEWER_APP_PRIVATE_KEY }}",
+            env["APP_PRIVATE_KEY"],
+            "${{ secrets.APP_PRIVATE_KEY }}",
         )
         # Выпущенный installation-токен для /app больше не используется.
         self.assertNotIn("GH_TOKEN", env)
@@ -196,6 +200,10 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn("RS256", script)
         self.assertIn("openssl", script)
         self.assertIn("dgst", script)
+        # Ключ читается из env APP_PRIVATE_KEY (существующий организационный
+        # секрет reviewer App); выделенного секрета больше нет.
+        self.assertIn('os.environ.get("APP_PRIVATE_KEY"', script)
+        self.assertNotIn("REVIEWER_APP_PRIVATE_KEY", script)
         # В лог — только постоянные строки match/mismatch: ни id, ни ключ,
         # ни JWT, ни payload в print-выводе не участвуют.
         print_lines = [line for line in script.splitlines() if "print(" in line]
