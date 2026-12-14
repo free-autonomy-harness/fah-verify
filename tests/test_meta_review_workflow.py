@@ -115,8 +115,9 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         with_values = token["with"]
         self.assertEqual(
             with_values["app-id"],
-            "${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}",
+            "${{ secrets.REVIEWER_APP_ID }}",
         )
+        self.assertNotIn("secrets.APP_ID }}", text)
         self.assertEqual(
             with_values["private-key"],
             "${{ secrets.REVIEWER_APP_PRIVATE_KEY || secrets.APP_PRIVATE_KEY }}",

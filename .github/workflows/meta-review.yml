@@ -96,14 +96,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Fail-closed preflight ДО создания App-токена: выбранный reviewer App
-      # (REVIEWER_APP_ID или fallback APP_ID) обязан совпасть с ожидаемым id
-      # ревьюера. Иначе fallback молча принял бы произвольный App, а merger
+      # Fail-closed preflight ДО создания App-токена: явно заданный reviewer
+      # App (REVIEWER_APP_ID, без fallback) обязан совпасть с ожидаемым id.
+      # Иначе fallback молча принял бы произвольный App, а merger
       # аутентифицирует вердикт по App id. Значения идут через env и не
       # печатаются: в лог попадает только факт несовпадения.
       - name: Preflight reviewer App identity
         env:
-          SELECTED_APP_ID: ${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}
+          SELECTED_APP_ID: ${{ secrets.REVIEWER_APP_ID }}
           EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID }}
         run: |
           if [ -z "$SELECTED_APP_ID" ] || [ -z "$EXPECTED_APP_ID" ]; then
@@ -238,7 +238,7 @@ jobs:
         id: work
         uses: actions/create-github-app-token@v2
         with:
-          app-id: ${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}
+          app-id: ${{ secrets.REVIEWER_APP_ID }}
           private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY || secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.pr.outputs.repositories }}

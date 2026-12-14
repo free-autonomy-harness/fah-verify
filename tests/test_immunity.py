@@ -59,8 +59,8 @@ class VerifyImmunityTest(unittest.TestCase):
         self.assertEqual(token_with["permission-pull-requests"], "write")
 
     def test_meta_review_app_identity_preflight(self) -> None:
-        # Preflight обязан проверить выбранный reviewer App до создания
-        # токена: fallback APP_ID не должен молча принять чужой App.
+        # Preflight обязан проверить явно заданный reviewer App до создания
+        # токена: ID fallback на APP_ID не должен молча принять чужой App.
         workflow = yaml.safe_load(
             (ROOT / ".github" / "workflows" / "meta-review.yml").read_text(
                 encoding="utf-8"
@@ -74,7 +74,7 @@ class VerifyImmunityTest(unittest.TestCase):
         env = preflight["env"]
         self.assertEqual(
             env["SELECTED_APP_ID"],
-            "${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}",
+            "${{ secrets.REVIEWER_APP_ID }}",
         )
         self.assertEqual(
             env["EXPECTED_APP_ID"],
