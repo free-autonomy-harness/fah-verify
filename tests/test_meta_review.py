@@ -1090,8 +1090,10 @@ class ManualChannelModeTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(stale["head_sha"], HEAD_SHA)
         self.assertEqual(stale["dispatched_head_sha"], stale_sha)
-        # Failure относится к отправленному snapshot, а не к новому head.
+        # Failure относится к отправленному snapshot, а не к новому head:
+        # check run идёт на dispatched SHA, LLM не вызывался (calls == [] выше).
         self.assertEqual(gh.check_runs[-1]["head_sha"], stale_sha)
+        self.assertEqual(gh.check_runs[-1]["conclusion"], "failure")
 
     def test_manual_channel_supports_cross_repo_issue_context(self) -> None:
         gh = self._gh(

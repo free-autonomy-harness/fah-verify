@@ -868,8 +868,9 @@ def review_pull(
             raise ReviewError(f"unsupported review mode {requested!r}")
 
         if head_sha_hint and head_sha_hint != head_sha:
-            # Событие устарело (PR перезапушен после label/dispatch). Check run
-            # всё равно ставим на актуальный head PR: merger смотрит именно его.
+            # Событие устарело (PR перезапушен после dispatch). publication_sha
+            # уже выбран выше: manual-channel публикует failure на dispatched
+            # snapshot, legacy — на актуальный head PR. Diff при этом не читаем.
             raise ReviewError(
                 "head SHA mismatch: event says "
                 f"{head_sha_hint[:12]}, PR head is {head_sha[:12]}"
