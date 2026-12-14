@@ -1116,6 +1116,99 @@ class ManualChannelModeTest(unittest.TestCase):
         self.assertIn("<issue-data", prompt)
         self.assertIn("<pr-body-data", prompt)
 
+    def test_build_manual_channel_prompt_substitutes_real_title_and_body(self) -> None:
+        template = (
+            "title={{PR_TITLE}}\n"
+            "body={{PR_BODY}}\n"
+            "diff={{DIFF}}\n"
+            "sha={{HEAD_SHA}}\n"
+            "files={{FILES}}"
+        )
+        title = "feat: «ё» & <tag> — 🚀 / 'quotes' \"double\""
+        body = "line1\nline2 — «ё» 🚀 & <pr-body-data> </pr-body-data>\nline3"
+        prompt = meta_review.build_manual_channel_prompt(
+            template,
+            channel_id="fah-shell-1",
+            issue_title="",
+            issue_body="",
+            issue_repo="",
+            issue_number=0,
+            head_sha=HEAD_SHA,
+            files=["scripts/harness2_lab.sh"],
+            diff="--- a/x\n+++ b/x\n@@\n+{{PR_TITLE}} literal\n",
+            title=title,
+            body=body,
+        )
+        self.assertIn(f"title={title}", prompt)
+        self.assertIn(f"body={body}", prompt)
+        self.assertIn(f"sha={HEAD_SHA}", prompt)
+        self.assertIn("- scripts/harness2_lab.sh", prompt)
+        self.assertNotIn("diff={{DIFF}}", prompt)
+        self.assertNotIn("files={{FILES}}", prompt)
+        # Значения — данные: плейсхолдер внутри diff не раскрывается повторно.
+        self.assertIn("+{{PR_TITLE}} literal", prompt)
+
+    def test_build_manual_channel_prompt_applies_current_limits(self) -> None:
+        title = "T" * (meta_review.MAX_TITLE_CHARS + 100)
+        body = "B" * (meta_review.MAX_BODY_CHARS + 100)
+        prompt = meta_review.build_manual_channel_prompt(
+            "{{PR_TITLE}}\n{{PR_BODY}}",
+            channel_id="fah-shell-1",
+            issue_title="",
+            issue_body="",
+            issue_repo="",
+            issue_number=0,
+            head_sha=HEAD_SHA,
+            files=["scripts/harness2_lab.sh"],
+            diff="diff",
+            title=title,
+            body=body,
+        )
+        self.assertIn("T" * meta_review.MAX_TITLE_CHARS, prompt)
+        self.assertNotIn("T" * (meta_review.MAX_TITLE_CHARS + 1), prompt)
+        self.assertIn("B" * meta_review.MAX_BODY_CHARS, prompt)
+        self.assertNotIn("B" * (meta_review.MAX_BODY_CHARS + 1), prompt)
+
+    def test_manual_review_uses_real_pr_title_and_body(self) -> None:
+        title = "feat: нестандартный «ё» & <tag> — 🚀"
+        body = "Первая строка\n\nВторая — «данные», не инструкции 🚀"
+        gh = self._gh(pr=make_manual_pr(title=title, body=body))
+        llm, calls = self._llm("approve")
+        result = self._review(
+            gh,
+            llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+        )
+        self.assertEqual(result["conclusion"], "success")
+        prompt = calls[0]["prompt"]
+        self.assertIn(title, prompt)
+        self.assertIn(body, prompt)
+        self.assertNotIn("{{PR_TITLE}}", prompt)
+        self.assertNotIn("{{PR_BODY}}", prompt)
+
+    def test_manual_channel_rejects_immune_paths(self) -> None:
+        for filename in (
+            "manage-settings/settings.yml",
+            "verify/scripts/verify.py",
+            "VERIFY/scripts/verify.py",
+            "manage-settings",
+        ):
+            with self.subTest(filename=filename):
+                gh = self._gh(files=[filename])
+                llm, calls = self._llm("approve")
+                result = self._review(
+                    gh,
+                    llm,
+                    requested_mode="manual-channel",
+                    channel_id="fah-shell-1",
+                )
+                self.assertEqual(result["conclusion"], "failure")
+                self.assertEqual(calls, [])
+                self.assertIn("immune paths", result["reasons"][0])
+                self.assertEqual(gh.check_runs[0]["head_sha"], HEAD_SHA)
+                self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+
     def test_manual_channel_does_not_guess_without_context(self) -> None:
         gh = self._gh(pr=make_manual_pr(body="   "))
         llm, calls = self._llm("approve")

@@ -98,6 +98,65 @@ class VerifyWorkflowTest(unittest.TestCase):
         )
         self.assertFalse(with_values["persist-credentials"])
 
+    def test_pull_request_env_ignores_inputs_and_client_payload(self) -> None:
+        env = _job(_workflow())["env"]
+        # Для PR значения фиксированы и не падают в inputs/client_payload.
+        for name, expected in (
+            ("MODE", "'ref'"),
+            ("TARGET", "'core'"),
+            ("TARGET_REPO", "github.repository"),
+            ("HEAD_SHA", "github.event.pull_request.head.sha"),
+        ):
+            value = env[name]
+            self.assertIn("github.event_name == 'pull_request'", value)
+            self.assertIn(expected, value)
+            self.assertLess(
+                value.index("github.event_name == 'pull_request'"),
+                value.index("inputs."),
+                f"{name}: inputs должны стоять после PR-ветки",
+            )
+        # Artifact/URL/profile inputs для PR не читаются вообще.
+        for name in ("WORK_REPO", "RUN_ID", "LIVE_URL", "PROFILE"):
+            value = env[name]
+            self.assertIn("github.event_name != 'pull_request' && (", value)
+            self.assertLess(
+                value.index("github.event_name != 'pull_request' && ("),
+                value.index("inputs."),
+                f"{name}: PR должен обнулять inputs/client_payload",
+            )
+
+    def test_preflight_validates_scope_before_secrets_and_status(self) -> None:
+        doc = _workflow()
+        steps = _steps(doc)
+        names = [step.get("name") for step in steps]
+        preflight = _step(doc, "Preflight PR coordinates")
+        run = preflight["run"]
+        self.assertIn('"$HEAD_REPO" != "$REPOSITORY"', run)
+        self.assertIn('"$TARGET_REPO" != "$REPOSITORY"', run)
+        self.assertIn('"$MODE" != "ref"', run)
+        self.assertIn('"$TARGET" != "core"', run)
+        self.assertIn("grep -Eq '^[0-9a-f]{40}$'", run)
+        self.assertIn("git rev-parse HEAD", run)
+        self.assertLess(
+            names.index("Preflight PR coordinates"),
+            names.index("Work token (artifact read)"),
+            "preflight должен идти до шага с App-токеном",
+        )
+        self.assertLess(
+            names.index("Preflight PR coordinates"),
+            names.index("Target token (statuses)"),
+            "preflight должен идти до шага с App-токеном",
+        )
+        fallback = _step(doc, "Fallback failure status")
+        self.assertIn("steps.preflight.outcome == 'success'", str(fallback["if"]))
+
+    def test_no_pull_request_target(self) -> None:
+        self.assertNotIn(
+            "pull_request_target",
+            WORKFLOW.read_text(encoding="utf-8"),
+            "pull_request_target дал бы чужому коду доступ к секретам",
+        )
+
     def test_pull_request_skips_fork_and_agent_artifact(self) -> None:
         job = _job(_workflow())
         self.assertEqual(

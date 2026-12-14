@@ -76,6 +76,7 @@ ALLOWED_FILES = frozenset({"scripts/prompt.md", "memory/playbook.md"})
 
 MAX_DIFF_CHARS = 60_000
 MAX_LESSON_CHARS = 16_000
+MAX_TITLE_CHARS = 500
 MAX_BODY_CHARS = 4_000
 MAX_REASONS = 5
 MAX_REASON_CHARS = 300
@@ -445,6 +446,23 @@ def extract_issue_number(pr: dict[str, Any]) -> int | None:
 
 
 # ------------------------------------------------------------------------ LLM
+_PROMPT_PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
+
+
+def render_prompt(template: str, values: dict[str, str]) -> str:
+    """Подставить ``{{PLACEHOLDER}}`` ровно за один проход.
+
+    Значения — недоверенные данные (title/body/diff/issue). Если внутри них
+    встретится текст другого плейсхолдера, он останется данными и не будет
+    раскрыт повторной заменой.
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        return values.get(match.group(1), match.group(0))
+
+    return _PROMPT_PLACEHOLDER_RE.sub(replace, template)
+
+
 def build_prompt(
     template: str,
     *,
@@ -548,14 +566,17 @@ def build_manual_channel_prompt(
     if len(diff_text) > MAX_DIFF_CHARS:
         diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
     files_text = "\n".join(f"- {name}" for name in files)
-    return (
-        template.replace("{{CHANNEL_ID}}", str(channel_id or "")[:64])
-        .replace("{{HEAD_SHA}}", str(head_sha or ""))
-        .replace("{{FILES}}", files_text)
-        .replace("{{ISSUE}}", issue_text)
-        .replace("{{DIFF}}", diff_text)
-        .replace("{{PR_TITLE}}", str(title or "")[:500])
-        .replace("{{PR_BODY}}", str(body or "")[:MAX_BODY_CHARS])
+    return render_prompt(
+        template,
+        {
+            "CHANNEL_ID": str(channel_id or "")[:64],
+            "HEAD_SHA": str(head_sha or ""),
+            "FILES": files_text,
+            "ISSUE": issue_text,
+            "DIFF": diff_text,
+            "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
+            "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+        },
     )
 
 
@@ -954,6 +975,10 @@ def review_pull(
         elif mode == MODE_MANUAL_CHANNEL:
             if not file_names:
                 raise ReviewError("manual-channel PR has no changed files")
+            # Manual-channel тоже не доверяет PR: immune-пути
+            # manage-settings/ и verify/ запрещены тем же кодовым guard'ом,
+            # что kernel/target-register, а не только текстом prompt'а.
+            check_kernel_files(file_names)
             diff = gh.get_pull_diff(repo, pr_number)
             if not diff.strip():
                 raise ReviewError("manual-channel PR diff is empty")

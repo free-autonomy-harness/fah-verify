@@ -62,14 +62,16 @@ jobs:
     env:
       # pull_request self-verify: exact head уже запушен, поэтому режим ref,
       # target core и собственный репозиторий; agent artifact не нужен.
+      # Для PR события значения inputs/client_payload игнорируются целиком:
+      # иначе dispatch-входы могли бы переопределить self-verify scope.
       MODE: ${{ (github.event_name == 'pull_request' && 'ref') || github.event.client_payload.mode || inputs.mode || ((github.event.action == 'verify-live' || github.event.action == 'verify-ref') && 'ref') || 'patch' }}
       TARGET: ${{ (github.event_name == 'pull_request' && 'core') || github.event.client_payload.target || inputs.target }}
       TARGET_REPO: ${{ (github.event_name == 'pull_request' && github.repository) || github.event.client_payload.target_repo || inputs.target_repo }}
-      WORK_REPO: ${{ github.event.client_payload.work_repo || inputs.work_repo }}
-      RUN_ID: ${{ github.event.client_payload.run_id || inputs.run_id }}
+      WORK_REPO: ${{ (github.event_name != 'pull_request' && (github.event.client_payload.work_repo || inputs.work_repo)) || '' }}
+      RUN_ID: ${{ (github.event_name != 'pull_request' && (github.event.client_payload.run_id || inputs.run_id)) || '' }}
       HEAD_SHA: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.sha) || github.event.client_payload.head_sha || inputs.head_sha }}
-      LIVE_URL: ${{ github.event.client_payload.live_url || inputs.live_url }}
-      PROFILE: ${{ github.event.client_payload.profile || inputs.profile }}
+      LIVE_URL: ${{ (github.event_name != 'pull_request' && (github.event.client_payload.live_url || inputs.live_url)) || '' }}
+      PROFILE: ${{ (github.event_name != 'pull_request' && (github.event.client_payload.profile || inputs.profile)) || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,6 +79,47 @@ jobs:
           # Для PR — точный head, не синтетический merge-ref; для dispatch
           # поведение прежнее (github.sha выбранного ref).
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      # Fail-closed preflight ДО шагов с App-токенами: для pull_request
+      # проверяем same-repo, точный 40-hex head, совпадение target_repo с
+      # github.repository и что checkout стоит ровно на head PR. Любой сбой
+      # останавливает job, поэтому секреты не выдаются и external/verify не
+      # публикуется на неверный/подменённый SHA.
+      - name: Preflight PR coordinates
+        id: preflight
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ env.HEAD_SHA }}
+          MODE: ${{ env.MODE }}
+          TARGET: ${{ env.TARGET }}
+          TARGET_REPO: ${{ env.TARGET_REPO }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            exit 0
+          fi
+          if [ "$HEAD_REPO" != "$REPOSITORY" ]; then
+            echo "error: pull_request head repo must equal $REPOSITORY" >&2
+            exit 1
+          fi
+          if [ "$TARGET_REPO" != "$REPOSITORY" ]; then
+            echo "error: self-verify target_repo must equal $REPOSITORY" >&2
+            exit 1
+          fi
+          if [ "$MODE" != "ref" ] || [ "$TARGET" != "core" ]; then
+            echo "error: invalid pull_request self-verify mapping" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$HEAD_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "error: PR head must be exact 40 lowercase hex characters" >&2
+            exit 1
+          fi
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$HEAD_SHA" ]; then
+            echo "error: checkout $actual is not PR head $HEAD_SHA" >&2
+            exit 1
+          fi
 
       - uses: actions/setup-python@v5
         with:
@@ -163,7 +206,7 @@ jobs:
       # the safety net for cases where verify.py never runs or cannot post:
       # failed download/validation, missing token, broken/interpreter error.
       - name: Fallback failure status
-        if: always() && steps.verify.outputs.status_posted != 'true'
+        if: always() && steps.preflight.outcome == 'success' && steps.verify.outputs.status_posted != 'true'
         env:
           TARGET_TOKEN: ${{ steps.target.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
