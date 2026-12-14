@@ -66,7 +66,7 @@ PR_LABEL = "harness:meta-edit"
 # allow-list'а (path-alias bypass).
 ALLOWED_FILES = frozenset({"scripts/prompt.md", "memory/playbook.md"})
 
-MAX_DIFF_CHARS = 60_000
+MAX_DIFF_CHARS = 120_000
 MAX_LESSON_CHARS = 16_000
 MAX_BODY_CHARS = 4_000
 MAX_REASONS = 5
