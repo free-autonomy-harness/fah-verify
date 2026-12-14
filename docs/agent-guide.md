@@ -85,11 +85,12 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   `REVIEWER_APP_PRIVATE_KEY`, без fallback на организационные `APP_*`.
   Preflight до выпуска токена требует selected id == переменной
   `EXPECTED_REVIEWER_APP_ID` и наличие приватного ключа (fail-closed,
-  значения не печатаются). После выпуска токена identity-check
-  (`GET /installation` выданным токеном) сверяет `app_id` с
+  значения не печатаются). После выпуска токена identity-check минтит
+  RS256 JWT из `REVIEWER_APP_PRIVATE_KEY` (openssl subprocess, без новых
+  зависимостей), делает `GET /app` этим JWT и сверяет `id` с
   `EXPECTED_REVIEWER_APP_ID`: mismatch/ошибка → fail, в логе только
-  match/mismatch без id. Права токена: `Contents: read`, `Checks: write`,
-  `Issues: read`, `Pull requests: write`.
+  match/mismatch без id/ключей/токенов. Права токена: `Contents: read`,
+  `Checks: write`, `Issues: read`, `Pull requests: write`.
 - Результат публикуется обычным комментарием в PR; GitHub review
   (`APPROVE`/`REQUEST_CHANGES`) не создаётся. Merge-гейт — только check run
   `meta-review` на head SHA.
