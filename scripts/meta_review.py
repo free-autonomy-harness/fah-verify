@@ -62,23 +62,24 @@ TARGET_REGISTER_PROMPT_PATH = ROOT / "review" / "target_register_review_prompt.m
 MANUAL_CHANNEL_PROMPT_PATH = ROOT / "review" / "manual_channel_review_prompt.md"
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-DEFAULT_MODEL = "moonshotai/kimi-k3.1-pro"
+DEFAULT_MODEL = "z-ai/glm-5.3-flash"
 # Fallback-цепочка ревьюера: REVIEW_MODEL (--model) — первичная модель, затем
-# известные рабочие модели (по умолчанию GLM; env REVIEW_FALLBACK_MODELS —
-# comma-list). Нужна для больших diff, где первичная модель уходит в read
-# timeout (живой факт 2026-12-12: inkling-2-small на ~48KB > 600s).
+# известные рабочие модели (по умолчанию MiniMax; env
+# REVIEW_FALLBACK_MODELS — comma-list). Нужна для больших diff, где
+# первичная модель уходит в read timeout (живой факт 2026-12-12:
+# inkling-2-small на ~48KB > 600s).
 # Fail-closed сохраняется: fallback пробуется при ошибке вызова И при
 # непарсимом ответе; распарсенный вердикт reject/approve уже полученной
 # модели не переспрашивается у другой, а недоступность всех моделей даёт
 # conclusion=failure, не approve.
-FALLBACK_MODELS = ("z-ai/glm-5.3-flash",)
+FALLBACK_MODELS = ("minimaxai/minimax-m3.1-flash",)
 # Deadline-aware бюджет цепочки (PR-3): бюджет считается от начала review,
 # timeout каждой попытки ограничен остатком за вычетом резерва на
 # публикацию результата. Env-переопределения — REVIEW_BUDGET_SECONDS /
 # REVIEW_LLM_TIMEOUT / REVIEW_MAX_ATTEMPTS / REVIEW_FALLBACK_MODELS;
 # мусор в них — ReviewError (fail-closed), а не молчаливый default.
 DEFAULT_BUDGET_SECONDS = 1500
-DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_MAX_ATTEMPTS = 2
 PUBLISH_RESERVE_SECONDS = 60
 PUBLISH_RESERVE = PUBLISH_RESERVE_SECONDS
 MIN_REMAINING_SECONDS = 60
@@ -900,8 +901,8 @@ def review_config_from_env(
 ) -> ReviewLLMConfig:
     """Собрать конфигурацию цепочки: явный аргумент > env > default.
 
-    Env: ``REVIEW_FALLBACK_MODELS`` (default GLM), ``REVIEW_MAX_ATTEMPTS``
-    (default 3), ``REVIEW_BUDGET_SECONDS`` (default 1500 — бюджет от начала
+    Env: ``REVIEW_FALLBACK_MODELS`` (default MiniMax), ``REVIEW_MAX_ATTEMPTS``
+    (default 2), ``REVIEW_BUDGET_SECONDS`` (default 1500 — бюджет от начала
     review), ``REVIEW_LLM_TIMEOUT`` (default 600 на попытку),
     ``REVIEW_PUBLISH_RESERVE_SECONDS`` (default 60; алиас
     ``REVIEW_PUBLISH_RESERVE``). Любой мусор — ``ReviewError``.
@@ -956,7 +957,7 @@ def reviewer_models(
     """Упорядоченный список моделей ревьюера: primary, затем fallback.
 
     Без явного ``fallback_models`` fallback берётся из
-    ``REVIEW_FALLBACK_MODELS`` (default — ``FALLBACK_MODELS``, GLM).
+    ``REVIEW_FALLBACK_MODELS`` (default — ``FALLBACK_MODELS``, MiniMax).
     Дубликаты убираются (если primary уже равен fallback'у, цепочка короче),
     порядок = приоритет: первая доступная модель, давшая разборчивый
     вердикт, побеждает. Невалидные имена — ``ReviewError`` (fail-closed).

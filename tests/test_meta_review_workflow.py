@@ -126,6 +126,22 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             with_values["repositories"], "${{ steps.pr.outputs.repositories }}"
         )
 
+    def test_review_pr_env_pins_qualitative_model_chain_defaults(self) -> None:
+        doc = _workflow()
+        review = _step(doc, "Review PR")
+        env = review["env"]
+        self.assertEqual(
+            env["REVIEW_MODEL"],
+            "${{ vars.REVIEW_MODEL || 'z-ai/glm-5.3-flash' }}",
+        )
+        self.assertEqual(
+            env["REVIEW_FALLBACK_MODELS"], "minimaxai/minimax-m3.1-flash"
+        )
+        self.assertEqual(env["REVIEW_MAX_ATTEMPTS"], "2")
+        self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "1500")
+        self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "600")
+        self.assertEqual(env["REVIEW_PUBLISH_RESERVE_SECONDS"], "60")
+
     def test_manual_workflow_input_cannot_enable_mode_by_branch(self) -> None:
         doc = _workflow()
         triggers = doc.get("on", doc.get(True))
