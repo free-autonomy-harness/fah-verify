@@ -58,6 +58,46 @@ class VerifyImmunityTest(unittest.TestCase):
         self.assertEqual(token_with["permission-issues"], "write")
         self.assertEqual(token_with["permission-pull-requests"], "write")
 
+    def test_meta_review_app_identity_preflight(self) -> None:
+        # Preflight обязан проверить выбранный reviewer App до создания
+        # токена: fallback APP_ID не должен молча принять чужой App.
+        workflow = yaml.safe_load(
+            (ROOT / ".github" / "workflows" / "meta-review.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        steps = workflow["jobs"]["review"]["steps"]
+        names = [step.get("name") for step in steps]
+        preflight = next(
+            step for step in steps if step.get("name") == "Preflight reviewer App identity"
+        )
+        env = preflight["env"]
+        self.assertEqual(
+            env["SELECTED_APP_ID"],
+            "${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}",
+        )
+        self.assertEqual(
+            env["EXPECTED_APP_ID"],
+            "${{ vars.EXPECTED_REVIEWER_APP_ID || '5919944' }}",
+        )
+        run = preflight["run"]
+        self.assertIn('[ -z "$SELECTED_APP_ID" ]', run)
+        self.assertIn('[ "$SELECTED_APP_ID" != "$EXPECTED_APP_ID" ]', run)
+        self.assertIn("exit 1", run)
+        # Секрет не печатается: значения идут только через env.
+        self.assertNotIn("secrets.", run)
+        self.assertNotIn("$SELECTED_APP_ID", run.replace('"$SELECTED_APP_ID"', ""))
+        token_step = next(
+            step
+            for step in steps
+            if step.get("uses", "").startswith("actions/create-github-app-token@")
+        )
+        self.assertLess(
+            names.index("Preflight reviewer App identity"),
+            names.index(token_step["name"]),
+            "preflight должен идти до создания App-токена",
+        )
+
     def test_scripts_do_not_import_core_or_work(self) -> None:
         # verify не должен импортировать код харнеса: иначе правка core
         # агентом меняла бы и проверяющего.

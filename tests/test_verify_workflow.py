@@ -5,6 +5,11 @@ Live root cause: `workflow_dispatch`/`repository_dispatch` check run не
 на `pull_request` в этом же репозитории: режим `ref` на exact head PR, target
 `core`, target repo — `github.repository`, без agent artifact.
 
+Форк НЕ пропускается через job-level `if`: тогда branch protection получал бы
+отсутствующий контекст. Вместо этого preflight падает до создания
+App-токенов, поэтому required check честно становится failure, а секреты не
+выдаются.
+
 Dispatch-поведение (`repository_dispatch` payload и `workflow_dispatch`
 inputs) при этом не меняется: внешние вызовы по-прежнему приходят с
 `mode`/`target`/`target_repo`/`head_sha`. Значения из событий и inputs идут
@@ -20,9 +25,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "verify.yml"
 
-PR_GUARD = (
-    "(github.event_name == 'pull_request' && 'ref')"
-)
+PR_GUARD = "(github.event_name == 'pull_request' && 'ref')"
 DISPATCH_MODE_FALLBACK = (
     "((github.event.action == 'verify-live' || "
     "github.event.action == 'verify-ref') && 'ref')"
@@ -125,6 +128,18 @@ class VerifyWorkflowTest(unittest.TestCase):
                 f"{name}: PR должен обнулять inputs/client_payload",
             )
 
+    def test_fork_pull_request_fails_preflight_instead_of_skipping(self) -> None:
+        doc = _workflow()
+        # Job-level `if` пропустил бы форк, и required check просто исчез бы
+        # из rollup. Форк должен честно упасть.
+        self.assertNotIn("if", _job(doc))
+        preflight = _step(doc, "Preflight PR coordinates")
+        self.assertEqual(preflight.get("id"), "preflight")
+        run = preflight["run"]
+        self.assertIn('"$HEAD_REPO" != "$REPOSITORY"', run)
+        self.assertIn('echo "error: pull_request head repo must equal', run)
+        self.assertIn("exit 1", run)
+
     def test_preflight_validates_scope_before_secrets_and_status(self) -> None:
         doc = _workflow()
         steps = _steps(doc)
@@ -137,16 +152,12 @@ class VerifyWorkflowTest(unittest.TestCase):
         self.assertIn('"$TARGET" != "core"', run)
         self.assertIn("grep -Eq '^[0-9a-f]{40}$'", run)
         self.assertIn("git rev-parse HEAD", run)
-        self.assertLess(
-            names.index("Preflight PR coordinates"),
-            names.index("Work token (artifact read)"),
-            "preflight должен идти до шага с App-токеном",
-        )
-        self.assertLess(
-            names.index("Preflight PR coordinates"),
-            names.index("Target token (statuses)"),
-            "preflight должен идти до шага с App-токеном",
-        )
+        for token_step in ("Work token (artifact read)", "Target token (statuses)"):
+            self.assertLess(
+                names.index("Preflight PR coordinates"),
+                names.index(token_step),
+                f"preflight должен идти до шага с App-токеном {token_step}",
+            )
         fallback = _step(doc, "Fallback failure status")
         self.assertIn("steps.preflight.outcome == 'success'", str(fallback["if"]))
 
@@ -157,20 +168,15 @@ class VerifyWorkflowTest(unittest.TestCase):
             "pull_request_target дал бы чужому коду доступ к секретам",
         )
 
-    def test_pull_request_skips_fork_and_agent_artifact(self) -> None:
-        job = _job(_workflow())
-        self.assertEqual(
-            job["if"],
-            "github.event_name != 'pull_request' || "
-            "github.event.pull_request.head.repo.full_name == github.repository",
-        )
-        validate = _step(_workflow(), "Validate patch inputs")
-        artifact = _step(_workflow(), "Download agent artifact")
+    def test_ref_mode_skips_artifact_steps(self) -> None:
+        doc = _workflow()
+        validate = _step(doc, "Validate patch inputs")
+        artifact = _step(doc, "Download agent artifact")
         self.assertEqual(validate["if"], "env.MODE != 'ref'")
         self.assertEqual(artifact["if"], "env.MODE != 'ref'")
         # В режиме ref нет artifact: verify.py проверяет exact SHA через
         # --skip-patch и выставляет external/verify сам.
-        verify = _step(_workflow(), "External verify")
+        verify = _step(doc, "External verify")
         self.assertIn('[ "$MODE" = "ref" ]', verify["run"])
         self.assertIn("EXTRA_ARGS+=(--skip-patch)", verify["run"])
 

@@ -96,6 +96,25 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Fail-closed preflight ДО создания App-токена: выбранный reviewer App
+      # (REVIEWER_APP_ID или fallback APP_ID) обязан совпасть с ожидаемым id
+      # ревьюера. Иначе fallback молча принял бы произвольный App, а merger
+      # аутентифицирует вердикт по App id. Значения идут через env и не
+      # печатаются: в лог попадает только факт несовпадения.
+      - name: Preflight reviewer App identity
+        env:
+          SELECTED_APP_ID: ${{ secrets.REVIEWER_APP_ID || secrets.APP_ID }}
+          EXPECTED_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID || '5919944' }}
+        run: |
+          if [ -z "$SELECTED_APP_ID" ]; then
+            echo "error: reviewer App id is not configured" >&2
+            exit 1
+          fi
+          if [ "$SELECTED_APP_ID" != "$EXPECTED_APP_ID" ]; then
+            echo "error: reviewer App id does not match expected reviewer App" >&2
+            exit 1
+          fi
+
       - name: Resolve PR coordinates
         id: pr
         env:

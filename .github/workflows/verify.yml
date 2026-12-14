@@ -3,8 +3,8 @@ on:
   # Самопроверка PR в этом репозитории. workflow_dispatch/repository_dispatch
   # check run не попадает в rollup PR, поэтому обязательный job `verify`
   # должен запускаться и на pull_request — иначе branch protection ждёт
-  # контекст, которого нет в PR. Секреты доступны только same-repo PR
-  # (guard ниже), форки пропускаются.
+  # контекст, которого нет в PR. Форк НЕ пропускается молча: preflight ниже
+  # падает до создания App-токенов, поэтому required check честно = failure.
   pull_request:
     branches: [main]
   repository_dispatch:
@@ -56,9 +56,6 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # pull_request из форка не получает секреты и head SHA может отсутствовать
-    # в базовом репо — не запускаем и не публикуем ложный failure.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     env:
       # pull_request self-verify: exact head уже запушен, поэтому режим ref,
       # target core и собственный репозиторий; agent artifact не нужен.
@@ -82,9 +79,11 @@ jobs:
 
       # Fail-closed preflight ДО шагов с App-токенами: для pull_request
       # проверяем same-repo, точный 40-hex head, совпадение target_repo с
-      # github.repository и что checkout стоит ровно на head PR. Любой сбой
-      # останавливает job, поэтому секреты не выдаются и external/verify не
-      # публикуется на неверный/подменённый SHA.
+      # github.repository и что checkout стоит ровно на head PR. Форк здесь
+      # падает, а не пропускает job: required check должен быть failure, а не
+      # отсутствующим контекстом. Любой сбой останавливает job, поэтому
+      # секреты не выдаются и external/verify не публикуется на
+      # неверный/подменённый SHA.
       - name: Preflight PR coordinates
         id: preflight
         env:
