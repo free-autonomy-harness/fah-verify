@@ -41,13 +41,17 @@ from __future__ import annotations
 
 import argparse
 import base64
+import inspect
 import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -60,12 +64,24 @@ MANUAL_CHANNEL_PROMPT_PATH = ROOT / "review" / "manual_channel_review_prompt.md"
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = "moonshotai/kimi-k3.1-pro"
 # Fallback-цепочка ревьюера: REVIEW_MODEL (--model) — первичная модель, затем
-# известная рабочая GLM. Нужна для больших diff, где первичная модель уходит
-# в read timeout (живой факт 2026-12-12: inkling-2-small на ~48KB > 600s).
-# Fail-closed сохраняется: fallback только при ОТКАЗЕ вызова модели; вердикт
-# reject/approve уже полученной модели не переспрашивается у другой, а
-# недоступность всех моделей даёт conclusion=failure, не approve.
+# известные рабочие модели (по умолчанию GLM; env REVIEW_FALLBACK_MODELS —
+# comma-list). Нужна для больших diff, где первичная модель уходит в read
+# timeout (живой факт 2026-12-12: inkling-2-small на ~48KB > 600s).
+# Fail-closed сохраняется: fallback пробуется при ошибке вызова И при
+# непарсимом ответе; распарсенный вердикт reject/approve уже полученной
+# модели не переспрашивается у другой, а недоступность всех моделей даёт
+# conclusion=failure, не approve.
 FALLBACK_MODELS = ("z-ai/glm-5.3-flash",)
+# Deadline-aware бюджет цепочки (PR-3): бюджет считается от начала review,
+# timeout каждой попытки ограничен остатком за вычетом резерва на
+# публикацию результата. Env-переопределения — REVIEW_BUDGET_SECONDS /
+# REVIEW_LLM_TIMEOUT / REVIEW_MAX_ATTEMPTS / REVIEW_FALLBACK_MODELS;
+# мусор в них — ReviewError (fail-closed), а не молчаливый default.
+DEFAULT_BUDGET_SECONDS = 1500
+DEFAULT_MAX_ATTEMPTS = 3
+PUBLISH_RESERVE_SECONDS = 60
+PUBLISH_RESERVE = PUBLISH_RESERVE_SECONDS
+MIN_REMAINING_SECONDS = 60
 CHECK_RUN_NAME = "meta-review"
 PR_LABEL = "harness:meta-edit"
 MODE_AUTO = "auto"
@@ -727,19 +743,262 @@ def call_nvidia(
     return content
 
 
-def reviewer_models(primary: str) -> list[str]:
-    """Упорядоченный список моделей ревьюера: primary, затем fallback.
+# Имя модели NVIDIA-маршрута: сегменты [A-Za-z0-9][A-Za-z0-9._-]* через "/".
+# Один сегмент тоже допустим (короткие алиасы/фейки в тестах); пробелы,
+# кавычки, shell-метасимволы, пустые сегменты и ".." — мусор, fail-closed.
+_MODEL_NAME_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$"
+)
+_MAX_MODEL_NAME_CHARS = 128
+_MAX_BUDGET_SECONDS = 86_400
+_MAX_LLM_TIMEOUT_SECONDS = 86_400
+_MAX_ATTEMPTS_CAP = 20
+_MAX_PUBLISH_RESERVE_SECONDS = 86_400
 
-    Дубликаты убираются (если ``REVIEW_MODEL`` уже GLM, цепочка из одной
-    модели), пустые имена отбрасываются. Порядок = приоритет: первая
-    доступная модель, давшая разборчивый вердикт, побеждает.
-    """
+
+@dataclass(frozen=True)
+class ReviewLLMConfig:
+    """Настройки цепочки LLM-ревьюера после env/явного разбора."""
+
+    fallback_models: tuple[str, ...]
+    max_attempts: int
+    budget_seconds: int
+    llm_timeout: int
+    publish_reserve_seconds: int
+
+
+def _validate_model_name(name: object, *, field: str) -> str:
+    if not isinstance(name, str):
+        raise ReviewError(f"invalid {field} {name!r}: model name must be a string")
+    text = name.strip()
+    if (
+        not text
+        or len(text) > _MAX_MODEL_NAME_CHARS
+        or ".." in text
+        or not _MODEL_NAME_RE.fullmatch(text)
+        or any(part.endswith(".") for part in text.split("/"))
+    ):
+        raise ReviewError(
+            f"invalid {field} {name!r}: expected a model id like "
+            "'provider/model' (letters/digits/._- segments separated by '/')"
+        )
+    return text
+
+
+def _dedupe_models(candidates: Iterable[object], *, field: str) -> list[str]:
     ordered: list[str] = []
-    for candidate in (primary, *FALLBACK_MODELS):
-        name = str(candidate or "").strip()
-        if name and name not in ordered:
+    for candidate in candidates:
+        name = _validate_model_name(candidate, field=field)
+        if name not in ordered:
             ordered.append(name)
     return ordered
+
+
+def parse_fallback_models(raw: str | None) -> list[str]:
+    """Разобрать comma-list fallback-моделей (env ``REVIEW_FALLBACK_MODELS``).
+
+    ``None`` (переменная не задана) → default-цепочка ``FALLBACK_MODELS``.
+    Заданное значение триммится и дедуплицируется с сохранением порядка;
+    пустые записи (``"a,,b"``, висячие запятые, пустая строка), пробелы
+    внутри имени и прочие невалидные id — мусор: ``ReviewError``,
+    fail-closed, а не молчаливое расширение/урезание цепочки.
+    """
+    if raw is None:
+        return list(FALLBACK_MODELS)
+    if not isinstance(raw, str):
+        raise ReviewError(
+            f"invalid REVIEW_FALLBACK_MODELS {raw!r}: expected a comma-separated string"
+        )
+    if not raw.strip():
+        raise ReviewError(
+            "REVIEW_FALLBACK_MODELS is empty; unset it to use the default fallback chain"
+        )
+    parts = raw.split(",")
+    if any(not part.strip() for part in parts):
+        raise ReviewError(
+            f"REVIEW_FALLBACK_MODELS contains an empty entry: {raw!r}"
+        )
+    return _dedupe_models(parts, field="REVIEW_FALLBACK_MODELS entry")
+
+
+def _coerce_fallback_models(
+    value: str | Iterable[str] | None,
+    *,
+    env_value: object,
+) -> tuple[str, ...]:
+    """Явный fallback (str comma-list или iterable) либо env/default."""
+    if value is None:
+        # parse_fallback_models сам решает: None → default, мусор → ReviewError.
+        return tuple(parse_fallback_models(env_value))  # type: ignore[arg-type]
+    if isinstance(value, str):
+        return tuple(parse_fallback_models(value))
+    if isinstance(value, Iterable) and not isinstance(value, (bytes, bytearray)):
+        # Программно переданный пустой iterable = явное «без фолбэков».
+        return tuple(_dedupe_models(list(value), field="fallback model"))
+    raise ReviewError(
+        f"invalid fallback models {value!r}: "
+        "expected a comma-separated string or iterable"
+    )
+
+
+def _validate_int_value(
+    value: object, *, name: str, minimum: int, maximum: int
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ReviewError(f"invalid {name} {value!r}: expected an integer")
+    if not minimum <= value <= maximum:
+        raise ReviewError(
+            f"invalid {name} {value!r}: expected an integer in [{minimum}, {maximum}]"
+        )
+    return value
+
+
+def _parse_int_env(
+    raw: object, *, name: str, default: int, minimum: int, maximum: int
+) -> int:
+    """Строгий разбор env-целого: только десятичные цифры после trim."""
+    if raw is None:
+        return default
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return _validate_int_value(raw, name=name, minimum=minimum, maximum=maximum)
+    if not isinstance(raw, str):
+        raise ReviewError(f"invalid {name} {raw!r}: expected an integer string")
+    text = raw.strip()
+    if not re.fullmatch(r"[0-9]+", text):
+        raise ReviewError(f"invalid {name} {raw!r}: expected a non-negative integer")
+    return _validate_int_value(
+        int(text), name=name, minimum=minimum, maximum=maximum
+    )
+
+
+def _resolve_int(
+    explicit: int | None,
+    env_value: object,
+    *,
+    name: str,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if explicit is not None:
+        return _validate_int_value(
+            explicit, name=name, minimum=minimum, maximum=maximum
+        )
+    return _parse_int_env(
+        env_value, name=name, default=default, minimum=minimum, maximum=maximum
+    )
+
+
+def review_config_from_env(
+    env: Mapping[str, Any] | None = None,
+    *,
+    fallback_models: str | Iterable[str] | None = None,
+    max_attempts: int | None = None,
+    budget_seconds: int | None = None,
+    llm_timeout: int | None = None,
+    publish_reserve_seconds: int | None = None,
+) -> ReviewLLMConfig:
+    """Собрать конфигурацию цепочки: явный аргумент > env > default.
+
+    Env: ``REVIEW_FALLBACK_MODELS`` (default GLM), ``REVIEW_MAX_ATTEMPTS``
+    (default 3), ``REVIEW_BUDGET_SECONDS`` (default 1500 — бюджет от начала
+    review), ``REVIEW_LLM_TIMEOUT`` (default 600 на попытку),
+    ``REVIEW_PUBLISH_RESERVE_SECONDS`` (default 60; алиас
+    ``REVIEW_PUBLISH_RESERVE``). Любой мусор — ``ReviewError``.
+    """
+    source: Mapping[str, Any] = os.environ if env is None else env
+    reserve_raw: object = source.get("REVIEW_PUBLISH_RESERVE_SECONDS")
+    if reserve_raw is None:
+        reserve_raw = source.get("REVIEW_PUBLISH_RESERVE")
+    return ReviewLLMConfig(
+        fallback_models=_coerce_fallback_models(
+            fallback_models, env_value=source.get("REVIEW_FALLBACK_MODELS")
+        ),
+        max_attempts=_resolve_int(
+            max_attempts,
+            source.get("REVIEW_MAX_ATTEMPTS"),
+            name="REVIEW_MAX_ATTEMPTS",
+            default=DEFAULT_MAX_ATTEMPTS,
+            minimum=1,
+            maximum=_MAX_ATTEMPTS_CAP,
+        ),
+        budget_seconds=_resolve_int(
+            budget_seconds,
+            source.get("REVIEW_BUDGET_SECONDS"),
+            name="REVIEW_BUDGET_SECONDS",
+            default=DEFAULT_BUDGET_SECONDS,
+            minimum=0,
+            maximum=_MAX_BUDGET_SECONDS,
+        ),
+        llm_timeout=_resolve_int(
+            llm_timeout,
+            source.get("REVIEW_LLM_TIMEOUT"),
+            name="REVIEW_LLM_TIMEOUT",
+            default=LLM_TIMEOUT,
+            minimum=1,
+            maximum=_MAX_LLM_TIMEOUT_SECONDS,
+        ),
+        publish_reserve_seconds=_resolve_int(
+            publish_reserve_seconds,
+            reserve_raw,
+            name="REVIEW_PUBLISH_RESERVE_SECONDS",
+            default=PUBLISH_RESERVE_SECONDS,
+            minimum=0,
+            maximum=_MAX_PUBLISH_RESERVE_SECONDS,
+        ),
+    )
+
+
+def reviewer_models(
+    primary: str,
+    fallback_models: str | Iterable[str] | None = None,
+) -> list[str]:
+    """Упорядоченный список моделей ревьюера: primary, затем fallback.
+
+    Без явного ``fallback_models`` fallback берётся из
+    ``REVIEW_FALLBACK_MODELS`` (default — ``FALLBACK_MODELS``, GLM).
+    Дубликаты убираются (если primary уже равен fallback'у, цепочка короче),
+    порядок = приоритет: первая доступная модель, давшая разборчивый
+    вердикт, побеждает. Невалидные имена — ``ReviewError`` (fail-closed).
+    """
+    if fallback_models is None:
+        fallbacks: list[str] = parse_fallback_models(
+            os.environ.get("REVIEW_FALLBACK_MODELS")
+        )
+    elif isinstance(fallback_models, str):
+        fallbacks = parse_fallback_models(fallback_models)
+    elif isinstance(fallback_models, Iterable) and not isinstance(
+        fallback_models, (bytes, bytearray)
+    ):
+        fallbacks = _dedupe_models(list(fallback_models), field="fallback model")
+    else:
+        raise ReviewError(
+            f"invalid fallback models {fallback_models!r}: expected a comma-separated string or iterable"
+        )
+    primary_text = str(primary or "").strip()
+    candidates: list[object] = ([primary_text] if primary_text else []) + list(
+        fallbacks
+    )
+    return _dedupe_models(candidates, field="reviewer model")
+
+
+def _llm_accepts_timeout(llm: Any) -> bool:
+    """Принимает ли callable параметр ``timeout`` (или ``**kwargs``).
+
+    Реальный ``call_nvidia`` timeout принимает; legacy-фейки в тестах
+    без ``**kwargs`` не должны падать на новом kwarg'е — бюджет для них
+    enforce'ится только проверкой остатка перед вызовом.
+    """
+    try:
+        signature = inspect.signature(llm)
+    except (TypeError, ValueError):
+        return True
+    params = signature.parameters
+    if "timeout" in params:
+        return True
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 def parse_verdict(content: str) -> tuple[str, list[str]]:
@@ -894,12 +1153,31 @@ def review_pull(
     channel_id: str = "",
     issue_repo: str = "",
     issue_number: int = 0,
+    budget_seconds: int | None = None,
+    llm_timeout: int | None = None,
+    fallback_models: str | Iterable[str] | None = None,
+    max_attempts: int | None = None,
+    publish_reserve_seconds: int | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Провести ревью PR и опубликовать вердикт (check run + комментарий).
 
     Любой отказ (guard, LLM, парсинг) даёт conclusion ``failure``; approve
     возможен только при успешном вердикте LLM ``approve``.
+
+    Цепочка моделей deadline-aware: бюджет (``budget_seconds`` /
+    ``REVIEW_BUDGET_SECONDS``, default 1500) считается от начала этого
+    вызова; timeout попытки — ``min(llm_timeout, remaining -
+    publish_reserve)``; остаток < 60 с останавливает цепочку без новых
+    вызовов (failure). Fallback пробуется при ошибке вызова и при
+    непарсимом ответе; распарсенный verdict финален. Незаданные параметры
+    берутся из env (см. ``review_config_from_env``). ``clock`` — монотонные
+    часы (инжектируется тестами; по умолчанию ``time.monotonic``).
     """
+    if clock is not None and not callable(clock):
+        raise ReviewError(f"invalid review clock {clock!r}: expected a callable")
+    clock_fn: Callable[[], float] = clock if clock is not None else time.monotonic
+    review_started = float(clock_fn())
     result: dict[str, Any] = {
         "repo": repo,
         "pr": pr_number,
@@ -918,6 +1196,9 @@ def review_pull(
         "check_posted": False,
         "comment_posted": False,
         "model": model,
+        "model_chain": [],
+        "budget_seconds": None,
+        "model_attempts": [],
     }
 
     # Единственный шаг, который может поднять наружу: PR недоступен целиком.
@@ -1201,81 +1482,170 @@ def review_pull(
             result["reasons"] = ["reviewer unavailable: REVIEW_API_KEY is not set"]
             result["unavailable"] = True
         else:
-            models = reviewer_models(model)
-            attempts: list[dict[str, Any]] = []
-            last_exc: Exception | None = None
-            for attempt_model in models:
-                try:
-                    answer = llm(review_api_key, prompt=prompt, model=attempt_model)
-                except Exception as exc:  # noqa: BLE001 — недоступность модели
-                    # Сюда попадают read timeout, сетевые/HTTP-ошибки, пустой
-                    # ответ reasoning-модели (ReviewError) и прочие сбои вызова.
-                    # Это недоступность МОДЕЛИ, а не вердикт: пробуем следующую.
-                    last_exc = exc
-                    attempts.append(
-                        {
-                            "model": attempt_model,
-                            "ok": False,
-                            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
-                        }
-                    )
-                    print(
-                        f"meta_review: model {attempt_model} unavailable: "
-                        f"{type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                    )
-                    continue
-                # Ответ получен: разбор окончателен. Не переспрашиваем другую
-                # модель, иначе reject одной модели можно обойти approve'ом
-                # другой — это снизило бы fail-closed.
-                try:
-                    verdict, reasons = parse_verdict(answer)
-                except ReviewError as exc:
-                    attempts.append(
-                        {
-                            "model": attempt_model,
-                            "ok": False,
-                            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
-                        }
-                    )
-                    result["verdict"] = "unavailable"
-                    result["reasons"] = [f"reviewer unavailable: {exc}"]
-                    result["unavailable"] = True
-                    break
-                result["model"] = attempt_model
-                if diff_truncated and verdict == "approve":
-                    # Fail-closed контракт усечения: approve запрещён, даже
-                    # если модель его всё равно выдала (prompt-инжекция в diff
-                    # или ошибка модели не должны открывать непоказанный хвост).
-                    result["verdict"] = "reject"
-                    result["conclusion"] = "failure"
-                    result["reasons"] = [
-                        "diff truncated: approve запрещён при усечённом diff"
-                    ]
-                else:
-                    result["verdict"] = verdict
-                    result["reasons"] = reasons
-                    result["conclusion"] = (
-                        "success" if verdict == "approve" else "failure"
-                    )
-                attempts.append({"model": attempt_model, "ok": True})
-                break
-            else:
-                # Ни одна модель не ответила — fail-closed: failure, не approve.
-                detail = (
-                    f"{type(last_exc).__name__}: {str(last_exc)[:300]}"
-                    if last_exc is not None
-                    else "no reviewer model configured"
+            try:
+                cfg = review_config_from_env(
+                    fallback_models=fallback_models,
+                    max_attempts=max_attempts,
+                    budget_seconds=budget_seconds,
+                    llm_timeout=llm_timeout,
+                    publish_reserve_seconds=publish_reserve_seconds,
                 )
+                models = reviewer_models(model, cfg.fallback_models)[
+                    : cfg.max_attempts
+                ]
+            except ReviewError as exc:
+                # Мусор в env/явной конфигурации цепочки — fail-closed:
+                # ни одного вызова LLM, verdict unavailable, не approve.
                 result["verdict"] = "unavailable"
                 result["conclusion"] = "failure"
                 result["reasons"] = [
-                    "reviewer unavailable: all models failed ("
-                    + ", ".join(models)
-                    + f"); last error: {detail}"
+                    f"reviewer unavailable: invalid review configuration: {exc}"
                 ]
                 result["unavailable"] = True
-            result["model_attempts"] = attempts
+                result["model_chain"] = []
+                result["budget_seconds"] = None
+                result["model_attempts"] = []
+            else:
+                result["model_chain"] = models
+                result["budget_seconds"] = cfg.budget_seconds
+                attempts: list[dict[str, Any]] = []
+                last_exc: Exception | None = None
+                verdict_found = False
+                budget_exhausted = False
+                accepts_timeout = _llm_accepts_timeout(llm)
+
+                def _duration_ms(started_at: float) -> int:
+                    return max(0, int(round((float(clock_fn()) - started_at) * 1000)))
+
+                for attempt_model in models:
+                    remaining = cfg.budget_seconds - (
+                        float(clock_fn()) - review_started
+                    )
+                    if remaining < MIN_REMAINING_SECONDS:
+                        # Остатка не хватит даже на минимальную попытку и
+                        # публикацию — цепочку останавливаем без вызова.
+                        budget_exhausted = True
+                        break
+                    attempt_timeout = min(
+                        cfg.llm_timeout,
+                        int(remaining - cfg.publish_reserve_seconds),
+                    )
+                    if attempt_timeout <= 0:
+                        budget_exhausted = True
+                        break
+                    attempt_started = float(clock_fn())
+                    try:
+                        if accepts_timeout:
+                            answer = llm(
+                                review_api_key,
+                                prompt=prompt,
+                                model=attempt_model,
+                                timeout=attempt_timeout,
+                            )
+                        else:
+                            answer = llm(
+                                review_api_key, prompt=prompt, model=attempt_model
+                            )
+                    except Exception as exc:  # noqa: BLE001 — недоступность модели
+                        # Сюда попадают read timeout, сетевые/HTTP-ошибки, пустой
+                        # ответ reasoning-модели (ReviewError) и прочие сбои вызова.
+                        # Это недоступность МОДЕЛИ, а не вердикт: пробуем следующую.
+                        last_exc = exc
+                        attempts.append(
+                            {
+                                "model": attempt_model,
+                                "ok": False,
+                                "duration_ms": _duration_ms(attempt_started),
+                                "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                            }
+                        )
+                        print(
+                            f"meta_review: model {attempt_model} unavailable: "
+                            f"{type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                        )
+                        continue
+                    # Ответ получен, но ещё не разобран: непарсимый ответ —
+                    # тоже недоступность модели, пробуем следующую.
+                    # Распарсенный verdict финален: его не переспрашиваем у
+                    # другой модели, иначе reject одной можно было бы обойти
+                    # approve'ом другой — это снизило бы fail-closed.
+                    try:
+                        verdict, reasons = parse_verdict(answer)
+                    except ReviewError as exc:
+                        last_exc = exc
+                        attempts.append(
+                            {
+                                "model": attempt_model,
+                                "ok": False,
+                                "duration_ms": _duration_ms(attempt_started),
+                                "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                            }
+                        )
+                        print(
+                            f"meta_review: model {attempt_model} returned an "
+                            f"unparsable answer: {type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                        )
+                        continue
+                    result["model"] = attempt_model
+                    if diff_truncated and verdict == "approve":
+                        # Fail-closed контракт усечения: approve запрещён, даже
+                        # если модель его всё равно выдала (prompt-инжекция в
+                        # diff или ошибка модели не должны открывать
+                        # непоказанный хвост). Распарсенный вердикт финален:
+                        # другую модель не переспрашиваем.
+                        result["verdict"] = "reject"
+                        result["conclusion"] = "failure"
+                        result["reasons"] = [
+                            "diff truncated: approve запрещён при усечённом diff"
+                        ]
+                    else:
+                        result["verdict"] = verdict
+                        result["reasons"] = reasons
+                        result["conclusion"] = (
+                            "success" if verdict == "approve" else "failure"
+                        )
+                    attempts.append(
+                        {
+                            "model": attempt_model,
+                            "ok": True,
+                            "duration_ms": _duration_ms(attempt_started),
+                        }
+                    )
+                    verdict_found = True
+                    break
+                if not verdict_found:
+                    # Ни одна модель не дала вердикта — fail-closed: failure.
+                    detail = (
+                        f"{type(last_exc).__name__}: {str(last_exc)[:300]}"
+                        if last_exc is not None
+                        else "no attempt made"
+                    )
+                    result["verdict"] = "unavailable"
+                    result["conclusion"] = "failure"
+                    result["unavailable"] = True
+                    if budget_exhausted:
+                        result["reasons"] = [
+                            "reviewer unavailable: review budget exhausted "
+                            f"(budget {cfg.budget_seconds}s, attempted "
+                            f"{len(attempts)} of {len(models)} models: "
+                            + ", ".join(models)
+                            + f"); last error: {detail}"
+                        ]
+                    elif last_exc is None:
+                        result["reasons"] = [
+                            "reviewer unavailable: all models failed ("
+                            + ", ".join(models)
+                            + "); last error: no reviewer model configured"
+                        ]
+                    else:
+                        result["reasons"] = [
+                            "reviewer unavailable: all models failed ("
+                            + ", ".join(models)
+                            + f"); last error: {detail}"
+                        ]
+                result["model_attempts"] = attempts
     except ReviewError as exc:
         result["verdict"] = "reject"
         result["conclusion"] = "failure"
@@ -1487,6 +1857,9 @@ def main(argv: list[str] | None = None) -> int:
             "check_posted": False,
             "comment_posted": False,
             "error": reason,
+            "model_chain": [],
+            "budget_seconds": None,
+            "model_attempts": [],
         }
         if args.head_sha:
             try:

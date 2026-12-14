@@ -74,13 +74,17 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   из allow-list + урок из `memory/published.json`.
 - **kernel** (CV152): PR в `fah-core` с ветки `harness/issue-*`; immune-пути
   `manage-settings/` и `verify/` → reject до LLM.
-- Модель по умолчанию: переменная `REVIEW_MODEL` (текущее значение
-  `z-ai/glm-5.3-flash`; до этого minimax — дважды unavailable на kernel PR
-  core#59, max_tokens поднят до 16384).
-- Модель-цепочка: `REVIEW_MODEL`, затем `z-ai/glm-5.3-flash` (fallback при
-  timeout/недоступности primary; уже полученный вердикт не переспрашивается).
-- Fail-closed: нет `REVIEW_API_KEY` → failure; непарсимый ответ → failure;
-  недоступность всех моделей цепочки → failure (не approve).
+- Модель по умолчанию: `moonshotai/kimi-k3.1-pro` (переопределяется
+  переменной `REVIEW_MODEL`).
+- Модель-цепочка: `REVIEW_MODEL`, затем fallback-модели (по умолчанию
+  `z-ai/glm-5.3-flash`; env `REVIEW_FALLBACK_MODELS` — comma-list,
+  `REVIEW_MAX_ATTEMPTS` — максимум попыток, default 3). Fallback — при
+  ошибке вызова и при непарсимом ответе; уже распарсенный вердикт
+  (approve/reject) не переспрашивается. Бюджет deadline-aware: env
+  `REVIEW_BUDGET_SECONDS` (default 1500 с от начала review),
+  `REVIEW_LLM_TIMEOUT` (default 600 с); остаток <60 с — остановка failure.
+- Fail-closed: нет `REVIEW_API_KEY` → failure; непарсимый ответ всех моделей
+  цепочки → failure; недоступность всех моделей цепочки → failure (не approve).
 - Усечение diff (`prepare_diff`, лимит `MAX_DIFF_CHARS=120_000`): заголовок
   «... (diff обрезан / diff truncated: ...)» до diff + прежний маркер в конце;
   `diff_truncated` — в result JSON и summary check run. Все четыре промпта
