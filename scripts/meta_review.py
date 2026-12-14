@@ -477,11 +477,14 @@ def build_prompt(
     diff_text = diff or ""
     if len(diff_text) > MAX_DIFF_CHARS:
         diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
-    return (
-        template.replace("{{LESSON_JSON}}", lesson_json)
-        .replace("{{DIFF}}", diff_text)
-        .replace("{{PR_TITLE}}", str(title or "")[:500])
-        .replace("{{PR_BODY}}", str(body or "")[:MAX_BODY_CHARS])
+    return render_prompt(
+        template,
+        {
+            "LESSON_JSON": lesson_json,
+            "DIFF": diff_text,
+            "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
+            "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+        },
     )
 
 
@@ -500,11 +503,14 @@ def build_kernel_prompt(
     diff_text = diff or ""
     if len(diff_text) > MAX_DIFF_CHARS:
         diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
-    return (
-        template.replace("{{ISSUE}}", issue_text)
-        .replace("{{DIFF}}", diff_text)
-        .replace("{{PR_TITLE}}", str(title or "")[:500])
-        .replace("{{PR_BODY}}", str(body or "")[:MAX_BODY_CHARS])
+    return render_prompt(
+        template,
+        {
+            "ISSUE": issue_text,
+            "DIFF": diff_text,
+            "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
+            "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+        },
     )
 
 
@@ -524,12 +530,15 @@ def build_target_register_prompt(
     diff_text = diff or ""
     if len(diff_text) > MAX_DIFF_CHARS:
         diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... (diff обрезан)"
-    return (
-        template.replace("{{ISSUE}}", issue_text)
-        .replace("{{DIFF}}", diff_text)
-        .replace("{{PR_TITLE}}", str(title or "")[:500])
-        .replace("{{PR_BODY}}", str(body or "")[:MAX_BODY_CHARS])
-        .replace("{{ALIAS}}", alias)
+    return render_prompt(
+        template,
+        {
+            "ISSUE": issue_text,
+            "DIFF": diff_text,
+            "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
+            "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+            "ALIAS": alias,
+        },
     )
 
 
