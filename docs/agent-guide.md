@@ -13,7 +13,7 @@
 | `scripts/static_site.py`, `scripts/node_vite.py`, `scripts/profiles.py` | профили проверок |
 | `scripts/node_vite_smoke.cjs` | доверенный браузерный smoke (Playwright) |
 | `scripts/post_verify_status.py` | публикация commit status |
-| `review/meta_review_prompt.md`, `review/kernel_review_prompt.md` | промпты ревьюера |
+| `review/meta_review_prompt.md`, `review/kernel_review_prompt.md`, `review/target_register_review_prompt.md`, `review/manual_channel_review_prompt.md` | промпты ревьюера (все четыре — с манифестом файлов и правилом усечения) |
 | `.github/workflows/verify.yml` | `verify-patch`, `verify-ref`, `verify-live` |
 | `.github/workflows/meta-review.yml` | `verify / meta-review` |
 | `.github/workflows/ci.yml` | нативный CI |
@@ -81,6 +81,12 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   timeout/недоступности primary; уже полученный вердикт не переспрашивается).
 - Fail-closed: нет `REVIEW_API_KEY` → failure; непарсимый ответ → failure;
   недоступность всех моделей цепочки → failure (не approve).
+- Усечение diff (`prepare_diff`, лимит `MAX_DIFF_CHARS=120_000`): заголовок
+  «... (diff обрезан / diff truncated: ...)» до diff + прежний маркер в конце;
+  `diff_truncated` — в result JSON и summary check run. Все четыре промпта
+  получают полный манифест файлов; при усечении approve запрещён (reject
+  «diff truncated», код понижает approve модели), а файл без `patch` по files
+  API при усечении — reject до LLM независимо от модели.
 - Результат публикуется обычным комментарием в PR; GitHub review
   (`APPROVE`/`REQUEST_CHANGES`) не создаётся. Merge-гейт — только check run
   `meta-review` на head SHA.
