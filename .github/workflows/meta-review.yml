@@ -83,7 +83,7 @@ jobs:
       (github.event.label.name == 'harness:meta-edit' &&
        github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name)
     runs-on: ubuntu-latest
-    # 25 мин, а не 20: fallback-цепочка (primary + GLM) может дать два
+    # 25 мин, а не 20: fallback-цепочка (GLM primary + MiniMax) может дать два
     # read timeout по LLM_TIMEOUT=600s; бюджет нужен, чтобы после обоих
     # всё равно успеть опубликовать failure check run (fail-closed).
     timeout-minutes: 25
@@ -253,7 +253,12 @@ jobs:
           GH_TOKEN: ${{ steps.work.outputs.token }}
           # Отдельный секрет ревьюера: ключ агента не должен попадать сюда.
           REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY || secrets.NVIDIA_API_KEY }}
-          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'moonshotai/kimi-k3.1-pro' }}
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'z-ai/glm-5.3-flash' }}
+          REVIEW_FALLBACK_MODELS: minimaxai/minimax-m3.1-flash
+          REVIEW_MAX_ATTEMPTS: '2'
+          REVIEW_BUDGET_SECONDS: '1500'
+          REVIEW_LLM_TIMEOUT: '600'
+          REVIEW_PUBLISH_RESERVE_SECONDS: '60'
           REPO: ${{ steps.pr.outputs.repo }}
           PR: ${{ steps.pr.outputs.pr }}
           HEAD_SHA: ${{ steps.pr.outputs.sha }}
