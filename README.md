@@ -124,6 +124,18 @@ Fail-closed: нет `REVIEW_API_KEY` → failure («reviewer unavailable»);
 (не approve); любой сбой → failure с причиной; fallback-шаг в workflow ставит
 failure, если скрипт не успел опубликовать check run.
 
+Усечение diff — fail-closed контракт (`prepare_diff`, `MAX_DIFF_CHARS=120_000`
+не ослабляется): при превышении лимита подготовленный diff начинается с
+заголовка «... (diff обрезан / diff truncated: ...)» ДО содержимого и
+заканчивается прежним маркером «... (diff обрезан)», а `diff_truncated: bool`
+попадает в result JSON и в summary check run `meta-review`. Во все четыре
+промпта (meta-edit/kernel/target-register/manual-channel) передаётся полный
+манифест файлов из files API (не усекается вместе с diff). При усечённом diff
+approve запрещён: prompt требует reject «diff truncated», а код понижает
+approve модели до reject. Если при усечении files API не отдал `patch`
+какого-то файла (binary/too large) — детерминированный reject до вызова LLM,
+независимо от модели.
+
 Триггеры: `repository_dispatch` (`meta-review`), `pull_request` с label
 `harness:meta-edit`, `workflow_dispatch`.
 
@@ -133,7 +145,9 @@ App `free-autonomy-harness-bot` установлен на репо с meta-edit 
 `Pull requests: write` обязателен GitHub App для комментария к PR; скрипт
 публикует именно обычный issue-comment, а не GitHub review.
 
-Промпты: `review/meta_review_prompt.md`, `review/kernel_review_prompt.md`;
+Промпты: `review/meta_review_prompt.md`, `review/kernel_review_prompt.md`,
+`review/target_register_review_prompt.md`,
+`review/manual_channel_review_prompt.md`;
 код: `scripts/meta_review.py`; тесты: `tests/test_meta_review.py`.
 
 ## Устаревшее (не использовать)
