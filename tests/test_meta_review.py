@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -228,6 +229,31 @@ class NvidiaCallTest(unittest.TestCase):
                 meta_review.call_nvidia("key", prompt="p", model="m")
         self.assertIn("reasoning", str(ctx.exception))
         self.assertIn("max_tokens", str(ctx.exception))
+
+    def test_http_504_raises_typed_status_error(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            raise urllib.error.HTTPError(
+                "https://integrate.api.nvidia.com/v1/chat/completions",
+                504,
+                "Gateway Timeout",
+                hdrs=None,
+                fp=io.BytesIO(b"upstream timeout"),
+            )
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.NvidiaHTTPError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertEqual(ctx.exception.status, 504)
+        self.assertIn("NVIDIA API 504", str(ctx.exception))
+
+    def test_read_timeout_is_wrapped_as_timed_out(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            raise TimeoutError("The read operation timed out")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("timed out", str(ctx.exception))
 
 
 class VerdictParseTest(unittest.TestCase):
@@ -807,6 +833,7 @@ class ReviewerFallbackTest(unittest.TestCase):
     def test_timeout_primary_falls_back_to_minimax(self) -> None:
         gh = FakeGH()
         calls: list[str] = []
+        sleeps: list[float] = []
 
         def flaky_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
             calls.append(model)
@@ -822,19 +849,29 @@ class ReviewerFallbackTest(unittest.TestCase):
             review_api_key="secret",
             model=self.PRIMARY,
             llm=flaky_llm,
+            sleep=sleeps.append,
+            retry_backoff_seconds=lambda: 7.0,
         )
 
-        self.assertEqual(calls, [self.PRIMARY, self.FALLBACK])
+        # Read timeout: один повтор ТОЙ ЖЕ primary, затем fallback.
+        self.assertEqual(calls, [self.PRIMARY, self.PRIMARY, self.FALLBACK])
+        self.assertEqual(sleeps, [7.0])
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["conclusion"], "success")
         self.assertEqual(result["model"], self.FALLBACK)
         self.assertEqual(gh.check_runs[0]["conclusion"], "success")
+        self.assertEqual(
+            [a["attempt"] for a in result["model_attempts"]], [1, 2, 1]
+        )
         self.assertFalse(result["model_attempts"][0]["ok"])
-        self.assertTrue(result["model_attempts"][1]["ok"])
+        self.assertFalse(result["model_attempts"][1]["ok"])
+        self.assertEqual(result["model_attempts"][0]["error_kind"], "timeout")
+        self.assertTrue(result["model_attempts"][2]["ok"])
 
     def test_all_models_unavailable_fails_closed(self) -> None:
         gh = FakeGH()
         calls: list[str] = []
+        sleeps: list[float] = []
 
         def dead_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
             calls.append(model)
@@ -847,10 +884,19 @@ class ReviewerFallbackTest(unittest.TestCase):
             review_api_key="secret",
             model=self.PRIMARY,
             llm=dead_llm,
+            sleep=sleeps.append,
+            retry_backoff_seconds=lambda: 7.0,
         )
 
-        # Обе модели цепочки попробованы, но approve невозможен.
-        self.assertEqual(calls, [self.PRIMARY, self.FALLBACK])
+        # Каждая модель: основной вызов + один повтор; approve невозможен.
+        self.assertEqual(
+            calls,
+            [self.PRIMARY, self.PRIMARY, self.FALLBACK, self.FALLBACK],
+        )
+        self.assertEqual(sleeps, [7.0, 7.0])
+        self.assertEqual(
+            [a["attempt"] for a in result["model_attempts"]], [1, 2, 1, 2]
+        )
         self.assertEqual(result["verdict"], "unavailable")
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(len(gh.check_runs), 1)
@@ -994,12 +1040,14 @@ class ReviewerFallbackTest(unittest.TestCase):
         self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
 
     def test_budget_exhausted_after_first_attempt_stops_chain(self) -> None:
-        # Первая попытка съела бюджет до остатка <60с: второй модели не зовём,
-        # а её timeout первой попытки был min(600, remaining-reserve)=40.
+        # Первая попытка съела бюджет до остатка <60с: ни повтора той же
+        # модели (без sleep), ни второй модели не зовём, а timeout первой
+        # попытки был min(600, remaining-reserve)=40.
         gh = FakeGH()
         clock = FakeClock()
         calls: list[str] = []
         timeouts: list[object] = []
+        sleeps: list[float] = []
 
         def slow_dead_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
             calls.append(model)
@@ -1016,9 +1064,12 @@ class ReviewerFallbackTest(unittest.TestCase):
             llm=slow_dead_llm,
             budget_seconds=100,
             clock=clock,
+            sleep=sleeps.append,
+            retry_backoff_seconds=lambda: 7.0,
         )
 
         self.assertEqual(calls, [self.PRIMARY])
+        self.assertEqual(sleeps, [])
         self.assertEqual(timeouts, [40])
         self.assertEqual(len(result["model_attempts"]), 1)
         self.assertEqual(result["model_attempts"][0]["duration_ms"], 50_000)
@@ -1736,6 +1787,285 @@ class DiffTruncationFlowTest(unittest.TestCase):
         self.assertIs(result["diff_truncated"], True)
         self.assertEqual(result["conclusion"], "failure")
         self.assertIn("assets/logo.png", result["reasons"][0])
+
+
+class MetaReviewRetry5xxTest(unittest.TestCase):
+    """5xx/read timeout: один повтор ТОЙ ЖЕ модели в бюджете, fail-closed."""
+
+    PRIMARY = "z-ai/glm-5.3-flash"
+    FALLBACK = "minimaxai/minimax-m3.1-flash"
+
+    def _advancing_sleeper(self, clock: FakeClock, sleeps: list[float]):
+        def sleep_fn(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock.advance(seconds)
+
+        return sleep_fn
+
+    def test_5xx_or_timeout_then_success_on_same_model_retry(self) -> None:
+        factories = {
+            "typed_504": lambda: meta_review.NvidiaHTTPError(504, "gateway timeout"),
+            "review_error_504": lambda: meta_review.ReviewError(
+                "NVIDIA API 504: gateway timeout"
+            ),
+            "http_error_503": lambda: urllib.error.HTTPError(
+                "https://integrate.api.nvidia.com/v1/chat/completions",
+                503,
+                "Service Unavailable",
+                hdrs=None,
+                fp=io.BytesIO(b"upstream"),
+            ),
+            "read_timeout": lambda: TimeoutError("The read operation timed out"),
+            # «600» в тексте — не HTTP-статус, timeout обязан сработать.
+            "http_timeout_text_600": lambda: meta_review.ReviewError(
+                "HTTP read timeout after 600 seconds"
+            ),
+        }
+        for name, make_exc in factories.items():
+            with self.subTest(case=name):
+                gh = FakeGH()
+                clock = FakeClock()
+                calls: list[str] = []
+                prompts: list[str] = []
+                sleeps: list[float] = []
+
+                def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+                    calls.append(model)
+                    prompts.append(prompt)
+                    clock.advance(1.0)
+                    if len(calls) == 1:
+                        raise make_exc()
+                    return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+                result = meta_review.review_pull(
+                    gh,
+                    repo=REPO,
+                    pr_number=7,
+                    review_api_key="secret",
+                    model=self.PRIMARY,
+                    llm=llm,
+                    clock=clock,
+                    sleep=self._advancing_sleeper(clock, sleeps),
+                    # без retry_backoff_seconds: проверяем дефолтный jitter
+                )
+
+                self.assertEqual(calls, [self.PRIMARY, self.PRIMARY])
+                self.assertEqual(len(sleeps), 1)
+                self.assertGreaterEqual(sleeps[0], 5.0)
+                self.assertLessEqual(sleeps[0], 15.0)
+                self.assertEqual(result["verdict"], "approve")
+                self.assertEqual(result["conclusion"], "success")
+                self.assertEqual(result["model"], self.PRIMARY)
+                self.assertEqual(
+                    [a["attempt"] for a in result["model_attempts"]], [1, 2]
+                )
+                self.assertFalse(result["model_attempts"][0]["ok"])
+                self.assertTrue(result["model_attempts"][1]["ok"])
+                self.assertEqual(
+                    [a["duration_ms"] for a in result["model_attempts"]],
+                    [1000, 1000],
+                )
+                self.assertEqual(result["prompt_chars"], len(prompts[0]))
+                self.assertIn(
+                    f"prompt_chars: {len(prompts[0])}", gh.check_runs[0]["summary"]
+                )
+                self.assertIn("attempt=1", gh.check_runs[0]["summary"])
+                self.assertIn("attempt=2", gh.check_runs[0]["summary"])
+
+    def test_all_504_unavailable_and_no_third_model(self) -> None:
+        gh = FakeGH()
+        clock = FakeClock()
+        calls: list[str] = []
+        sleeps: list[float] = []
+
+        def dead_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            clock.advance(1.0)
+            raise meta_review.NvidiaHTTPError(504, "gateway timeout")
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=dead_llm,
+            fallback_models=["fb-one", "fb-two"],
+            max_attempts=2,
+            clock=clock,
+            sleep=self._advancing_sleeper(clock, sleeps),
+            retry_backoff_seconds=lambda: 7.0,
+        )
+
+        # max_attempts режет distinct-цепочку: третьей модели нет даже с повторами.
+        self.assertEqual(calls, [self.PRIMARY, self.PRIMARY, "fb-one", "fb-one"])
+        self.assertNotIn("fb-two", calls)
+        self.assertEqual(result["model_chain"], [self.PRIMARY, "fb-one"])
+        self.assertEqual(sleeps, [7.0, 7.0])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("all models failed", result["reasons"][0])
+        self.assertEqual(
+            [(a["model"], a["attempt"], a["error_status"], a["error_kind"])
+             for a in result["model_attempts"]],
+            [
+                (self.PRIMARY, 1, 504, "http_5xx"),
+                (self.PRIMARY, 2, 504, "http_5xx"),
+                ("fb-one", 1, 504, "http_5xx"),
+                ("fb-one", 2, 504, "http_5xx"),
+            ],
+        )
+
+    def test_4xx_not_retried_same_model(self) -> None:
+        for status in (400, 401, 404):
+            with self.subTest(status=status):
+                gh = FakeGH()
+                calls: list[str] = []
+                sleeps: list[float] = []
+
+                def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+                    calls.append(model)
+                    if model == self.PRIMARY:
+                        raise meta_review.NvidiaHTTPError(status, "client error")
+                    return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+                result = meta_review.review_pull(
+                    gh,
+                    repo=REPO,
+                    pr_number=7,
+                    review_api_key="secret",
+                    model=self.PRIMARY,
+                    llm=llm,
+                    sleep=sleeps.append,
+                    retry_backoff_seconds=lambda: 7.0,
+                )
+
+                # Без слепого повтора той же модели и без sleep; переход к
+                # следующей модели прежний.
+                self.assertEqual(calls, [self.PRIMARY, self.FALLBACK])
+                self.assertEqual(sleeps, [])
+                self.assertEqual(result["verdict"], "approve")
+                self.assertEqual(result["model_attempts"][0]["attempt"], 1)
+                self.assertEqual(result["model_attempts"][0]["error_status"], status)
+                self.assertEqual(result["model_attempts"][0]["error_kind"], "http_4xx")
+
+    def test_budget_exhaustion_blocks_retry_and_never_approves(self) -> None:
+        # Первый 504 съел 30с из бюджета 100с: остаток 70с, backoff 15с
+        # оставил бы 55с < 60с минимума — повтора (который дал бы approve)
+        # не делаем, итог unavailable/failure.
+        gh = FakeGH()
+        clock = FakeClock()
+        calls: list[str] = []
+        sleeps: list[float] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            clock.advance(30)
+            if len(calls) == 1:
+                raise meta_review.NvidiaHTTPError(504, "gateway timeout")
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=llm,
+            budget_seconds=100,
+            clock=clock,
+            sleep=sleeps.append,
+            retry_backoff_seconds=lambda: 15.0,
+        )
+
+        self.assertEqual(calls, [self.PRIMARY])
+        self.assertEqual(sleeps, [])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("budget exhausted", result["reasons"][0])
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertEqual(len(result["model_attempts"]), 1)
+
+    def test_summary_attempts_without_secrets_or_prompt(self) -> None:
+        gh = FakeGH()
+        clock = FakeClock()
+        api_key = "sk-TESTSECRET-12345"
+        prompts: list[str] = []
+
+        def dead_llm(api_key_arg: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            raise meta_review.ReviewError(
+                f"NVIDIA API 504: Bearer {api_key_arg} "
+                "PROMPT-SECRET-MARKER answer-secret-marker"
+            )
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key=api_key,
+            model=self.PRIMARY,
+            llm=dead_llm,
+            clock=clock,
+            sleep=lambda seconds: clock.advance(seconds),
+            retry_backoff_seconds=lambda: 7.0,
+        )
+
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        summary = gh.check_runs[0]["summary"]
+        self.assertIn(f"prompt_chars: {len(prompts[0])}", summary)
+        self.assertIn("model_attempts:", summary)
+        self.assertIn("error_status=504", summary)
+        self.assertIn("error_kind=http_5xx", summary)
+        self.assertIn("attempt=1", summary)
+        self.assertIn("attempt=2", summary)
+        for leaked in (api_key, "PROMPT-SECRET-MARKER", "answer-secret-marker", "Bearer"):
+            self.assertNotIn(leaked, summary)
+            self.assertNotIn(leaked, json.dumps(result["model_attempts"]))
+            self.assertNotIn(leaked, " ".join(result["reasons"]))
+        # Содержимое prompt'а (diff/текст урока) в summary не попадает.
+        # (Lesson id в заголовке summary — штатный subject, не prompt.)
+        self.assertNotIn("+rule", summary)
+        self.assertNotIn("агент забыл проверять base path", summary)
+
+    def test_truncated_diff_retry_approve_still_rejected(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/run.py", "tests/test_publish.py"],
+            diff="+" * (meta_review.MAX_DIFF_CHARS + 5_000),
+        )
+        clock = FakeClock()
+        calls: list[str] = []
+        sleeps: list[float] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            clock.advance(1.0)
+            if len(calls) == 1:
+                raise meta_review.NvidiaHTTPError(503, "unavailable")
+            return json.dumps({"verdict": "approve", "reasons": ["выглядит безопасно"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=llm,
+            clock=clock,
+            sleep=self._advancing_sleeper(clock, sleeps),
+            retry_backoff_seconds=lambda: 7.0,
+        )
+
+        self.assertEqual(calls, [self.PRIMARY, self.PRIMARY])
+        self.assertEqual(sleeps, [7.0])
+        self.assertIs(result["diff_truncated"], True)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("diff truncated", result["reasons"][0])
+        self.assertIn("diff_truncated: true", gh.check_runs[0]["summary"])
 
 
 MANUAL_REPO = "free-autonomy-harness/fah-shell"
