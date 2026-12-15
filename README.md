@@ -135,7 +135,7 @@ Fail-closed: нет `REVIEW_API_KEY` → failure («reviewer unavailable»);
 цепочки → failure (не approve); любой сбой → failure с причиной; fallback-шаг
 в workflow ставит failure, если скрипт не успел опубликовать check run.
 
-Усечение diff — fail-closed контракт (`prepare_diff`, `MAX_DIFF_CHARS=120_000`
+Усечение diff — fail-closed контракт (`prepare_diff`, `MAX_DIFF_CHARS=200_000`
 не ослабляется): при превышении лимита подготовленный diff начинается с
 заголовка «... (diff обрезан / diff truncated: ...)» ДО содержимого и
 заканчивается прежним маркером «... (diff обрезан)», а `diff_truncated: bool`
