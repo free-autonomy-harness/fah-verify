@@ -259,10 +259,10 @@ class VerdictParseTest(unittest.TestCase):
 
 
 class DiffBudgetTest(unittest.TestCase):
-    """Регрессия: полный 84k diff следующего PR не должен обрезаться."""
+    """Регрессия: типичный большой PR (fah-console#21, 147k) не обрезается; граница MAX_DIFF_CHARS+1 по-прежнему усекается."""
 
     def test_diff_budget_covers_84k_and_truncates_beyond(self) -> None:
-        self.assertEqual(meta_review.MAX_DIFF_CHARS, 120_000)
+        self.assertEqual(meta_review.MAX_DIFF_CHARS, 200_000)
         full_84k = "+" * 84_000
         prompt = meta_review.build_prompt(
             "{{DIFF}}", lesson={}, diff=full_84k, title="t", body="b"
@@ -274,6 +274,12 @@ class DiffBudgetTest(unittest.TestCase):
         )
         self.assertNotIn(too_big, prompt)
         self.assertIn("diff обрезан", prompt)
+
+    def test_diff_budget_covers_console_21_147k(self) -> None:
+        # fah-console#21: реальный diff 147 324 симв. отвергался при лимите 120k.
+        text, truncated = meta_review.prepare_diff("+" * 147_324)
+        self.assertIs(truncated, False)
+        self.assertEqual(len(text), 147_324)
 
 
 class PrepareDiffTest(unittest.TestCase):

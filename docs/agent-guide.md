@@ -87,7 +87,7 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   failure.
 - Fail-closed: нет `REVIEW_API_KEY` → failure; непарсимый ответ всех моделей
   цепочки → failure; недоступность всех моделей цепочки → failure (не approve).
-- Усечение diff (`prepare_diff`, лимит `MAX_DIFF_CHARS=120_000`): заголовок
+- Усечение diff (`prepare_diff`, лимит `MAX_DIFF_CHARS=200_000`): заголовок
   «... (diff обрезан / diff truncated: ...)» до diff + прежний маркер в конце;
   `diff_truncated` — в result JSON и summary check run. Все четыре промпта
   получают полный манифест файлов; при усечении approve запрещён (reject

@@ -94,7 +94,11 @@ MODE_MANUAL_CHANNEL = "manual-channel"
 # allow-list'а (path-alias bypass).
 ALLOWED_FILES = frozenset({"scripts/prompt.md", "memory/playbook.md"})
 
-MAX_DIFF_CHARS = 120_000
+# 200k: типичный большой rename-PR укладывается с запасом (fah-console#21 —
+# 147 324 симв. diff отвергался при 120k); ≈50–60k токенов безопасно для
+# контекста модели. Лимит не ослабляет fail-closed усечение: diff больше
+# MAX_DIFF_CHARS по-прежнему режется, а approve при усечении запрещён.
+MAX_DIFF_CHARS = 200_000
 # Усечение сигнализируется заголовком ДО diff-контента (модель видит это
 # первой строкой блока, а не только в хвосте) и прежним маркером в конце.
 DIFF_TRUNCATED_HEADER = (
