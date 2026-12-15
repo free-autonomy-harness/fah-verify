@@ -22,12 +22,12 @@ on:
         required: true
         type: string
       target_repo:
-        description: owner/harness-core (или просто harness-core)
+        description: owner/fah-core (или просто fah-core)
         required: true
         type: string
       # Needed only for mode=patch; verified by the Validate patch inputs step.
       work_repo:
-        description: owner/harness-work (или просто harness-work); patch only
+        description: owner/fah-work (или просто fah-work); patch only
         required: false
         type: string
       run_id:

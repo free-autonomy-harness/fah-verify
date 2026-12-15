@@ -26,7 +26,7 @@ import meta_review  # noqa: E402
 
 HEAD_SHA = "a" * 40
 BASE_SHA = "b" * 40
-REPO = "free-autonomy-harness/harness-work"
+REPO = "free-autonomy-harness/fah-work"
 
 SNAPSHOT = {
     "version": "test",
@@ -181,7 +181,7 @@ class GitHubCommentTest(unittest.TestCase):
         url = str(captured["url"])
         self.assertEqual(
             url,
-            "https://api.github.com/repos/free-autonomy-harness/harness-work/issues/7/comments",
+            "https://api.github.com/repos/free-autonomy-harness/fah-work/issues/7/comments",
         )
         self.assertNotIn("/reviews", url)
         self.assertEqual(captured["method"], "POST")
@@ -1325,7 +1325,7 @@ class MainTest(unittest.TestCase):
         self.assertIn("channel_id", data["reasons"][0])
 
 
-KERNEL_REPO = "free-autonomy-harness/harness-core"
+KERNEL_REPO = "free-autonomy-harness/fah-core"
 
 
 def make_kernel_pr(**overrides: object) -> dict:
@@ -1335,7 +1335,7 @@ def make_kernel_pr(**overrides: object) -> dict:
         "merged": False,
         "title": "fix(publish): kernel patch",
         "body": (
-            "Closes https://github.com/free-autonomy-harness/harness-core/issues/42\n\n"
+            "Closes https://github.com/free-autonomy-harness/fah-core/issues/42\n\n"
             "- Target: `core`\n"
         ),
         "labels": [],
@@ -1355,7 +1355,7 @@ def make_kernel_pr(**overrides: object) -> dict:
 
 
 class KernelModeTest(unittest.TestCase):
-    """Kernel PR (harness-core, ветка harness/issue-*): multi-file, без урока."""
+    """Kernel PR (fah-core, ветка harness/issue-*): multi-file, без урока."""
 
     def _llm(self, verdict: str, reason: str = "ок"):
         calls: list[dict] = []
@@ -1739,7 +1739,7 @@ class DiffTruncationFlowTest(unittest.TestCase):
 
 
 MANUAL_REPO = "free-autonomy-harness/fah-shell"
-MANUAL_ISSUE_REPO = "free-autonomy-harness/harness-core"
+MANUAL_ISSUE_REPO = "free-autonomy-harness/fah-core"
 
 
 def make_manual_pr(**overrides: object) -> dict:

@@ -3,7 +3,7 @@
 (system prompt или rules/playbook), и объяснить решение проверяемо.
 
 Контекст: diff сгенерирован мета-редактором на основе урока из versioned
-snapshot `memory/published.json` репозитория harness-work. PR несёт label
+snapshot `memory/published.json` репозитория fah-work. PR несёт label
 `harness:meta-edit` и ссылается на урок в теле PR. Ты — вторая пара глаз,
 недоступная ворку: твоя ошибка = деградация базового харнеса у всех прогонов.
 

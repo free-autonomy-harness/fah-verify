@@ -4,8 +4,8 @@ name: verify / meta-review
 #
 # Репозиторий fah-verify недоступен ворку агента: ревьюер читает diff PR
 # и публикует check run `meta-review` на head SHA. Существующие режимы выбираются
-# по самому PR: meta-edit (label `harness:meta-edit`, harness-work, урок из
-# published.json) и kernel (ветка `harness/issue-*`, harness-core, diff против
+# по самому PR: meta-edit (label `harness:meta-edit`, fah-work, урок из
+# published.json) и kernel (ветка `harness/issue-*`, fah-core, diff против
 # задачи из issue, immune-пути manage-settings/ и verify/ запрещены — merge
 # выполняет `manage / kernel-merge`). Manual-channel включается только явным
 # payload mode=manual-channel и требует channel_id + exact head SHA.
@@ -31,10 +31,10 @@ on:
   workflow_dispatch:
     inputs:
       repo:
-        description: "owner/name репозитория с PR (например free-autonomy-harness/harness-work)"
+        description: "owner/name репозитория с PR (например free-autonomy-harness/fah-work)"
         required: false
         type: string
-        default: "free-autonomy-harness/harness-work"
+        default: "free-autonomy-harness/fah-work"
       pr:
         description: "номер PR мета-редактора"
         required: true
@@ -169,7 +169,7 @@ jobs:
               ;;
           esac
           if [ -z "$repo" ]; then
-            repo="free-autonomy-harness/harness-work"
+            repo="free-autonomy-harness/fah-work"
           fi
           case "$repo" in
             */*) ;;

@@ -103,8 +103,16 @@ class VerifyImmunityTest(unittest.TestCase):
         # агентом меняла бы и проверяющего.
         for src in (ROOT / "scripts").glob("*.py"):
             text = src.read_text(encoding="utf-8")
-            for needle in ("harness-core", "harness-work", "free-autonomy-harness/core",
-                           "free-autonomy-harness/work", "../core", "../work"):
+            for needle in (
+                "harness-core",
+                "harness-work",
+                "fah-core",
+                "fah-work",
+                "free-autonomy-harness/core",
+                "free-autonomy-harness/work",
+                "../core",
+                "../work",
+            ):
                 self.assertNotIn(needle, text, f"{src.name}: зависимость от {needle}")
 
     def test_checks_yml_lists_checks(self) -> None:

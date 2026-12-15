@@ -85,6 +85,20 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             self.assertNotIn("${{ inputs.", run)
             self.assertNotIn("${{ github.event.inputs.", run)
 
+    def test_default_repo_uses_fah_work_after_rename(self) -> None:
+        doc = _workflow()
+        triggers = doc.get("on", doc.get(True))
+        repo_input = triggers["workflow_dispatch"]["inputs"]["repo"]
+        self.assertEqual(
+            repo_input["default"],
+            "free-autonomy-harness/fah-work",
+        )
+        resolve = _step(doc, "Resolve PR coordinates")
+        self.assertIn(
+            'repo="free-autonomy-harness/fah-work"',
+            resolve["run"],
+        )
+
     def test_manual_channel_requires_exact_sha_and_strict_channel(self) -> None:
         doc = _workflow()
         resolve = _step(doc, "Resolve PR coordinates")
