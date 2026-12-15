@@ -44,7 +44,9 @@ import base64
 import inspect
 import json
 import os
+import random
 import re
+import socket
 import sys
 import time
 import urllib.error
@@ -83,6 +85,13 @@ DEFAULT_MAX_ATTEMPTS = 2
 PUBLISH_RESERVE_SECONDS = 60
 PUBLISH_RESERVE = PUBLISH_RESERVE_SECONDS
 MIN_REMAINING_SECONDS = 60
+# Один повтор ТОЙ ЖЕ модели при HTTP 5xx/read timeout: jitter-backoff
+# 5–15 с в пределах общего бюджета. Повтор не расширяет цепочку моделей:
+# distinct-моделей по-прежнему не больше max_attempts (default 2), третья
+# модель случайно не появляется.
+RETRY_BACKOFF_MIN_SECONDS = 5.0
+RETRY_BACKOFF_MAX_SECONDS = 15.0
+MAX_RETRY_PER_MODEL = 1
 CHECK_RUN_NAME = "meta-review"
 PR_LABEL = "harness:meta-edit"
 MODE_AUTO = "auto"
@@ -144,6 +153,19 @@ _IMMUNE_PATH_PREFIXES = ("manage-settings/", "verify/")
 
 class ReviewError(RuntimeError):
     """Ошибка ревьюера: вердикт fail-closed (failure)."""
+
+
+class NvidiaHTTPError(ReviewError):
+    """HTTP-ошибка NVIDIA-маршрута с машиночитаемым status.
+
+    Тело upstream-ошибки остаётся только в сообщении исключения (для логов
+    вызывающего кода); в публикуемую диагностику (model_attempts/summary)
+    попадает лишь status/kind — без содержимого ответов и без секретов.
+    """
+
+    def __init__(self, status: int, body: str = "") -> None:
+        self.status = int(status)
+        super().__init__(f"NVIDIA API {self.status}: {str(body)[:300]}")
 
 
 class GitHubError(RuntimeError):
@@ -690,6 +712,88 @@ def build_manual_channel_prompt(
     )
 
 
+_NVIDIA_STATUS_RE = re.compile(r"NVIDIA API\s+(\d{3})\b")
+_HTTP_STATUS_RE = re.compile(
+    r"\b(?:HTTP|status(?:\s+code)?)\b[^\d]{0,16}?(\d{3})\b", re.IGNORECASE
+)
+
+
+def _llm_error_diagnostic(
+    exc: BaseException, _depth: int = 0
+) -> tuple[int | None, str, bool]:
+    """Классифицировать ошибку вызова модели: (status, kind, retryable).
+
+    Retryable (один повтор ТОЙ ЖЕ модели) — только transient-шум upstream:
+    HTTP 5xx и read timeout. 4xx, парсинг вердикта и прочие ошибки слепо
+    не ретраятся (для них работает прежний переход к следующей модели).
+
+    Статус достаётся из ``.status``/``.code`` (NvidiaHTTPError, HTTPError,
+    фейки в тестах) либо из сообщения вида ``NVIDIA API 504: …`` /
+    ``HTTP 503``. Timeout — из типа исключения (TimeoutError/socket.timeout,
+    в т.ч. ``URLError.reason``) или из подстрок timed out/read timeout.
+    """
+    status: int | None = None
+    for attr in ("status", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+            status = value
+            break
+    reason = getattr(exc, "reason", None)
+    if (
+        status is None
+        and _depth < 3
+        and isinstance(reason, BaseException)
+        and reason is not exc
+    ):
+        nested_status, _nested_kind, _nested_retry = _llm_error_diagnostic(
+            reason, _depth + 1
+        )
+        if nested_status is not None:
+            status = nested_status
+    if status is None:
+        text = str(exc)
+        match = _NVIDIA_STATUS_RE.search(text) or _HTTP_STATUS_RE.search(text)
+        if match is None:
+            lowered = text.lower()
+            if any(
+                hint in lowered
+                for hint in ("http", "nvidia", "gateway", "upstream", "status")
+            ):
+                generic = re.search(r"\b([45]\d\d)\b", text)
+                if generic:
+                    match = generic
+        if match is not None:
+            try:
+                parsed_status = int(match.group(1))
+            except (TypeError, ValueError):
+                parsed_status = None
+            # Текстовые числа вне 4xx/5xx (напр. «timeout after 600») —
+            # не HTTP-статус: не перекрываем ими timeout-диагностику ниже.
+            if parsed_status is not None and 400 <= parsed_status <= 599:
+                status = parsed_status
+    if status is not None:
+        if 500 <= status <= 599:
+            return status, "http_5xx", True
+        if 400 <= status <= 499:
+            return status, "http_4xx", False
+        return status, "http_status", False
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return None, "timeout", True
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return None, "timeout", True
+    combined = f"{exc} {reason or ''}".lower()
+    if "timed out" in combined or "read timeout" in combined or "timeout" in combined:
+        return None, "timeout", True
+    return None, "error", False
+
+
+def _sanitized_error(exc: BaseException, status: int | None, kind: str) -> str:
+    """Диагностика ошибки без тела ответа/prompt/секретов: только тип+код."""
+    if status is not None:
+        return f"{type(exc).__name__} status={status} kind={kind}"
+    return f"{type(exc).__name__} kind={kind}"
+
+
 def call_nvidia(
     api_key: str,
     *,
@@ -728,8 +832,14 @@ def call_nvidia(
             data = json.loads(resp.read())
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")
-        raise ReviewError(f"NVIDIA API {exc.code}: {body[:300]}") from exc
+        raise NvidiaHTTPError(exc.code, body) from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise ReviewError(f"NVIDIA API unavailable: timed out: {exc}") from exc
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise ReviewError(
+                f"NVIDIA API unavailable: timed out: {exc.reason}"
+            ) from exc
         raise ReviewError(f"NVIDIA API unavailable: {exc.reason}") from exc
     except json.JSONDecodeError as exc:
         raise ReviewError(f"NVIDIA API returned invalid JSON: {exc}") from exc
@@ -1082,6 +1192,45 @@ def format_comment(
     return "\n".join(lines)
 
 
+def _format_attempts_summary(result: dict[str, Any]) -> str:
+    """Диагностика попыток для check-run summary — без prompt/ответов/секретов.
+
+    В summary попадают только структурные поля попытки: модель, номер
+    попытки этой модели, ok, длительность и код/вид ошибки. Сырой текст
+    ошибки намеренно не публикуется.
+    """
+    attempts = result.get("model_attempts")
+    if not isinstance(attempts, list) or not attempts:
+        return "- (none)"
+    lines: list[str] = []
+    for entry in attempts:
+        if not isinstance(entry, dict):
+            continue
+        model = re.sub(r"\s+", "_", str(entry.get("model") or "unknown"))[:128]
+        try:
+            attempt_no = int(entry.get("attempt") or 1)
+        except (TypeError, ValueError):
+            attempt_no = 1
+        try:
+            duration_ms = int(entry.get("duration_ms") or 0)
+        except (TypeError, ValueError):
+            duration_ms = 0
+        parts = [
+            f"model={model}",
+            f"attempt={attempt_no}",
+            f"ok={str(bool(entry.get('ok'))).lower()}",
+            f"duration_ms={duration_ms}",
+        ]
+        status = entry.get("error_status")
+        if isinstance(status, int) and not isinstance(status, bool):
+            parts.append(f"error_status={status}")
+        kind = entry.get("error_kind")
+        if isinstance(kind, str) and kind and "\n" not in kind and "\r" not in kind:
+            parts.append(f"error_kind={kind[:64]}")
+        lines.append("- " + " ".join(parts))
+    return "\n".join(lines) or "- (none)"
+
+
 def _publish(
     gh: GitHub,
     *,
@@ -1135,6 +1284,8 @@ def _publish(
             f"{context_kind}: `{subject or 'unknown'}`\n\n"
             f"Verdict: `{verdict}`\n\n"
             f"diff_truncated: {str(bool(result.get('diff_truncated'))).lower()}\n\n"
+            f"prompt_chars: {result.get('prompt_chars') if isinstance(result.get('prompt_chars'), int) else 0}\n\n"
+            f"model_attempts:\n{_format_attempts_summary(result)}\n\n"
             f"{summary}"
         ),
         details_url=run_url,
@@ -1164,6 +1315,8 @@ def review_pull(
     max_attempts: int | None = None,
     publish_reserve_seconds: int | None = None,
     clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+    retry_backoff_seconds: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Провести ревью PR и опубликовать вердикт (check run + комментарий).
 
@@ -1178,10 +1331,40 @@ def review_pull(
     непарсимом ответе; распарсенный verdict финален. Незаданные параметры
     берутся из env (см. ``review_config_from_env``). ``clock`` — монотонные
     часы (инжектируется тестами; по умолчанию ``time.monotonic``).
+
+    Transient 5xx/read timeout на модели: ровно один повтор ТОЙ ЖЕ модели
+    после jitter-backoff 5–15 с (``retry_backoff_seconds``/``sleep``
+    инжектятся тестами), и только если после backoff в бюджете остаётся
+    минимум на попытку и публикацию. 4xx и непарсимый вердикт того же
+    слепого повтора не получают. Повтор не расширяет distinct-цепочку:
+    моделей по-прежнему не больше ``max_attempts``, третья не появляется.
     """
     if clock is not None and not callable(clock):
         raise ReviewError(f"invalid review clock {clock!r}: expected a callable")
+    if sleep is not None and not callable(sleep):
+        raise ReviewError(f"invalid review sleep {sleep!r}: expected a callable")
+    if retry_backoff_seconds is not None and not callable(retry_backoff_seconds):
+        raise ReviewError(
+            f"invalid review retry backoff {retry_backoff_seconds!r}: "
+            "expected a callable"
+        )
     clock_fn: Callable[[], float] = clock if clock is not None else time.monotonic
+    sleep_fn: Callable[[float], None] = sleep if sleep is not None else time.sleep
+
+    def _retry_backoff() -> float:
+        if retry_backoff_seconds is not None:
+            raw = float(retry_backoff_seconds())
+        else:
+            raw = random.uniform(
+                RETRY_BACKOFF_MIN_SECONDS, RETRY_BACKOFF_MAX_SECONDS
+            )
+        # Jitter всегда в заданном коридоре, даже если инжекция вернула край.
+        if raw != raw or raw in (float("inf"), float("-inf")):
+            raw = RETRY_BACKOFF_MIN_SECONDS
+        return min(
+            RETRY_BACKOFF_MAX_SECONDS,
+            max(RETRY_BACKOFF_MIN_SECONDS, raw),
+        )
     review_started = float(clock_fn())
     result: dict[str, Any] = {
         "repo": repo,
@@ -1204,6 +1387,7 @@ def review_pull(
         "model_chain": [],
         "budget_seconds": None,
         "model_attempts": [],
+        "prompt_chars": 0,
     }
 
     # Единственный шаг, который может поднять наружу: PR недоступен целиком.
@@ -1482,6 +1666,8 @@ def review_pull(
                 diff_truncated=is_truncated,
             )
 
+        # Только длина prompt'а — содержимое в диагностику не попадает.
+        result["prompt_chars"] = len(prompt)
         if not review_api_key.strip():
             result["verdict"] = "unavailable"
             result["reasons"] = ["reviewer unavailable: REVIEW_API_KEY is not set"]
@@ -1522,111 +1708,176 @@ def review_pull(
                 def _duration_ms(started_at: float) -> int:
                     return max(0, int(round((float(clock_fn()) - started_at) * 1000)))
 
-                for attempt_model in models:
-                    remaining = cfg.budget_seconds - (
+                last_detail = "no attempt made"
+
+                def _remaining_seconds() -> float:
+                    return cfg.budget_seconds - (
                         float(clock_fn()) - review_started
                     )
-                    if remaining < MIN_REMAINING_SECONDS:
-                        # Остатка не хватит даже на минимальную попытку и
-                        # публикацию — цепочку останавливаем без вызова.
-                        budget_exhausted = True
+
+                for attempt_model in models:
+                    if verdict_found or budget_exhausted:
                         break
-                    attempt_timeout = min(
-                        cfg.llm_timeout,
-                        int(remaining - cfg.publish_reserve_seconds),
-                    )
-                    if attempt_timeout <= 0:
-                        budget_exhausted = True
-                        break
-                    attempt_started = float(clock_fn())
-                    try:
-                        if accepts_timeout:
-                            answer = llm(
-                                review_api_key,
-                                prompt=prompt,
-                                model=attempt_model,
-                                timeout=attempt_timeout,
+                    # model_attempt=1 — основной вызов; =2 — единственный
+                    # повтор ТОЙ ЖЕ модели при transient 5xx/read timeout.
+                    # Distinct-модели ограничены срезом models[:max_attempts]
+                    # выше: повтор не даёт появиться третьей модели.
+                    for model_attempt in range(1, MAX_RETRY_PER_MODEL + 2):
+                        remaining = _remaining_seconds()
+                        if remaining < MIN_REMAINING_SECONDS:
+                            # Остатка не хватит даже на минимальную попытку и
+                            # публикацию — цепочку останавливаем без вызова.
+                            budget_exhausted = True
+                            break
+                        attempt_timeout = min(
+                            cfg.llm_timeout,
+                            int(remaining - cfg.publish_reserve_seconds),
+                        )
+                        if attempt_timeout <= 0:
+                            budget_exhausted = True
+                            break
+                        attempt_started = float(clock_fn())
+                        try:
+                            if accepts_timeout:
+                                answer = llm(
+                                    review_api_key,
+                                    prompt=prompt,
+                                    model=attempt_model,
+                                    timeout=attempt_timeout,
+                                )
+                            else:
+                                answer = llm(
+                                    review_api_key,
+                                    prompt=prompt,
+                                    model=attempt_model,
+                                )
+                        except Exception as exc:  # noqa: BLE001 — недоступность модели
+                            # Read timeout / HTTP / пустой ответ reasoning-модели
+                            # и прочие сбои вызова — недоступность МОДЕЛИ, а не
+                            # вердикт. Только 5xx/read timeout получают один
+                            # повтор той же модели (с backoff в бюджете);
+                            # 4xx и прочие — сразу переход к следующей модели.
+                            status, kind, retryable = _llm_error_diagnostic(exc)
+                            sanitized = _sanitized_error(exc, status, kind)
+                            last_exc = exc
+                            last_detail = sanitized
+                            attempts.append(
+                                {
+                                    "model": attempt_model,
+                                    "attempt": model_attempt,
+                                    "ok": False,
+                                    "duration_ms": _duration_ms(attempt_started),
+                                    "error": sanitized,
+                                    "error_status": status,
+                                    "error_kind": kind,
+                                }
                             )
+                            print(
+                                f"meta_review: model {attempt_model} "
+                                f"attempt={model_attempt} unavailable: {sanitized}",
+                                file=sys.stderr,
+                            )
+                            if retryable and model_attempt == 1:
+                                remaining_now = _remaining_seconds()
+                                if remaining_now < MIN_REMAINING_SECONDS:
+                                    budget_exhausted = True
+                                    break
+                                try:
+                                    backoff = _retry_backoff()
+                                except Exception as backoff_exc:  # noqa: BLE001
+                                    b_status, b_kind, _b_retry = (
+                                        _llm_error_diagnostic(backoff_exc)
+                                    )
+                                    last_exc = backoff_exc
+                                    last_detail = _sanitized_error(
+                                        backoff_exc, b_status, b_kind
+                                    )
+                                    break
+                                projected = remaining_now - backoff
+                                if (
+                                    projected < MIN_REMAINING_SECONDS
+                                    or projected - cfg.publish_reserve_seconds < 1
+                                ):
+                                    budget_exhausted = True
+                                    break
+                                try:
+                                    sleep_fn(backoff)
+                                except Exception as sleep_exc:  # noqa: BLE001
+                                    # Сбой самого backoff — fail-closed:
+                                    # повтор не делаем, идём к следующей модели.
+                                    s_status, s_kind, _s_retry = (
+                                        _llm_error_diagnostic(sleep_exc)
+                                    )
+                                    last_exc = sleep_exc
+                                    last_detail = _sanitized_error(
+                                        sleep_exc, s_status, s_kind
+                                    )
+                                    break
+                                continue
+                            break
+                        # Ответ получен, но ещё не разобран: непарсимый ответ —
+                        # тоже недоступность модели, пробуем следующую.
+                        # Слепого повтора той же модели при парсинге нет.
+                        # Распарсенный verdict финален: его не переспрашиваем у
+                        # другой модели, иначе reject одной можно было бы обойти
+                        # approve'ом другой — это снизило бы fail-closed.
+                        try:
+                            verdict, reasons = parse_verdict(answer)
+                        except ReviewError as exc:
+                            sanitized = _sanitized_error(exc, None, "parse_error")
+                            last_exc = exc
+                            last_detail = sanitized
+                            attempts.append(
+                                {
+                                    "model": attempt_model,
+                                    "attempt": model_attempt,
+                                    "ok": False,
+                                    "duration_ms": _duration_ms(attempt_started),
+                                    "error": sanitized,
+                                    "error_status": None,
+                                    "error_kind": "parse_error",
+                                }
+                            )
+                            print(
+                                f"meta_review: model {attempt_model} "
+                                f"attempt={model_attempt} returned an "
+                                f"unparsable answer: {sanitized}",
+                                file=sys.stderr,
+                            )
+                            break
+                        result["model"] = attempt_model
+                        if diff_truncated and verdict == "approve":
+                            # Fail-closed контракт усечения: approve запрещён, даже
+                            # если модель его всё равно выдала (prompt-инжекция в
+                            # diff или ошибка модели не должны открывать
+                            # непоказанный хвост). Распарсенный вердикт финален:
+                            # другую модель не переспрашиваем.
+                            result["verdict"] = "reject"
+                            result["conclusion"] = "failure"
+                            result["reasons"] = [
+                                "diff truncated: approve запрещён при усечённом diff"
+                            ]
                         else:
-                            answer = llm(
-                                review_api_key, prompt=prompt, model=attempt_model
+                            result["verdict"] = verdict
+                            result["reasons"] = reasons
+                            result["conclusion"] = (
+                                "success" if verdict == "approve" else "failure"
                             )
-                    except Exception as exc:  # noqa: BLE001 — недоступность модели
-                        # Сюда попадают read timeout, сетевые/HTTP-ошибки, пустой
-                        # ответ reasoning-модели (ReviewError) и прочие сбои вызова.
-                        # Это недоступность МОДЕЛИ, а не вердикт: пробуем следующую.
-                        last_exc = exc
                         attempts.append(
                             {
                                 "model": attempt_model,
-                                "ok": False,
+                                "attempt": model_attempt,
+                                "ok": True,
                                 "duration_ms": _duration_ms(attempt_started),
-                                "error": f"{type(exc).__name__}: {str(exc)[:200]}",
                             }
                         )
-                        print(
-                            f"meta_review: model {attempt_model} unavailable: "
-                            f"{type(exc).__name__}: {exc}",
-                            file=sys.stderr,
-                        )
-                        continue
-                    # Ответ получен, но ещё не разобран: непарсимый ответ —
-                    # тоже недоступность модели, пробуем следующую.
-                    # Распарсенный verdict финален: его не переспрашиваем у
-                    # другой модели, иначе reject одной можно было бы обойти
-                    # approve'ом другой — это снизило бы fail-closed.
-                    try:
-                        verdict, reasons = parse_verdict(answer)
-                    except ReviewError as exc:
-                        last_exc = exc
-                        attempts.append(
-                            {
-                                "model": attempt_model,
-                                "ok": False,
-                                "duration_ms": _duration_ms(attempt_started),
-                                "error": f"{type(exc).__name__}: {str(exc)[:200]}",
-                            }
-                        )
-                        print(
-                            f"meta_review: model {attempt_model} returned an "
-                            f"unparsable answer: {type(exc).__name__}: {exc}",
-                            file=sys.stderr,
-                        )
-                        continue
-                    result["model"] = attempt_model
-                    if diff_truncated and verdict == "approve":
-                        # Fail-closed контракт усечения: approve запрещён, даже
-                        # если модель его всё равно выдала (prompt-инжекция в
-                        # diff или ошибка модели не должны открывать
-                        # непоказанный хвост). Распарсенный вердикт финален:
-                        # другую модель не переспрашиваем.
-                        result["verdict"] = "reject"
-                        result["conclusion"] = "failure"
-                        result["reasons"] = [
-                            "diff truncated: approve запрещён при усечённом diff"
-                        ]
-                    else:
-                        result["verdict"] = verdict
-                        result["reasons"] = reasons
-                        result["conclusion"] = (
-                            "success" if verdict == "approve" else "failure"
-                        )
-                    attempts.append(
-                        {
-                            "model": attempt_model,
-                            "ok": True,
-                            "duration_ms": _duration_ms(attempt_started),
-                        }
-                    )
-                    verdict_found = True
-                    break
+                        verdict_found = True
+                        break
                 if not verdict_found:
                     # Ни одна модель не дала вердикта — fail-closed: failure.
-                    detail = (
-                        f"{type(last_exc).__name__}: {str(last_exc)[:300]}"
-                        if last_exc is not None
-                        else "no attempt made"
-                    )
+                    # last_detail — только тип/статус/вид ошибки, без тела
+                    # ответа, prompt и секретов.
+                    detail = last_detail if last_exc is not None else "no attempt made"
                     result["verdict"] = "unavailable"
                     result["conclusion"] = "failure"
                     result["unavailable"] = True
@@ -1634,7 +1885,7 @@ def review_pull(
                         result["reasons"] = [
                             "reviewer unavailable: review budget exhausted "
                             f"(budget {cfg.budget_seconds}s, attempted "
-                            f"{len(attempts)} of {len(models)} models: "
+                            f"{len(attempts)} attempts across {len(models)} models: "
                             + ", ".join(models)
                             + f"); last error: {detail}"
                         ]
@@ -1697,6 +1948,8 @@ def post_failure_check(
         "diff_truncated": bool(diff_truncated),
         "check_posted": False,
         "comment_posted": False,
+        "model_attempts": [],
+        "prompt_chars": 0,
     }
     if pr_number:
         body = format_comment(
@@ -1719,7 +1972,10 @@ def post_failure_check(
         conclusion="failure",
         title="meta-review: reviewer unavailable",
         summary=(
-            f"diff_truncated: {str(bool(diff_truncated)).lower()}\n\n{reason}"
+            f"diff_truncated: {str(bool(diff_truncated)).lower()}\n\n"
+            f"prompt_chars: 0\n\n"
+            f"model_attempts:\n- (none)\n\n"
+            f"{reason}"
         ),
         details_url=run_url,
     )
@@ -1865,6 +2121,7 @@ def main(argv: list[str] | None = None) -> int:
             "model_chain": [],
             "budget_seconds": None,
             "model_attempts": [],
+            "prompt_chars": 0,
         }
         if args.head_sha:
             try:
