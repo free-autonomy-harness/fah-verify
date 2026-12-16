@@ -794,6 +794,93 @@ def _sanitized_error(exc: BaseException, status: int | None, kind: str) -> str:
     return f"{type(exc).__name__} kind={kind}"
 
 
+def _iter_sse_events(resp: Iterable[Any]) -> Iterable[dict[str, Any]]:
+    """Разобрать SSE-поток NVIDIA в события-словари (fail-closed).
+
+    Контракт потока: CRLF/LF, пустая строка = граница события, строки-комментарии
+    (``:``) и поля ``event:/id:/retry:`` игнорируются, несколько ``data:`` строк
+    одного события склеиваются через ``\\n``, ``[DONE]`` завершает поток.
+    Не-JSON payload или не-объект → ReviewError: мусор не может стать approve.
+    """
+    data_lines: list[str] = []
+
+    def flush() -> Iterable[dict[str, Any]]:
+        nonlocal data_lines
+        if not data_lines:
+            return ()
+        payload = "\n".join(data_lines)
+        data_lines = []
+        try:
+            event = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            raise ReviewError(f"NVIDIA SSE: invalid event payload: {exc}") from exc
+        if not isinstance(event, dict):
+            raise ReviewError("NVIDIA SSE: event payload is not an object")
+        return (event,)
+
+    for raw in resp:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        line = line.rstrip("\r\n")
+        if not line:
+            yield from flush()
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field != "data":
+            continue
+        if value.strip() == "[DONE]":
+            return
+        data_lines.append(value)
+    yield from flush()
+
+
+def _stream_completion(
+    resp: Iterable[Any],
+    deadline: float,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str, str, bool]:
+    """Аккумулировать SSE-дельты: (content, finish_reason, reasoning_seen).
+
+    Event ``error`` с числовым code → NvidiaHTTPError(code), без code →
+    ReviewError. Бюджет проверяется на каждом событии: clock() > deadline →
+    TimeoutError, частичный ответ не возвращается.
+    """
+    parts: list[str] = []
+    finish_reason = ""
+    reasoning_seen = False
+    for event in _iter_sse_events(resp):
+        if clock() > deadline:
+            raise TimeoutError("NVIDIA stream deadline exceeded")
+        error = event.get("error")
+        if error:
+            if isinstance(error, dict):
+                code = error.get("code") or error.get("status")
+                message = str(error.get("message") or "")
+            else:
+                code = None
+                message = str(error)
+            if isinstance(code, int):
+                raise NvidiaHTTPError(code, message)
+            raise ReviewError(f"NVIDIA SSE error event: {message or error}")
+        for choice in event.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta") or {}
+            if isinstance(delta, dict):
+                piece = delta.get("content")
+                if piece:
+                    parts.append(str(piece))
+                if delta.get("reasoning_content"):
+                    reasoning_seen = True
+            finish = choice.get("finish_reason")
+            if finish:
+                finish_reason = str(finish)
+    return "".join(parts), finish_reason, reasoning_seen
+
+
 def call_nvidia(
     api_key: str,
     *,
@@ -815,6 +902,10 @@ def call_nvidia(
         # 2026-12-11 (kernel PR#59): и 8192 мало — finish_reason=length при
         # живом reasoning_content, поэтому держим тот же лимит, что run_chain.
         "max_tokens": 16384,
+        # Streaming: серверный gateway отдаёт 504 ровно на ~302 с ожидания
+        # полного ответа, но держит поток живым (факт 2026-12-16: 21/43
+        # вызовов). С потоком мы получаем токены до gateway-deadline.
+        "stream": True,
     }
     req = urllib.request.Request(
         NVIDIA_URL,
@@ -822,14 +913,15 @@ def call_nvidia(
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Accept": "text/event-stream",
             "User-Agent": USER_AGENT,
         },
         method="POST",
     )
     try:
+        deadline = time.monotonic() + timeout
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read())
+            content, finish_reason, reasoning_seen = _stream_completion(resp, deadline)
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")
         raise NvidiaHTTPError(exc.code, body) from exc
@@ -843,15 +935,12 @@ def call_nvidia(
         raise ReviewError(f"NVIDIA API unavailable: {exc.reason}") from exc
     except json.JSONDecodeError as exc:
         raise ReviewError(f"NVIDIA API returned invalid JSON: {exc}") from exc
-    choices = data.get("choices") or [{}]
-    message = choices[0].get("message") or {}
-    content = str(message.get("content") or "").strip()
+    content = content.strip()
     if not content:
-        finish = str(choices[0].get("finish_reason") or "")
-        if finish == "length" or message.get("reasoning_content"):
+        if finish_reason == "length" or reasoning_seen:
             raise ReviewError(
                 "NVIDIA API: модель не выдала финальный ответ "
-                f"(finish_reason={finish or 'unknown'}, есть reasoning_content) — "
+                f"(finish_reason={finish_reason or 'unknown'}, есть reasoning_content) — "
                 "увеличьте max_tokens или используйте модель без длинного рассуждения"
             )
         raise ReviewError("NVIDIA API returned an empty answer")
