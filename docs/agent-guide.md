@@ -74,10 +74,10 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   из allow-list + урок из `memory/published.json`.
 - **kernel** (CV152): PR в `fah-core` с ветки `harness/issue-*`; immune-пути
   `manage-settings/` и `verify/` → reject до LLM.
-- Модель по умолчанию: `z-ai/glm-5.3-flash` (дефолт workflow и скрипта;
+- Модель по умолчанию: `minimaxai/minimax-m3.1-flash` (дефолт workflow;
   переопределяется переменной `REVIEW_MODEL`).
 - Модель-цепочка: `REVIEW_MODEL`, затем fallback-модели (по умолчанию
-  `minimaxai/minimax-m3.1-flash`; env `REVIEW_FALLBACK_MODELS` — comma-list,
+  `z-ai/glm-5.3-flash`; env `REVIEW_FALLBACK_MODELS` — comma-list,
   `REVIEW_MAX_ATTEMPTS` — максимум попыток, default 2). Fallback — при
   ошибке вызова и при непарсимом ответе; уже распарсенный вердикт
   (approve/reject) не переспрашивается. Бюджет deadline-aware: env

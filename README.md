@@ -111,15 +111,15 @@ Branch protection для `fah-verify` применяется автоматич�
   Merge выполняет `manage / kernel-merge` при зелёных гейтах.
 
 Ревьюер читает diff PR, урок/issue из `memory/published.json`, спрашивает LLM
-по NVIDIA-маршруту (модель по умолчанию — `z-ai/glm-5.3-flash`,
+по NVIDIA-маршруту (модель по умолчанию — `minimaxai/minimax-m3.1-flash`,
 переопределяется переменной `REVIEW_MODEL`), публикует check run `meta-review`
 (success = approve, failure = reject) и обычный комментарий в PR с причинами
 вердикта. GitHub review (`APPROVE`/`REQUEST_CHANGES`) не создаётся:
 единственным merge-гейтом остаётся check run `meta-review`.
 
-Модель-цепочка: сначала `REVIEW_MODEL` (primary; дефолт workflow и скрипта —
-`z-ai/glm-5.3-flash`), затем fallback-модели (по умолчанию
-`minimaxai/minimax-m3.1-flash`; env `REVIEW_FALLBACK_MODELS` — comma-list,
+Модель-цепочка: сначала `REVIEW_MODEL` (primary; дефолт workflow —
+`minimaxai/minimax-m3.1-flash`), затем fallback-модели (по умолчанию
+`z-ai/glm-5.3-flash`; env `REVIEW_FALLBACK_MODELS` — comma-list,
 `REVIEW_MAX_ATTEMPTS` — максимум попыток, default 2) — на случай отказа
 первичной модели на большом diff. Fallback срабатывает при ошибке вызова
 (timeout/сеть/пустой ответ) и при непарсимом ответе; уже распарсенный вердикт
