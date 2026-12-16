@@ -864,6 +864,10 @@ def _stream_completion(
                 message = str(error)
             if isinstance(code, int):
                 raise NvidiaHTTPError(code, message)
+            if isinstance(code, str) and code.strip().isdigit():
+                # upstream иногда отдаёт code строкой ("504"): не терять
+                # http_5xx-классификацию и retry.
+                raise NvidiaHTTPError(int(code.strip()), message)
             raise ReviewError(f"NVIDIA SSE error event: {message or error}")
         for choice in event.get("choices") or []:
             if not isinstance(choice, dict):

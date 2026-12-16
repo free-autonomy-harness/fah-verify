@@ -325,6 +325,19 @@ class NvidiaCallTest(unittest.TestCase):
         status, kind, retryable = meta_review._llm_error_diagnostic(ctx.exception)
         self.assertEqual((status, kind, retryable), (504, "http_5xx", True))
 
+    def test_stream_error_event_with_string_code_504(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            return self._sse_response(self._sse(
+                {"error": {"code": "504", "message": "gateway"}},
+            ))
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.NvidiaHTTPError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertEqual(ctx.exception.status, 504)
+        status, kind, retryable = meta_review._llm_error_diagnostic(ctx.exception)
+        self.assertEqual((status, kind, retryable), (504, "http_5xx", True))
+
     def test_stream_error_event_without_code(self) -> None:
         def fake_urlopen(req: object, timeout: int = 0) -> object:
             return self._sse_response(self._sse({"error": {"message": "boom"}}))
