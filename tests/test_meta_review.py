@@ -190,6 +190,52 @@ class GitHubCommentTest(unittest.TestCase):
         self.assertEqual(captured["payload"], {"body": "причина reject"})
 
 
+class GitHubCreateCheckRunTest(unittest.TestCase):
+    """POST check-run: 2xx с не-JSON телом = создано, а не ошибка.
+
+    Если бы такой ответ всплывал исключением, верхний fallback (post_failure_
+    check) создал бы ВТОРОЙ check-run на том же SHA.
+    """
+
+    def test_non_json_success_body_is_treated_as_created(self) -> None:
+        posts: list[dict[str, object]] = []
+
+        class Response:
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b"<html>proxy says ok</html>"
+
+        def fake_urlopen(req: object, timeout: int = 0) -> Response:
+            posts.append(
+                {
+                    "method": req.get_method(),  # type: ignore[attr-defined]
+                    "url": req.full_url,  # type: ignore[attr-defined]
+                    "payload": json.loads(req.data),  # type: ignore[attr-defined]
+                }
+            )
+            return Response()
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = meta_review.GitHub("token").create_check_run(
+                REPO,
+                HEAD_SHA,
+                conclusion="success",
+                title="meta-review: approve",
+                summary="ok",
+            )
+
+        self.assertEqual(result, {})
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["method"], "POST")
+        self.assertTrue(str(posts[0]["url"]).endswith("/check-runs"))
+        self.assertEqual(posts[0]["payload"]["head_sha"], HEAD_SHA)
+
+
 class FakeSSEResponse:
     """Минимальный ответ urllib для SSE: readline() из списка строк.
 
@@ -632,6 +678,23 @@ class NvidiaCallTest(unittest.TestCase):
                 self.assertEqual(
                     (status, kind, retryable), (None, "stream_interrupted", True)
                 )
+
+    def test_incomplete_read_with_numeric_text_is_stream_interrupted(self) -> None:
+        # «400 bytes read» в тексте не должен классифицироваться как HTTP 400:
+        # префикс stream interrupted проверяется раньше numeric-эвристики.
+        response = FakeSSEResponse([
+            b'data: {"choices": [{"delta": {"content": "p"}}]}\n',
+            http.client.IncompleteRead(b"x" * 400, 100),
+        ])
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("NVIDIA API stream interrupted", str(ctx.exception))
+        self.assertIn("400 bytes read", str(ctx.exception))
+        self.assertEqual(
+            meta_review._llm_error_diagnostic(ctx.exception),
+            (None, "stream_interrupted", True),
+        )
 
     def test_urlopen_connection_reset_is_wrapped_and_retryable(self) -> None:
         def fake_urlopen(req: object, timeout: int = 0) -> object:

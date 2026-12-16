@@ -191,6 +191,7 @@ class GitHub:
         *,
         accept: str = "application/vnd.github+json",
         raw: bool = False,
+        allow_invalid_json: bool = False,
     ) -> Any:
         url = path if path.startswith("http") else "https://api.github.com" + path
         headers = {
@@ -221,13 +222,18 @@ class GitHub:
         try:
             return json.loads(payload)
         except json.JSONDecodeError as exc:
+            if allow_invalid_json:
+                # HTTP-ответ уже успешен (2xx): непарсимое тело (прокси,
+                # шлюз) не делаем ошибкой запроса — иначе вызывающий решит,
+                # что POST не состоялся, и повторит его (дубль ресурса).
+                return None
             raise ReviewError(f"invalid JSON from {url}: {payload[:200]!r}") from exc
 
     def get(self, path: str) -> Any:
         return self.request("GET", path)
 
-    def post(self, path: str, data: Any = None) -> Any:
-        return self.request("POST", path, data)
+    def post(self, path: str, data: Any = None, **kwargs: Any) -> Any:
+        return self.request("POST", path, data, **kwargs)
 
     def get_pull(self, repo: str, number: int) -> dict[str, Any]:
         data = self.get(f"/repos/{repo}/pulls/{number}")
@@ -304,7 +310,13 @@ class GitHub:
         }
         if details_url:
             payload["details_url"] = details_url
-        data = self.post(f"/repos/{repo}/check-runs", payload)
+        # 2xx с не-JSON телом значит «check-run создан, id неизвестен»: не
+        # бросаем исключение, иначе верхний fallback создаст ВТОРОЙ check-run
+        # на том же SHA. HTTP-ошибки по-прежнему приходят из request как
+        # GitHubError.
+        data = self.post(
+            f"/repos/{repo}/check-runs", payload, allow_invalid_json=True
+        )
         return data if isinstance(data, dict) else {}
 
     def comment(self, repo: str, number: int, body: str) -> None:
@@ -739,6 +751,15 @@ def _llm_error_diagnostic(
         if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
             status = value
             break
+    if isinstance(exc, ReviewError) and str(exc).startswith(
+        "NVIDIA API stream interrupted"
+    ):
+        # Обрыв SSE-потока (reset/IncompleteRead/...) проверяем ДО числовых
+        # эвристик: в тексте вроде «IncompleteRead(400 bytes read)» есть
+        # цифры, которые иначе классифицировались бы как http_4xx без retry.
+        # Это транзиентный сетевой шум, как 5xx/read timeout: один повтор
+        # той же модели в бюджете.
+        return None, "stream_interrupted", True
     reason = getattr(exc, "reason", None)
     if (
         status is None
@@ -778,12 +799,6 @@ def _llm_error_diagnostic(
         if 400 <= status <= 499:
             return status, "http_4xx", False
         return status, "http_status", False
-    if isinstance(exc, ReviewError) and str(exc).startswith(
-        "NVIDIA API stream interrupted"
-    ):
-        # Обрыв SSE-потока (reset/IncompleteRead/...) — транзиентный сетевой
-        # шум, как 5xx/read timeout: один повтор той же модели в бюджете.
-        return None, "stream_interrupted", True
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return None, "timeout", True
     if isinstance(reason, (TimeoutError, socket.timeout)):
