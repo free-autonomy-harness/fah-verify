@@ -2102,9 +2102,11 @@ class MetaReviewRetry5xxTest(unittest.TestCase):
         clock = FakeClock()
         calls: list[str] = []
         sleeps: list[float] = []
+        timeouts: list[int] = []
 
         def dead_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
             calls.append(model)
+            timeouts.append(kwargs["timeout"])
             clock.advance(302)
             raise meta_review.NvidiaHTTPError(504, "gateway timeout")
 
@@ -2124,8 +2126,28 @@ class MetaReviewRetry5xxTest(unittest.TestCase):
         )
 
         self.assertEqual(calls, [self.PRIMARY, self.PRIMARY, "fb-one", "fb-one"])
+        # Backoff 7с только после 1-й попытки каждой модели.
+        self.assertEqual(sleeps, [7.0, 7.0])
+        # timeout попытки = min(llm_timeout=600, remaining - reserve=60).
+        # Перед 4-й попыткой remaining = 1500 - 3*302 - 2*7 = 580 → 520.
+        # Любой сдвиг бюджета/резерва/llm_timeout/backoff меняет эти числа.
+        self.assertEqual(timeouts, [600, 600, 600, 520])
+        self.assertEqual(
+            [
+                (a["model"], a["attempt"], a["duration_ms"])
+                for a in result["model_attempts"]
+            ],
+            [
+                (self.PRIMARY, 1, 302_000),
+                (self.PRIMARY, 2, 302_000),
+                ("fb-one", 1, 302_000),
+                ("fb-one", 2, 302_000),
+            ],
+        )
         self.assertEqual(result["verdict"], "unavailable")
         self.assertEqual(result["conclusion"], "failure")
+        # Цепочку остановил лимит попыток, а не бюджет: remaining ещё 278с.
+        self.assertIn("all models failed", result["reasons"][0])
 
     def test_504_budget_700_stops_after_first_fallback_attempt(self) -> None:
         gh = FakeGH()
