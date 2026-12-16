@@ -821,18 +821,17 @@ def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
 
     ``resp`` — ответ с ``readline() -> bytes`` (urllib/http.client); EOF =
     ``b""``. Контракт потока: CRLF/LF, пустая строка = граница события,
-    строки-комментарии (``:`` keep-alive) и поля ``id:/retry:`` игнорируются,
-    несколько ``data:`` строк одного события склеиваются через ``\\n``,
-    ``[DONE]`` (после strip) завершает поток, пустой ``data:`` игнорируется.
-    Не-JSON payload, не-объект или обычный JSON без SSE-разметки (сервер
-    проигнорировал ``stream=true``) → ReviewError: мусор и тихий fallback
-    не могут стать approve.
+    строки-комментарии (``:`` keep-alive) и поля ``id:/retry:`` игнорируются
+    по содержимому, но считаются SSE-полями, несколько ``data:`` строк одного
+    события склеиваются через ``\\n``, ``[DONE]`` (после strip) завершает
+    поток, пустой ``data:`` игнорируется. Не-JSON payload или не-объект →
+    ReviewError.
     """
     data_lines: list[str] = []
     event_name = "message"
-    saw_data = False
-    saw_sse_shape = False
-    saw_content = False
+    saw_sse_field = False
+    first_line_checked = False
+    non_sse_lines: list[str] = []
 
     def flush() -> dict[str, Any] | None:
         nonlocal data_lines, event_name
@@ -854,10 +853,18 @@ def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
     while True:
         raw = resp.readline()
         if not raw:
-            if saw_content and not saw_data and not saw_sse_shape:
+            if non_sse_lines:
                 # Тело не размечено как SSE: сервер вернул обычный JSON,
-                # проигнорировав stream=true. Явный отказ, без fallback.
-                raise ReviewError("non-SSE response")
+                # проигнорировав stream=true. Строки копились до парса:
+                # компактный и pretty-printed JSON распознаются одинаково.
+                try:
+                    parsed = json.loads("\n".join(non_sse_lines))
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    raise ReviewError(
+                        "non-SSE response: expected text/event-stream, got JSON"
+                    )
             # Последнее событие без завершающей пустой строки всё равно
             # диспатчится.
             event = flush()
@@ -866,42 +873,48 @@ def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
             return
         line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
         line = line.rstrip("\r\n")
-        if not line:
+        if not line.strip():
             event = flush()
             if event is not None:
                 yield event
             continue
         if line.startswith(":"):
-            # keep-alive комментарий: не событие и не data.
-            saw_sse_shape = True
+            # keep-alive комментарий: не событие, но SSE-поле.
+            saw_sse_field = True
+            non_sse_lines = []
             continue
         field, _, value = line.partition(":")
         if value.startswith(" "):
             value = value[1:]
+        if field in ("data", "event", "id", "retry"):
+            saw_sse_field = True
+            non_sse_lines = []
+        elif not saw_sse_field:
+            # Возможный обычный JSON-ответ: копим строки до парса, но только
+            # если первая непустая строка начинается с объекта/массива.
+            if not first_line_checked:
+                first_line_checked = True
+                if line.strip().startswith(("{", "[")):
+                    non_sse_lines.append(line)
+            elif non_sse_lines:
+                non_sse_lines.append(line)
+            continue
         if field == "data":
-            saw_data = True
-            saw_sse_shape = True
             if not value.strip():
                 # Пустой data: игнорировать (не пустое событие).
                 continue
             if value.strip() == "[DONE]":
-                # Штатный терминатор потока. Если finish_reason так и не
-                # пришёл, _stream_completion остаётся fail-closed: [DONE] без
-                # завершения не считается завершённым ответом.
+                # Штатный терминатор потока: pending-событие отдаётся до
+                # остановки. Если finish_reason так и не пришёл,
+                # _stream_completion остаётся fail-closed.
                 event = flush()
                 if event is not None:
                     yield event
                 return
             data_lines.append(value)
         elif field == "event":
-            saw_sse_shape = True
             event_name = value.strip() or "message"
-        elif field in ("id", "retry"):
-            saw_sse_shape = True
-        else:
-            # Неизвестное поле игнорируется, но это уже «содержимое» тела:
-            # нужно отличить обычный JSON от SSE.
-            saw_content = True
+        # id/retry игнорируются по содержимому.
 
 
 def _stream_completion(
@@ -913,9 +926,8 @@ def _stream_completion(
 
     Event ``error`` (или данные с ``error``) с числовым code →
     NvidiaHTTPError(code), без code → ReviewError. Бюджет проверяется в
-    начале и после каждого события: ``clock() > deadline`` → TimeoutError,
-    частичный ответ не возвращается. Порог строгий ``>``: момент ровно на
-    deadline ещё допустим.
+    начале и после каждого события: ``clock() >= deadline`` → TimeoutError,
+    частичный ответ не возвращается. Момент ровно на deadline уже истёк.
 
     Deadline не прерывает блокирующий ``readline`` — его ограничивает
     socket timeout, переданный в urlopen.
@@ -927,7 +939,7 @@ def _stream_completion(
     parts: list[str] = []
     finish_reason = ""
     reasoning_seen = False
-    if clock() > deadline:
+    if clock() >= deadline:
         raise TimeoutError("NVIDIA stream deadline exceeded")
     for event in _iter_sse_events(resp):
         name = str(event.get("event") or "message")
@@ -961,23 +973,27 @@ def _stream_completion(
             raise ReviewError(
                 f"NVIDIA stream error: {payload_type}: {message_text[:200]}"
             )
-        choices = data.get("choices") or []
+        choices = data.get("choices")
         if choices:
-            choice = choices[0]
-            if isinstance(choice, dict):
-                delta = choice.get("delta")
-                if isinstance(delta, dict):
-                    piece = delta.get("content")
-                    if isinstance(piece, str):
-                        parts.append(piece)
-                    if delta.get("reasoning_content"):
-                        reasoning_seen = True
-                finish = choice.get("finish_reason")
-                if isinstance(finish, str) and finish:
-                    finish_reason = finish
+            try:
+                choice = choices[0]
+            except (IndexError, KeyError, TypeError) as exc:
+                raise ReviewError("NVIDIA SSE: invalid choices payload") from exc
+            if not isinstance(choice, dict):
+                raise ReviewError("NVIDIA SSE: choices[0] is not an object")
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                piece = delta.get("content")
+                if isinstance(piece, str):
+                    parts.append(piece)
+                if delta.get("reasoning_content"):
+                    reasoning_seen = True
+            finish = choice.get("finish_reason")
+            if isinstance(finish, str) and finish:
+                finish_reason = finish
         # Пустые usage/keep-alive чанки тоже проверяются: дедлайн не должен
         # обходиться через continue.
-        if clock() > deadline:
+        if clock() >= deadline:
             raise TimeoutError("NVIDIA stream deadline exceeded")
     if not finish_reason:
         raise ReviewError("NVIDIA stream ended before completion")
