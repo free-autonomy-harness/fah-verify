@@ -279,8 +279,8 @@ jobs:
           GH_TOKEN: ${{ steps.work.outputs.token }}
           # Отдельный секрет ревьюера: ключ агента не должен попадать сюда.
           REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY || secrets.NVIDIA_API_KEY }}
-          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'z-ai/glm-5.3-flash' }}
-          REVIEW_FALLBACK_MODELS: minimaxai/minimax-m3.1-flash
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
+          REVIEW_FALLBACK_MODELS: z-ai/glm-5.3-flash
           REVIEW_MAX_ATTEMPTS: '2'
           REVIEW_BUDGET_SECONDS: '1500'
           REVIEW_LLM_TIMEOUT: '600'

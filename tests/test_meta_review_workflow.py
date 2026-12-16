@@ -233,11 +233,9 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         env = review["env"]
         self.assertEqual(
             env["REVIEW_MODEL"],
-            "${{ vars.REVIEW_MODEL || 'z-ai/glm-5.3-flash' }}",
+            "${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}",
         )
-        self.assertEqual(
-            env["REVIEW_FALLBACK_MODELS"], "minimaxai/minimax-m3.1-flash"
-        )
+        self.assertEqual(env["REVIEW_FALLBACK_MODELS"], "z-ai/glm-5.3-flash")
         self.assertEqual(env["REVIEW_MAX_ATTEMPTS"], "2")
         self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "1500")
         self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "600")
