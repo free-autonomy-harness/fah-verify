@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import inspect
 import json
 import os
@@ -190,6 +191,7 @@ class GitHub:
         *,
         accept: str = "application/vnd.github+json",
         raw: bool = False,
+        allow_invalid_json: bool = False,
     ) -> Any:
         url = path if path.startswith("http") else "https://api.github.com" + path
         headers = {
@@ -220,13 +222,18 @@ class GitHub:
         try:
             return json.loads(payload)
         except json.JSONDecodeError as exc:
+            if allow_invalid_json:
+                # HTTP-ответ уже успешен (2xx): непарсимое тело (прокси,
+                # шлюз) не делаем ошибкой запроса — иначе вызывающий решит,
+                # что POST не состоялся, и повторит его (дубль ресурса).
+                return None
             raise ReviewError(f"invalid JSON from {url}: {payload[:200]!r}") from exc
 
     def get(self, path: str) -> Any:
         return self.request("GET", path)
 
-    def post(self, path: str, data: Any = None) -> Any:
-        return self.request("POST", path, data)
+    def post(self, path: str, data: Any = None, **kwargs: Any) -> Any:
+        return self.request("POST", path, data, **kwargs)
 
     def get_pull(self, repo: str, number: int) -> dict[str, Any]:
         data = self.get(f"/repos/{repo}/pulls/{number}")
@@ -303,7 +310,13 @@ class GitHub:
         }
         if details_url:
             payload["details_url"] = details_url
-        data = self.post(f"/repos/{repo}/check-runs", payload)
+        # 2xx с не-JSON телом значит «check-run создан, id неизвестен»: не
+        # бросаем исключение, иначе верхний fallback создаст ВТОРОЙ check-run
+        # на том же SHA. HTTP-ошибки по-прежнему приходят из request как
+        # GitHubError.
+        data = self.post(
+            f"/repos/{repo}/check-runs", payload, allow_invalid_json=True
+        )
         return data if isinstance(data, dict) else {}
 
     def comment(self, repo: str, number: int, body: str) -> None:
@@ -738,6 +751,15 @@ def _llm_error_diagnostic(
         if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
             status = value
             break
+    if isinstance(exc, ReviewError) and str(exc).startswith(
+        "NVIDIA API stream interrupted"
+    ):
+        # Обрыв SSE-потока (reset/IncompleteRead/...) проверяем ДО числовых
+        # эвристик: в тексте вроде «IncompleteRead(400 bytes read)» есть
+        # цифры, которые иначе классифицировались бы как http_4xx без retry.
+        # Это транзиентный сетевой шум, как 5xx/read timeout: один повтор
+        # той же модели в бюджете.
+        return None, "stream_interrupted", True
     reason = getattr(exc, "reason", None)
     if (
         status is None
@@ -794,16 +816,210 @@ def _sanitized_error(exc: BaseException, status: int | None, kind: str) -> str:
     return f"{type(exc).__name__} kind={kind}"
 
 
+def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
+    """Разобрать SSE-поток NVIDIA в события ``{"event": name, "data": dict}``.
+
+    ``resp`` — ответ с ``readline() -> bytes`` (urllib/http.client); EOF =
+    ``b""``. Контракт потока: CRLF/LF, пустая строка = граница события,
+    строки-комментарии (``:`` keep-alive) и поля ``id:/retry:`` игнорируются
+    по содержимому, но считаются SSE-полями, несколько ``data:`` строк одного
+    события склеиваются через ``\\n``, ``[DONE]`` (после strip) завершает
+    поток, пустой ``data:`` игнорируется. Не-JSON payload или не-объект →
+    ReviewError.
+    """
+    data_lines: list[str] = []
+    event_name = "message"
+    saw_sse_field = False
+    first_line_checked = False
+    non_sse_lines: list[str] = []
+
+    def flush() -> dict[str, Any] | None:
+        nonlocal data_lines, event_name
+        if not data_lines:
+            event_name = "message"
+            return None
+        payload = "\n".join(data_lines)
+        data_lines = []
+        name = event_name or "message"
+        event_name = "message"
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            raise ReviewError(f"NVIDIA SSE: invalid event payload: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ReviewError("NVIDIA SSE: event payload is not an object")
+        return {"event": name, "data": data}
+
+    while True:
+        raw = resp.readline()
+        if not raw:
+            if non_sse_lines:
+                # Тело не размечено как SSE: сервер вернул обычный JSON,
+                # проигнорировав stream=true. Строки копились до парса:
+                # компактный и pretty-printed JSON распознаются одинаково.
+                try:
+                    parsed = json.loads("\n".join(non_sse_lines))
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    raise ReviewError(
+                        "non-SSE response: expected text/event-stream, got JSON"
+                    )
+            # Последнее событие без завершающей пустой строки всё равно
+            # диспатчится.
+            event = flush()
+            if event is not None:
+                yield event
+            return
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        line = line.rstrip("\r\n")
+        if not line.strip():
+            event = flush()
+            if event is not None:
+                yield event
+            continue
+        if line.startswith(":"):
+            # keep-alive комментарий: не событие, но SSE-поле.
+            saw_sse_field = True
+            non_sse_lines = []
+            continue
+        field, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field in ("data", "event", "id", "retry"):
+            saw_sse_field = True
+            non_sse_lines = []
+        elif not saw_sse_field:
+            # Возможный обычный JSON-ответ: копим строки до парса, но только
+            # если первая непустая строка начинается с объекта/массива.
+            if not first_line_checked:
+                first_line_checked = True
+                if line.strip().startswith(("{", "[")):
+                    non_sse_lines.append(line)
+            elif non_sse_lines:
+                non_sse_lines.append(line)
+            continue
+        if field == "data":
+            if not value.strip():
+                # Пустой data: игнорировать (не пустое событие).
+                continue
+            if value.strip() == "[DONE]":
+                # Штатный терминатор потока: pending-событие отдаётся до
+                # остановки. Если finish_reason так и не пришёл,
+                # _stream_completion остаётся fail-closed.
+                event = flush()
+                if event is not None:
+                    yield event
+                return
+            data_lines.append(value)
+        elif field == "event":
+            event_name = value.strip() or "message"
+        # id/retry игнорируются по содержимому.
+
+
+def _stream_completion(
+    resp: Any,
+    deadline: float,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str, str, bool]:
+    """Аккумулировать SSE-дельты: (content, finish_reason, reasoning_seen).
+
+    Event ``error`` (или данные с ``error``) с числовым code →
+    NvidiaHTTPError(code), без code → ReviewError. Бюджет проверяется в
+    начале и после каждого события: ``clock() >= deadline`` → TimeoutError,
+    частичный ответ не возвращается. Момент ровно на deadline уже истёк.
+
+    Deadline не прерывает блокирующий ``readline`` — его ограничивает
+    socket timeout, переданный в urlopen.
+
+    Premature EOF fail-closed: если ни один чанк не дал finish_reason,
+    накопленный content НЕ возвращается. ``[DONE]`` без finish_reason
+    имеет ту же семантику (терминатор без завершения ответа = обрыв).
+    """
+    parts: list[str] = []
+    finish_reason = ""
+    reasoning_seen = False
+    if clock() >= deadline:
+        raise TimeoutError("NVIDIA stream deadline exceeded")
+    for event in _iter_sse_events(resp):
+        name = str(event.get("event") or "message")
+        data = event.get("data")
+        if not isinstance(data, dict):
+            data = {}
+        error = data.get("error")
+        if name == "error" or error:
+            code: Any = None
+            message: Any = None
+            if isinstance(error, dict):
+                payload_type = "dict"
+                code = error.get("code")
+                message = error.get("message")
+            elif isinstance(error, str):
+                payload_type = "str"
+                message = error
+            else:
+                payload_type = type(error).__name__
+            if code is None:
+                code = data.get("code")
+            if message is None:
+                message = data.get("message")
+            message_text = str(message) if message is not None else ""
+            if isinstance(code, int) and not isinstance(code, bool):
+                raise NvidiaHTTPError(code, message_text)
+            if isinstance(code, str) and code.strip().isdigit():
+                # upstream иногда отдаёт code строкой ("504"): не терять
+                # http_5xx-классификацию и retry.
+                raise NvidiaHTTPError(int(code.strip()), message_text)
+            raise ReviewError(
+                f"NVIDIA stream error: {payload_type}: {message_text[:200]}"
+            )
+        choices = data.get("choices")
+        if choices:
+            try:
+                choice = choices[0]
+            except (IndexError, KeyError, TypeError) as exc:
+                raise ReviewError("NVIDIA SSE: invalid choices payload") from exc
+            if not isinstance(choice, dict):
+                raise ReviewError("NVIDIA SSE: choices[0] is not an object")
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                piece = delta.get("content")
+                if isinstance(piece, str):
+                    parts.append(piece)
+                if delta.get("reasoning_content"):
+                    reasoning_seen = True
+            finish = choice.get("finish_reason")
+            if isinstance(finish, str) and finish:
+                finish_reason = finish
+        # Пустые usage/keep-alive чанки тоже проверяются: дедлайн не должен
+        # обходиться через continue.
+        if clock() >= deadline:
+            raise TimeoutError("NVIDIA stream deadline exceeded")
+    if not finish_reason:
+        raise ReviewError("NVIDIA stream ended before completion")
+    return "".join(parts).strip(), finish_reason, reasoning_seen
+
+
 def call_nvidia(
     api_key: str,
     *,
     prompt: str,
     model: str = DEFAULT_MODEL,
     timeout: int = LLM_TIMEOUT,
+    clock: Callable[[], float] | None = None,
 ) -> str:
-    """Один вызов NVIDIA chat-completions; возвращает текст ответа."""
+    """Один вызов NVIDIA chat-completions; возвращает текст ответа.
+
+    ``clock`` инжектируется тестами (дефолт ``time.monotonic``):
+    ``deadline = clock() + timeout`` проверяется между SSE-событиями.
+    Deadline не прерывает блокирующий readline — его ограничивает socket
+    timeout, переданный в urlopen.
+    """
     if not api_key:
         raise ReviewError("REVIEW_API_KEY is not set")
+    if clock is not None and not callable(clock):
+        raise ReviewError(f"invalid nvidia clock {clock!r}: expected a callable")
+    clock_fn: Callable[[], float] = clock if clock is not None else time.monotonic
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -815,6 +1031,10 @@ def call_nvidia(
         # 2026-12-11 (kernel PR#59): и 8192 мало — finish_reason=length при
         # живом reasoning_content, поэтому держим тот же лимит, что run_chain.
         "max_tokens": 16384,
+        # Streaming: серверный gateway отдаёт 504 ровно на ~302 с ожидания
+        # полного ответа, но держит поток живым (факт 2026-12-16: 21/43
+        # вызовов). С потоком мы получаем токены до gateway-deadline.
+        "stream": True,
     }
     req = urllib.request.Request(
         NVIDIA_URL,
@@ -822,14 +1042,19 @@ def call_nvidia(
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Accept": "text/event-stream",
             "User-Agent": USER_AGENT,
         },
         method="POST",
     )
     try:
+        deadline = clock_fn() + timeout
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read())
+            # Парсер и аккумулятор живут внутри этого try: обрыв потока и
+            # ошибки транспорта маппятся ниже, а не всплывают сырыми.
+            content, finish_reason, reasoning_seen = _stream_completion(
+                resp, deadline, clock_fn
+            )
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")
         raise NvidiaHTTPError(exc.code, body) from exc
@@ -840,18 +1065,29 @@ def call_nvidia(
             raise ReviewError(
                 f"NVIDIA API unavailable: timed out: {exc.reason}"
             ) from exc
+        if isinstance(exc.reason, (http.client.HTTPException, ConnectionResetError)):
+            # Обрыв на этапе urlopen/getresponse (urllib заворачивает его в
+            # URLError.reason): та же retryable-классификация, что mid-stream.
+            raise ReviewError(
+                "NVIDIA API stream interrupted: "
+                f"{type(exc.reason).__name__}: {exc.reason}"
+            ) from exc
         raise ReviewError(f"NVIDIA API unavailable: {exc.reason}") from exc
     except json.JSONDecodeError as exc:
         raise ReviewError(f"NVIDIA API returned invalid JSON: {exc}") from exc
-    choices = data.get("choices") or [{}]
-    message = choices[0].get("message") or {}
-    content = str(message.get("content") or "").strip()
+    except (http.client.HTTPException, ConnectionResetError) as exc:
+        # IncompleteRead/RemoteDisconnected и прочие обрывы потока: ReviewError
+        # с префиксом, который _llm_error_diagnostic считает retryable
+        # (stream_interrupted) — один повтор той же модели.
+        raise ReviewError(
+            f"NVIDIA API stream interrupted: {type(exc).__name__}: {exc}"
+        ) from exc
+    content = content.strip()
     if not content:
-        finish = str(choices[0].get("finish_reason") or "")
-        if finish == "length" or message.get("reasoning_content"):
+        if finish_reason == "length" or reasoning_seen:
             raise ReviewError(
                 "NVIDIA API: модель не выдала финальный ответ "
-                f"(finish_reason={finish or 'unknown'}, есть reasoning_content) — "
+                f"(finish_reason={finish_reason or 'unknown'}, есть reasoning_content) — "
                 "увеличьте max_tokens или используйте модель без длинного рассуждения"
             )
         raise ReviewError("NVIDIA API returned an empty answer")

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
@@ -189,17 +190,111 @@ class GitHubCommentTest(unittest.TestCase):
         self.assertEqual(captured["payload"], {"body": "причина reject"})
 
 
+class GitHubCreateCheckRunTest(unittest.TestCase):
+    """POST check-run: 2xx с не-JSON телом = создано, а не ошибка.
+
+    Если бы такой ответ всплывал исключением, верхний fallback (post_failure_
+    check) создал бы ВТОРОЙ check-run на том же SHA.
+    """
+
+    def test_non_json_success_body_is_treated_as_created(self) -> None:
+        posts: list[dict[str, object]] = []
+
+        class Response:
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b"<html>proxy says ok</html>"
+
+        def fake_urlopen(req: object, timeout: int = 0) -> Response:
+            posts.append(
+                {
+                    "method": req.get_method(),  # type: ignore[attr-defined]
+                    "url": req.full_url,  # type: ignore[attr-defined]
+                    "payload": json.loads(req.data),  # type: ignore[attr-defined]
+                }
+            )
+            return Response()
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = meta_review.GitHub("token").create_check_run(
+                REPO,
+                HEAD_SHA,
+                conclusion="success",
+                title="meta-review: approve",
+                summary="ok",
+            )
+
+        self.assertEqual(result, {})
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["method"], "POST")
+        self.assertTrue(str(posts[0]["url"]).endswith("/check-runs"))
+        self.assertEqual(posts[0]["payload"]["head_sha"], HEAD_SHA)
+
+
+class FakeSSEResponse:
+    """Минимальный ответ urllib для SSE: readline() из списка строк.
+
+    Элемент списка может быть исключением — readline его бросает (обрыв
+    посреди потока). EOF = ``b""``, как у настоящего http.client-ответа.
+    """
+
+    def __init__(self, lines: list[object]) -> None:
+        self._lines = list(lines)
+        self.closed = False
+
+    def __enter__(self) -> "FakeSSEResponse":
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        self.closed = True
+        return False
+
+    def readline(self) -> bytes:
+        if not self._lines:
+            return b""
+        item = self._lines.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        if isinstance(item, str):
+            return item.encode("utf-8")
+        return item  # type: ignore[return-value]
+
+
 class NvidiaCallTest(unittest.TestCase):
     """Регрессия 2026-12-08: у reasoning-моделей пустой content при малом
     max_tokens; бюджет увеличен, диагностика различает «нет ответа» и
     «модель не дошла до ответа»."""
 
+    def _sse(self, *events: object) -> list[bytes]:
+        """SSE-строки: dict/list → JSON в data:, str → raw data (можно многострочно)."""
+        lines: list[bytes] = []
+        for event in events:
+            data = json.dumps(event) if isinstance(event, (dict, list)) else str(event)
+            for part in data.split("\n"):
+                lines.append(f"data: {part}".encode("utf-8"))
+            lines.append(b"\n")
+        return lines
+
+    def _sse_response(self, lines: list[object]) -> FakeSSEResponse:
+        return FakeSSEResponse(lines)
+
     def _response(self, payload: dict) -> object:
-        body = json.dumps(payload).encode("utf-8")
-        response = mock.MagicMock()
-        response.read.return_value = body
-        response.__enter__.return_value = response
-        return response
+        # Старый JSON-shape ответа → эквивалентное SSE-событие (delta).
+        choices = []
+        for choice in payload.get("choices") or []:
+            message = choice.get("message") or {}
+            delta = {}
+            if message.get("content"):
+                delta["content"] = message["content"]
+            if message.get("reasoning_content"):
+                delta["reasoning_content"] = message["reasoning_content"]
+            choices.append({"delta": delta, "finish_reason": choice.get("finish_reason")})
+        return self._sse_response(self._sse({"choices": choices}))
 
     def test_max_tokens_budget_and_content(self) -> None:
         captured = {}
@@ -254,6 +349,512 @@ class NvidiaCallTest(unittest.TestCase):
             with self.assertRaises(meta_review.ReviewError) as ctx:
                 meta_review.call_nvidia("key", prompt="p", model="m")
         self.assertIn("timed out", str(ctx.exception))
+
+    def test_stream_payload_sets_stream_accept_and_keeps_max_tokens(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            captured["payload"] = json.loads(req.data)  # type: ignore[attr-defined]
+            captured["accept"] = req.get_header("Accept")  # type: ignore[attr-defined]
+            captured["content_type"] = req.get_header("Content-type")  # type: ignore[attr-defined]
+            captured["timeout"] = timeout
+            return self._sse_response(self._sse(
+                {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}
+            ))
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIs(captured["payload"]["stream"], True)
+        self.assertEqual(captured["payload"]["max_tokens"], 16384)
+        self.assertEqual(captured["payload"]["temperature"], 0)
+        self.assertEqual(captured["accept"], "text/event-stream")
+        self.assertEqual(captured["content_type"], "application/json")
+        self.assertEqual(captured["timeout"], meta_review.LLM_TIMEOUT)
+
+    def test_stream_concatenates_delta_content(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            return self._sse_response(self._sse(
+                {"choices": [{"delta": {"content": "Hel"}}]},
+                {"choices": [{"delta": {"content": "lo"}, "finish_reason": "stop"}]},
+            ))
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.assertEqual(meta_review.call_nvidia("key", prompt="p", model="m"), "Hello")
+
+    def test_sse_comments_and_control_fields_ignored(self) -> None:
+        lines = [
+            b": ping\n", b"event: message\n", b"id: 1\n", b"retry: 100\n",
+            b'data: {"choices": []}\n', b"\n",
+        ]
+        self.assertEqual(
+            list(meta_review._iter_sse_events(FakeSSEResponse(lines))),
+            [{"event": "message", "data": {"choices": []}}],
+        )
+
+    def test_sse_multiline_data_joined(self) -> None:
+        lines = [b'data: {"choices":\n', b'data: []}\n', b"\n"]
+        self.assertEqual(
+            list(meta_review._iter_sse_events(FakeSSEResponse(lines))),
+            [{"event": "message", "data": {"choices": []}}],
+        )
+
+    def test_sse_keepalive_comment_and_empty_data_ignored(self) -> None:
+        lines = [
+            b": keep-alive\n",
+            b"data:\n",
+            b"data: \n",
+            b"\n",
+            b'event: custom\n',
+            b'data: {"choices": []}\n',
+            b"\n",
+        ]
+        self.assertEqual(
+            list(meta_review._iter_sse_events(FakeSSEResponse(lines))),
+            [{"event": "custom", "data": {"choices": []}}],
+        )
+
+    def test_sse_event_name_defaults_to_message_and_error_event_kept(self) -> None:
+        lines = [
+            b'data: {"choices": []}\n',
+            b"\n",
+            b"event: error\n",
+            b'data: {"message": "boom"}\n',
+            b"\n",
+        ]
+        self.assertEqual(
+            list(meta_review._iter_sse_events(FakeSSEResponse(lines))),
+            [
+                {"event": "message", "data": {"choices": []}},
+                {"event": "error", "data": {"message": "boom"}},
+            ],
+        )
+
+    def test_stream_error_event_with_code_504(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            return self._sse_response(self._sse(
+                {"error": {"code": 504, "message": "gateway"}},
+            ))
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.NvidiaHTTPError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertEqual(ctx.exception.status, 504)
+        status, kind, retryable = meta_review._llm_error_diagnostic(ctx.exception)
+        self.assertEqual((status, kind, retryable), (504, "http_5xx", True))
+
+    def test_stream_error_event_with_string_code_504(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            return self._sse_response(self._sse(
+                {"error": {"code": "504", "message": "gateway"}},
+            ))
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.NvidiaHTTPError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertEqual(ctx.exception.status, 504)
+        status, kind, retryable = meta_review._llm_error_diagnostic(ctx.exception)
+        self.assertEqual((status, kind, retryable), (504, "http_5xx", True))
+
+    def test_stream_error_event_without_code(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            return self._sse_response(self._sse({"error": {"message": "boom"}}))
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertNotIsInstance(ctx.exception, meta_review.NvidiaHTTPError)
+        self.assertIn("boom", str(ctx.exception))
+
+    def test_sse_garbage_json_fails_closed(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            list(
+                meta_review._iter_sse_events(
+                    FakeSSEResponse([b"data: not-json\n", b"\n"])
+                )
+            )
+
+    def test_stream_reasoning_with_length_is_diagnosed(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            return self._sse_response(self._sse(
+                {"choices": [{"delta": {"reasoning_content": "думаю"}, "finish_reason": "length"}]},
+            ))
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("reasoning", str(ctx.exception))
+        self.assertIn("max_tokens", str(ctx.exception))
+
+    def test_stream_empty_answer(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            return self._sse_response(self._sse(
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ))
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("empty answer", str(ctx.exception))
+
+    def test_stream_deadline_raises_timeout(self) -> None:
+        now = [1000.0]
+
+        def clock() -> float:
+            return now[0]
+
+        class TickingResponse(FakeSSEResponse):
+            def readline(self) -> bytes:
+                now[0] += 10
+                return super().readline()
+
+        response = TickingResponse(
+            [
+                b'data: {"choices": []}\n',
+                b"\n",
+                b'data: {"choices": []}\n',
+                b"\n",
+            ]
+        )
+        with self.assertRaises(TimeoutError):
+            meta_review._stream_completion(response, deadline=1005.0, clock=clock)
+
+    def test_call_nvidia_clock_injection_limits_stream(self) -> None:
+        now = [0.0]
+
+        class TickingResponse(FakeSSEResponse):
+            def readline(self) -> bytes:
+                now[0] += 10
+                return super().readline()
+
+        lines = self._sse({"choices": [{"delta": {"content": "a"}}]}) * 3
+        with mock.patch(
+            "urllib.request.urlopen",
+            lambda req, timeout=0: TickingResponse(list(lines)),
+        ):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia(
+                    "key", prompt="p", model="m", timeout=25, clock=lambda: now[0]
+                )
+        self.assertIn("timed out", str(ctx.exception))
+
+    def test_stream_read_timeout_is_wrapped(self) -> None:
+        response = FakeSSEResponse(
+            [
+                b'data: {"choices": [{"delta": {"content": "part"}}]}\n',
+                b"\n",
+                TimeoutError("The read operation timed out"),
+            ]
+        )
+
+        with mock.patch(
+            "urllib.request.urlopen", lambda req, timeout=0: response
+        ):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("timed out", str(ctx.exception))
+
+    def test_http_504_before_stream_raises_typed_status_error(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            captured["accept"] = req.get_header("Accept")  # type: ignore[attr-defined]
+            raise urllib.error.HTTPError(
+                "https://integrate.api.nvidia.com/v1/chat/completions",
+                504,
+                "Gateway Timeout",
+                hdrs=None,
+                fp=io.BytesIO(b"upstream timeout"),
+            )
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.NvidiaHTTPError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertEqual(ctx.exception.status, 504)
+        self.assertEqual(captured["accept"], "text/event-stream")
+
+
+    def test_stream_error_event_with_string_payload(self) -> None:
+        response = FakeSSEResponse(self._sse({"error": "boom"}))
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertNotIsInstance(ctx.exception, meta_review.NvidiaHTTPError)
+        self.assertIn("NVIDIA stream error: str: boom", str(ctx.exception))
+
+    def test_stream_error_event_uses_top_level_code_fallback(self) -> None:
+        response = FakeSSEResponse(self._sse(
+            {"error": {"message": "gateway"}, "code": 504},
+        ))
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            with self.assertRaises(meta_review.NvidiaHTTPError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertEqual(ctx.exception.status, 504)
+
+    def test_premature_eof_without_finish_reason_fails_closed(self) -> None:
+        response = FakeSSEResponse(self._sse(
+            {"choices": [{"delta": {"content": "partial"}}]},
+        ))
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("ended before completion", str(ctx.exception))
+        # Накопленный content не возвращается и не публикуется.
+        self.assertNotIn("partial", str(ctx.exception))
+
+    def test_done_without_finish_reason_fails_closed(self) -> None:
+        lines = [
+            b'data: {"choices": [{"delta": {"content": "partial"}}]}\n',
+            b"\n",
+            b"data: [DONE]\n",
+            b"\n",
+        ]
+        with mock.patch(
+            "urllib.request.urlopen", lambda req, timeout=0: FakeSSEResponse(lines)
+        ):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("ended before completion", str(ctx.exception))
+
+    def test_done_only_fails_closed(self) -> None:
+        lines = [b"data: [DONE]\n", b"\n"]
+        self.assertEqual(
+            list(meta_review._iter_sse_events(FakeSSEResponse(lines))), []
+        )
+        with mock.patch(
+            "urllib.request.urlopen", lambda req, timeout=0: FakeSSEResponse(lines)
+        ):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("ended before completion", str(ctx.exception))
+
+    def test_done_after_finish_reason_returns_content(self) -> None:
+        lines = self._sse(
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
+        ) + [b"data: [DONE]\n", b"\n"]
+        with mock.patch(
+            "urllib.request.urlopen", lambda req, timeout=0: FakeSSEResponse(lines)
+        ):
+            self.assertEqual(
+                meta_review.call_nvidia("key", prompt="p", model="m"), "ok"
+            )
+
+    def test_done_with_pending_data_dispatches_it_first(self) -> None:
+        # [DONE] без пустой строки после content: pending-событие не теряется.
+        pending = {
+            "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]
+        }
+        lines = [
+            f"data: {json.dumps(pending)}\n".encode("utf-8"),
+            b"data: [DONE]\n",
+        ]
+        self.assertEqual(
+            list(meta_review._iter_sse_events(FakeSSEResponse(lines))),
+            [{"event": "message", "data": pending}],
+        )
+        with mock.patch(
+            "urllib.request.urlopen", lambda req, timeout=0: FakeSSEResponse(lines)
+        ):
+            self.assertEqual(
+                meta_review.call_nvidia("key", prompt="p", model="m"), "ok"
+            )
+
+    def test_non_dict_choice_fails_closed(self) -> None:
+        response = FakeSSEResponse(self._sse({"choices": ["garbage"]}))
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("choices[0]", str(ctx.exception))
+
+    def test_usage_chunk_without_choices_is_skipped(self) -> None:
+        response = FakeSSEResponse(self._sse(
+            {"usage": {"prompt_tokens": 3}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
+        ))
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            self.assertEqual(
+                meta_review.call_nvidia("key", prompt="p", model="m"), "ok"
+            )
+
+    def test_stream_deadline_boundary_equals_is_timeout(self) -> None:
+        # Ровно на deadline бюджет уже истёк: порог >=, а не >.
+        with self.assertRaises(TimeoutError):
+            meta_review._stream_completion(
+                FakeSSEResponse([]), deadline=1000.0, clock=lambda: 1000.0
+            )
+        now = [999.0]
+
+        class TickingResponse(FakeSSEResponse):
+            def readline(self) -> bytes:
+                now[0] = 1000.0
+                return super().readline()
+
+        with self.assertRaises(TimeoutError):
+            meta_review._stream_completion(
+                TickingResponse([b'data: {"choices": []}\n', b"\n"]),
+                deadline=1000.0,
+                clock=lambda: now[0],
+            )
+
+    def test_break_after_finish_reason_fails_closed_without_content(self) -> None:
+        response = FakeSSEResponse([
+            b'data: {"choices": [{"delta": {"content": "partial"}, '
+            b'"finish_reason": "stop"}]}\n',
+            b"\n",
+            ConnectionResetError("connection reset"),
+        ])
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("stream interrupted", str(ctx.exception))
+        self.assertNotIn("partial", str(ctx.exception))
+
+    def test_non_sse_multiline_json_fails_closed(self) -> None:
+        body = json.dumps(
+            {"id": "chatcmpl-1", "choices": [{"message": {"content": "hi"}}]},
+            indent=2,
+        ).encode("utf-8")
+        lines = [line + b"\n" for line in body.splitlines()]
+        with mock.patch(
+            "urllib.request.urlopen", lambda req, timeout=0: FakeSSEResponse(lines)
+        ):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("non-SSE response", str(ctx.exception))
+
+    def test_non_sse_json_array_fails_closed(self) -> None:
+        body = json.dumps([{"choices": []}]).encode("utf-8")
+        with mock.patch(
+            "urllib.request.urlopen",
+            lambda req, timeout=0: FakeSSEResponse([body]),
+        ):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("non-SSE response", str(ctx.exception))
+
+    def test_id_retry_fields_count_as_sse_for_non_sse_detection(self) -> None:
+        # id:/retry: игнорируются по содержимому, но это SSE-поля: обычный
+        # JSON после них не классифицируется как non-SSE.
+        lines = [b"id: 1\n", b"retry: 100\n", b'{"choices": []}\n']
+        self.assertEqual(
+            list(meta_review._iter_sse_events(FakeSSEResponse(lines))), []
+        )
+
+    def test_last_event_without_blank_line_is_dispatched(self) -> None:
+        lines = [
+            b'data: {"choices": [{"delta": {"content": "Hello"}}]}\n',
+            b"\n",
+            b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n',
+        ]
+        with mock.patch(
+            "urllib.request.urlopen", lambda req, timeout=0: FakeSSEResponse(lines)
+        ):
+            self.assertEqual(
+                meta_review.call_nvidia("key", prompt="p", model="m"), "Hello"
+            )
+
+    def test_empty_choices_usage_chunk_and_null_content_ignored(self) -> None:
+        response = FakeSSEResponse(self._sse(
+            {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 1}},
+            {"choices": [{"delta": {"content": None}}]},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
+        ))
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            self.assertEqual(
+                meta_review.call_nvidia("key", prompt="p", model="m"), "ok"
+            )
+
+    def test_finish_reason_only_from_first_choice(self) -> None:
+        response = FakeSSEResponse(self._sse(
+            {"choices": [
+                {"delta": {"content": "x"}},
+                {"delta": {}, "finish_reason": "stop"},
+            ]},
+        ))
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("ended before completion", str(ctx.exception))
+
+    def test_stream_connection_errors_are_wrapped_and_retryable(self) -> None:
+        cases = {
+            "reset": ConnectionResetError("connection reset by peer"),
+            "incomplete": http.client.IncompleteRead(b"chunk", 100),
+            "remote": http.client.RemoteDisconnected("remote end closed connection"),
+        }
+        for name, exc in cases.items():
+            with self.subTest(case=name):
+                response = FakeSSEResponse([
+                    b'data: {"choices": [{"delta": {"content": "p"}}]}\n',
+                    exc,
+                ])
+                with mock.patch(
+                    "urllib.request.urlopen", lambda req, timeout=0: response
+                ):
+                    with self.assertRaises(meta_review.ReviewError) as ctx:
+                        meta_review.call_nvidia("key", prompt="p", model="m")
+                self.assertIsNot(ctx.exception, exc)
+                self.assertIn(
+                    "NVIDIA API stream interrupted", str(ctx.exception)
+                )
+                status, kind, retryable = meta_review._llm_error_diagnostic(
+                    ctx.exception
+                )
+                self.assertEqual(
+                    (status, kind, retryable), (None, "stream_interrupted", True)
+                )
+
+    def test_incomplete_read_with_numeric_text_is_stream_interrupted(self) -> None:
+        # «400 bytes read» в тексте не должен классифицироваться как HTTP 400:
+        # префикс stream interrupted проверяется раньше numeric-эвристики.
+        response = FakeSSEResponse([
+            b'data: {"choices": [{"delta": {"content": "p"}}]}\n',
+            http.client.IncompleteRead(b"x" * 400, 100),
+        ])
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("NVIDIA API stream interrupted", str(ctx.exception))
+        self.assertIn("400 bytes read", str(ctx.exception))
+        self.assertEqual(
+            meta_review._llm_error_diagnostic(ctx.exception),
+            (None, "stream_interrupted", True),
+        )
+
+    def test_urlopen_connection_reset_is_wrapped_and_retryable(self) -> None:
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            raise urllib.error.URLError(ConnectionResetError("connection reset"))
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("NVIDIA API stream interrupted", str(ctx.exception))
+        self.assertEqual(
+            meta_review._llm_error_diagnostic(ctx.exception),
+            (None, "stream_interrupted", True),
+        )
+
+    def test_non_sse_json_response_fails_closed(self) -> None:
+        body = json.dumps({
+            "id": "chatcmpl-1",
+            "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+        }).encode("utf-8")
+        with mock.patch(
+            "urllib.request.urlopen",
+            lambda req, timeout=0: FakeSSEResponse([body]),
+        ):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertIn("non-SSE response", str(ctx.exception))
+
+    def test_partial_content_then_error_does_not_return_content(self) -> None:
+        response = FakeSSEResponse(self._sse(
+            {"choices": [{"delta": {"content": "partial"}}]},
+            {"error": {"code": 504, "message": "gateway"}},
+        ))
+        with mock.patch("urllib.request.urlopen", lambda req, timeout=0: response):
+            with self.assertRaises(meta_review.NvidiaHTTPError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertEqual(ctx.exception.status, 504)
 
 
 class VerdictParseTest(unittest.TestCase):
@@ -1922,6 +2523,162 @@ class MetaReviewRetry5xxTest(unittest.TestCase):
                 ("fb-one", 2, 504, "http_5xx"),
             ],
         )
+
+    def test_504_budget_1500_exhausts_two_models(self) -> None:
+        # Каждый 504-вызов съедает ~302с (gateway deadline): в бюджете 1500
+        # успевают по 2 попытки у двух моделей, дальше unavailable.
+        gh = FakeGH()
+        clock = FakeClock()
+        calls: list[str] = []
+        sleeps: list[float] = []
+        timeouts: list[int] = []
+
+        def dead_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            timeout = kwargs["timeout"]
+            timeouts.append(timeout)
+            # 504 приходит на ~302с (gateway deadline): каждый вызов
+            # выжигает свои 302с, что бы ни оставалось в бюджете.
+            clock.advance(302)
+            raise meta_review.NvidiaHTTPError(504, "gateway timeout")
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=dead_llm,
+            fallback_models=["fb-one"],
+            max_attempts=2,
+            budget_seconds=1500,
+            llm_timeout=600,
+            publish_reserve_seconds=60,
+            clock=clock,
+            sleep=self._advancing_sleeper(clock, sleeps),
+            retry_backoff_seconds=lambda: 7.0,
+        )
+
+        self.assertEqual(calls, [self.PRIMARY, self.PRIMARY, "fb-one", "fb-one"])
+        # Backoff 7с только после 1-й попытки каждой модели.
+        self.assertEqual(sleeps, [7.0, 7.0])
+        # timeout попытки = min(llm_timeout=600, remaining - reserve=60).
+        # Перед 4-й попыткой remaining = 1500 - 3*302 - 2*7 = 580 → 520.
+        # Любой сдвиг бюджета/резерва/llm_timeout/backoff меняет эти числа.
+        self.assertEqual(timeouts, [600, 600, 600, 520])
+        self.assertEqual(
+            [
+                (a["model"], a["attempt"], a["duration_ms"])
+                for a in result["model_attempts"]
+            ],
+            [
+                (self.PRIMARY, 1, 302_000),
+                (self.PRIMARY, 2, 302_000),
+                ("fb-one", 1, 302_000),
+                ("fb-one", 2, 302_000),
+            ],
+        )
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        # Цепочку остановил лимит попыток, а не бюджет: remaining ещё 278с.
+        self.assertIn("all models failed", result["reasons"][0])
+
+    def test_504_budget_700_stops_after_first_fallback_attempt(self) -> None:
+        # Бюджет 700: после [P,P] (302+7+302) остаётся ~89с → attempt_timeout
+        # для fb-one = 89 - reserve 60 = 29с. Вызов честно исчерпывает этот
+        # timeout (TimeoutError), после чего остаток < 60 → budget exhausted.
+        gh = FakeGH()
+        clock = FakeClock()
+        calls: list[str] = []
+        sleeps: list[float] = []
+        timeouts: list[int] = []
+
+        def dead_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            timeout = kwargs["timeout"]
+            timeouts.append(timeout)
+            clock.advance(302)
+            raise meta_review.NvidiaHTTPError(504, "gateway timeout")
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=dead_llm,
+            fallback_models=["fb-one"],
+            max_attempts=2,
+            budget_seconds=700,
+            llm_timeout=600,
+            publish_reserve_seconds=60,
+            clock=clock,
+            sleep=self._advancing_sleeper(clock, sleeps),
+            retry_backoff_seconds=lambda: 7.0,
+        )
+
+        self.assertEqual(calls, [self.PRIMARY, self.PRIMARY, "fb-one"])
+        self.assertEqual(timeouts, [600, 331, 29])
+        self.assertEqual(sleeps, [7.0])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("budget exhausted", result["reasons"][0])
+
+    def test_mid_stream_timeout_retries_same_model_and_approves(self) -> None:
+        # Интеграционный: настоящий call_nvidia + stateful fake_urlopen.
+        # 1-й вызов обрывается mid-stream TimeoutError (wrapped ReviewError
+        # содержит «timed out» → retryable timeout), 2-й отдаёт полный SSE.
+        gh = FakeGH()
+        clock = FakeClock()
+        sleeps: list[float] = []
+        answer = json.dumps({"verdict": "approve", "reasons": ["ок"]})
+        responses = [
+            FakeSSEResponse([
+                b'data: {"choices": [{"delta": {"content": "par"}}]}\n',
+                b"\n",
+                TimeoutError("The read operation timed out"),
+            ]),
+            FakeSSEResponse([
+                b"data: "
+                + json.dumps(
+                    {"choices": [{"delta": {"content": answer}}]}
+                ).encode("utf-8")
+                + b"\n",
+                b"\n",
+                b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n',
+                b"\n",
+            ]),
+        ]
+        urlopen_calls: list[str] = []
+
+        def fake_urlopen(req: object, timeout: int = 0) -> FakeSSEResponse:
+            urlopen_calls.append("call")
+            return responses.pop(0)
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = meta_review.review_pull(
+                gh,
+                repo=REPO,
+                pr_number=7,
+                review_api_key="secret",
+                model=self.PRIMARY,
+                llm=meta_review.call_nvidia,
+                clock=clock,
+                sleep=self._advancing_sleeper(clock, sleeps),
+                retry_backoff_seconds=lambda: 7.0,
+            )
+
+        self.assertEqual(len(urlopen_calls), 2)
+        self.assertEqual(
+            [a["attempt"] for a in result["model_attempts"]], [1, 2]
+        )
+        self.assertEqual(result["model_attempts"][0]["error_kind"], "timeout")
+        self.assertIsNone(result["model_attempts"][0]["error_status"])
+        self.assertTrue(result["model_attempts"][1]["ok"])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "success")
 
     def test_4xx_not_retried_same_model(self) -> None:
         for status in (400, 401, 404):
