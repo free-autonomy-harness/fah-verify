@@ -123,6 +123,13 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("MANAGE_APP_ID", text)
         self.assertNotIn("MANAGE_APP_PRIVATE_KEY", text)
+        # Id — только REVIEWER_APP_ID, без fallback на организационный
+        # APP_ID. Приватный ключ — существующий организационный
+        # APP_PRIVATE_KEY (ключ reviewer App); отдельный секрет не нужен,
+        # от подмены защищает pin id (preflight + GET /app ниже).
+        self.assertNotIn("secrets.APP_ID", text)
+        self.assertNotIn("REVIEWER_APP_PRIVATE_KEY", text)
+        self.assertIn("secrets.APP_PRIVATE_KEY", text)
 
         doc = _workflow()
         token = _step(doc, "Reviewer App token")
@@ -131,13 +138,93 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             with_values["app-id"],
             "${{ secrets.REVIEWER_APP_ID }}",
         )
-        self.assertNotIn("secrets.APP_ID }}", text)
         self.assertEqual(
             with_values["private-key"],
-            "${{ secrets.REVIEWER_APP_PRIVATE_KEY || secrets.APP_PRIVATE_KEY }}",
+            "${{ secrets.APP_PRIVATE_KEY }}",
         )
         self.assertEqual(
             with_values["repositories"], "${{ steps.pr.outputs.repositories }}"
+        )
+        self.assertEqual(with_values["permission-contents"], "read")
+        self.assertEqual(with_values["permission-checks"], "write")
+        self.assertEqual(with_values["permission-issues"], "read")
+        self.assertEqual(with_values["permission-pull-requests"], "write")
+
+    def test_reviewer_token_identity_is_verified_after_issue(self) -> None:
+        doc = _workflow()
+        steps = _steps(doc)
+        names = [step.get("name") for step in steps]
+        identity_step = _step(doc, "Verify reviewer App token identity")
+
+        self.assertLess(
+            names.index("Reviewer App token"),
+            names.index("Verify reviewer App token identity"),
+            "identity-check обязан идти после выпуска токена",
+        )
+        self.assertLess(
+            names.index("Verify reviewer App token identity"),
+            names.index("Review PR"),
+            "identity-check обязан блокировать review при несовпадении",
+        )
+        self.assertLess(
+            names.index("Verify reviewer App token identity"),
+            names.index("Fallback failure check run"),
+            "fallback failure check остаётся страховкой после identity-check",
+        )
+        self.assertNotIn("always()", str(identity_step.get("if") or ""))
+
+        env = identity_step["env"]
+        self.assertEqual(
+            env["EXPECTED_APP_ID"], "${{ vars.EXPECTED_REVIEWER_APP_ID }}"
+        )
+        self.assertEqual(
+            env["APP_PRIVATE_KEY"],
+            "${{ secrets.APP_PRIVATE_KEY }}",
+        )
+        # Выпущенный installation-токен для /app больше не используется.
+        self.assertNotIn("GH_TOKEN", env)
+
+        run = identity_step["run"]
+        self.assertEqual(run.strip(), "python scripts/reviewer_app_identity.py")
+        self.assertNotIn("${{", run)
+
+        # Логика шага живёт в скрипте-помощнике: RS256 JWT из приватного
+        # ключа (openssl subprocess, без новых зависимостей), GET /app,
+        # сверка id; несуществующего /installation больше нет нигде.
+        script = (ROOT / "scripts" / "reviewer_app_identity.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("https://api.github.com/app", script)
+        self.assertNotIn("api.github.com/installation", script)
+        self.assertNotIn("/installation", script)
+        self.assertIn("RS256", script)
+        self.assertIn("openssl", script)
+        self.assertIn("dgst", script)
+        # Ключ читается из env APP_PRIVATE_KEY (существующий организационный
+        # секрет reviewer App); выделенного секрета больше нет.
+        self.assertIn('os.environ.get("APP_PRIVATE_KEY"', script)
+        self.assertNotIn("REVIEWER_APP_PRIVATE_KEY", script)
+        # В лог — только постоянные строки match/mismatch: ни id, ни ключ,
+        # ни JWT, ни payload в print-выводе не участвуют.
+        print_lines = [line for line in script.splitlines() if "print(" in line]
+        self.assertTrue(print_lines)
+        for line in print_lines:
+            self.assertNotIn("expected", line)
+            self.assertNotIn("actual", line)
+            self.assertNotIn("payload", line)
+            self.assertNotIn("os.environ", line)
+            self.assertNotIn("{token}", line)
+            self.assertNotIn("jwt_token", line)
+            self.assertNotIn("private_key", line)
+
+        # Fallback failure check по-прежнему fail-closed: always() +
+        # публикация failure, если review не отчитался (в т.ч. упал
+        # на identity-check до Review PR).
+        fallback = _step(doc, "Fallback failure check run")
+        self.assertIn("always()", str(fallback["if"]))
+        self.assertIn("steps.review.outputs.check_posted", str(fallback["if"]))
+        self.assertEqual(
+            fallback["env"]["GH_TOKEN"], "${{ steps.work.outputs.token }}"
         )
 
     def test_review_pr_env_pins_qualitative_model_chain_defaults(self) -> None:

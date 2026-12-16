@@ -40,7 +40,8 @@ class VerifyImmunityTest(unittest.TestCase):
     def test_meta_review_token_has_pr_comment_permissions(self) -> None:
         # GitHub App публикует комментарий к PR через issue-comment API.
         # Без effective pull_requests:write workflow получает 403, поэтому
-        # причины вердикта не видны в PR.
+        # причины вердикта не видны в PR. issues достаточно в read: он нужен
+        # только для чтения issue-контекста, запись не требуется.
         workflow = yaml.safe_load(
             (ROOT / ".github" / "workflows" / "meta-review.yml").read_text(
                 encoding="utf-8"
@@ -53,14 +54,24 @@ class VerifyImmunityTest(unittest.TestCase):
             if step.get("uses", "").startswith("actions/create-github-app-token@")
         )
         token_with = token_step["with"]
+        self.assertEqual(
+            token_with["app-id"], "${{ secrets.REVIEWER_APP_ID }}"
+        )
+        self.assertEqual(
+            token_with["private-key"],
+            "${{ secrets.APP_PRIVATE_KEY }}",
+        )
         self.assertEqual(token_with["permission-contents"], "read")
         self.assertEqual(token_with["permission-checks"], "write")
-        self.assertEqual(token_with["permission-issues"], "write")
+        self.assertEqual(token_with["permission-issues"], "read")
         self.assertEqual(token_with["permission-pull-requests"], "write")
 
     def test_meta_review_app_identity_preflight(self) -> None:
         # Preflight обязан проверить явно заданный reviewer App до создания
         # токена: ID fallback на APP_ID не должен молча принять чужой App.
+        # Приватный ключ — существующий организационный APP_PRIVATE_KEY
+        # (ключ reviewer App); от его подмены защищает pin по id, а не
+        # отдельный секрет.
         workflow = yaml.safe_load(
             (ROOT / ".github" / "workflows" / "meta-review.yml").read_text(
                 encoding="utf-8"
@@ -80,13 +91,23 @@ class VerifyImmunityTest(unittest.TestCase):
             env["EXPECTED_APP_ID"],
             "${{ vars.EXPECTED_REVIEWER_APP_ID }}",
         )
+        self.assertEqual(
+            env["APP_PRIVATE_KEY"],
+            "${{ secrets.APP_PRIVATE_KEY }}",
+        )
         run = preflight["run"]
         self.assertIn('[ -z "$SELECTED_APP_ID" ] || [ -z "$EXPECTED_APP_ID" ]', run)
+        self.assertIn('[ -z "$APP_PRIVATE_KEY" ]', run)
         self.assertIn('[ "$SELECTED_APP_ID" != "$EXPECTED_APP_ID" ]', run)
         self.assertIn("exit 1", run)
-        # Секрет не печатается: значения идут только через env.
+        # Секрет не печатается: значения идут только через env; приватный
+        # ключ встречается в run ровно один раз — в проверке непустоты.
         self.assertNotIn("secrets.", run)
         self.assertNotIn("$SELECTED_APP_ID", run.replace('"$SELECTED_APP_ID"', ""))
+        self.assertNotIn(
+            "$APP_PRIVATE_KEY",
+            run.replace('[ -z "$APP_PRIVATE_KEY" ]', ""),
+        )
         token_step = next(
             step
             for step in steps
