@@ -116,6 +116,26 @@ DIFF_TRUNCATED_HEADER = (
     "остаток не виден ревьюеру)"
 )
 DIFF_TRUNCATED_MARKER = "... (diff обрезан)"
+# Групповое ревью diff'а по файлам (T10). Включается только для
+# неусечённого diff'а в коридоре (CHUNK_THRESHOLD_CHARS, MAX_DIFF_CHARS]:
+# меньше порога — прежний single-call дешевле, больше лимита — diff уже
+# усечён и approve запрещён. Чанкинг не меняет ни цепочку моделей, ни
+# check-run: он лишь делит ОДИН review на несколько вызовов модели.
+# CHUNK_MAX_CHARS — мягкий лимит упаковки: hunk нельзя разрезать, поэтому
+# одиночный файл больше лимита идёт отдельным oversized-чанком, а жёстким
+# пределом остаётся MAX_DIFF_CHARS. Env-переопределения
+# REVIEW_CHUNK_THRESHOLD_CHARS / REVIEW_CHUNK_MAX_CHARS / REVIEW_MAX_CHUNKS
+# валидируются через _resolve_int (мусор → ReviewError → unavailable).
+CHUNK_THRESHOLD_CHARS = 60_000
+CHUNK_MAX_CHARS = 40_000
+MAX_CHUNKS = 8
+_MAX_CHUNK_THRESHOLD = MAX_DIFF_CHARS
+_MAX_CHUNK_CHARS = MAX_DIFF_CHARS
+_MAX_CHUNKS_CAP = 32
+# Файловая секция unified diff'а начинается строкой ``diff --git ``. Якорь
+# на начало строки обязателен: в hunk-контенте такая строка всегда имеет
+# префикс ' ', '+' или '-'.
+_DIFF_GIT_HEADER_RE = re.compile(r"^diff --git ", re.MULTILINE)
 MAX_LESSON_CHARS = 16_000
 MAX_TITLE_CHARS = 500
 MAX_BODY_CHARS = 4_000
@@ -580,6 +600,245 @@ def format_files_manifest(files: list[str] | None) -> str:
     о файлах за пределами показанного префикса). Формат — как в manual-channel.
     """
     return "\n".join(f"- {name}" for name in (files or []))
+
+
+# ------------------------------------------------------- diff chunking (T10)
+@dataclass(frozen=True)
+class DiffChunk:
+    """Один фрагмент diff'а для отдельного вызова модели.
+
+    ``index`` 1-based, ``total`` — число фрагментов плана, ``files`` — пути,
+    попавшие в текст (для детерминированной метки «фрагмент i/N»), ``text``
+    — склеенные файловые секции без потерь и переупорядочивания.
+    """
+
+    index: int
+    total: int
+    files: tuple[str, ...]
+    text: str
+
+
+@dataclass(frozen=True)
+class ChunkOutcome:
+    """Вердикт одного фрагмента: домен ``approve``/``reject``/``unavailable``.
+
+    ``reasons`` и ``model`` — диагностика для summary; сырой prompt/diff в
+    результат не попадает.
+    """
+
+    index: int
+    total: int
+    verdict: str
+    reasons: tuple[str, ...] = ()
+    model: str = ""
+
+
+def _join_segments(segments: Iterable[str]) -> str:
+    """Склеить секции, гарантируя перевод строки между ними."""
+    text = ""
+    for segment in segments:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += segment
+    return text
+
+
+def _section_path(header: str, segment: str) -> str:
+    """Имя файла секции: ``+++ b/...`` → ``rename to`` → заголовок ``diff --git``."""
+    for line in segment.splitlines():
+        if line.startswith("@@"):
+            break
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target.startswith("b/"):
+                return target[2:]
+            if target == "/dev/null":
+                break
+        if line.startswith("rename to "):
+            return line[len("rename to "):].strip()
+    content = header.strip()
+    if content.startswith("diff --git "):
+        content = content[len("diff --git "):]
+    if content.startswith('"'):
+        # git квотирует имена со спецсимволами: "a/old name" "b/new name".
+        parts = content.split('" "')
+        if len(parts) == 2:
+            content = parts[1]
+        content = content.strip('"')
+    if content.startswith("b/"):
+        return content[2:]
+    marker = content.rfind(" b/")
+    if marker >= 0:
+        return content[marker + 3:]
+    if content.startswith("a/"):
+        return content[2:]
+    return content
+
+
+def split_diff_files(diff: str) -> list[tuple[str, str]]:
+    """Разбить raw diff на файловые секции ``[(path, segment)]``.
+
+    Секция начинается строкой ``diff --git`` (якорь на начало строки, чтобы
+    не резать hunk-контент) и включает свои hunk'и, rename/binary-строки и
+    маркер ``\\ No newline at end of file``. Текст до первой секции
+    (preamble) не выбрасывается. Diff без ``diff --git`` (не git-формат) —
+    один сегмент ``("<diff>", text)``. Пустой diff → [].
+    """
+    text = diff or ""
+    if not text:
+        return []
+    starts = [match.start() for match in _DIFF_GIT_HEADER_RE.finditer(text)]
+    if not starts:
+        return [("<diff>", text)]
+    sections: list[tuple[str, str]] = []
+    if starts[0] > 0:
+        sections.append(("<preamble>", text[: starts[0]]))
+    for position, start in enumerate(starts):
+        end = starts[position + 1] if position + 1 < len(starts) else len(text)
+        segment = text[start:end]
+        header = segment.splitlines()[0] if segment.splitlines() else ""
+        sections.append((_section_path(header, segment), segment))
+    return sections
+
+
+def group_diff_chunks(
+    sections: Iterable[tuple[str, str]],
+    *,
+    max_chars: int = CHUNK_MAX_CHARS,
+) -> list[list[tuple[str, str]]]:
+    """Упаковать файловые секции в группы в исходном порядке.
+
+    ``max_chars`` — мягкий лимит: жадная упаковка не превышает его, пока
+    каждый сегмент в него помещается. Сегмент больше лимита не режется
+    (hunk нельзя делить, файлы нельзя терять) и идёт отдельной
+    oversized-группой; жёсткий предел остаётся MAX_DIFF_CHARS. Пустой
+    вход → [].
+    """
+    groups: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    current_len = 0
+    for raw_path, raw_segment in sections:
+        path = str(raw_path)
+        segment = str(raw_segment)
+        if not segment:
+            continue
+        if len(segment) > max_chars:
+            if current:
+                groups.append(current)
+                current, current_len = [], 0
+            groups.append([(path, segment)])
+            continue
+        separator = 1 if current and not current[-1][1].endswith("\n") else 0
+        if current and current_len + separator + len(segment) > max_chars:
+            groups.append(current)
+            current, current_len = [], 0
+            separator = 0
+        current.append((path, segment))
+        current_len += separator + len(segment)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def plan_diff_chunks(
+    diff: str,
+    *,
+    truncated: bool = False,
+    threshold: int = CHUNK_THRESHOLD_CHARS,
+    max_chars: int = CHUNK_MAX_CHARS,
+    max_chunks: int = MAX_CHUNKS,
+) -> list[DiffChunk] | None:
+    """Спланировать чанки или вернуть None (прежний single-call путь).
+
+    None: diff усечён (approve и так запрещён), пуст, не длиннее порога,
+    длиннее MAX_DIFF_CHARS (его судьба — truncation-путь), разбиение дало
+    0/1 чанк, отдельный сегмент больше MAX_DIFF_CHARS или чанков больше
+    ``max_chunks``. Чанкинг — оптимизация под gateway timeout, а не второй
+    контракт: при переполнении cap'а файлы не отбрасываются и чанк не
+    раздувается сверх MAX_DIFF_CHARS, а review идёт прежним single-call
+    путём (он тоже fail-closed: approve без разобранного вердикта невозможен).
+    """
+    if truncated:
+        return None
+    text = diff or ""
+    if not text.strip():
+        return None
+    if len(text) <= threshold or len(text) > MAX_DIFF_CHARS:
+        return None
+    sections = split_diff_files(text)
+    if any(len(segment) > MAX_DIFF_CHARS for _path, segment in sections):
+        return None
+    groups = group_diff_chunks(sections, max_chars=max_chars)
+    if len(groups) <= 1 or len(groups) > max_chunks:
+        return None
+    total = len(groups)
+    return [
+        DiffChunk(
+            index=index,
+            total=total,
+            files=tuple(path for path, _segment in group),
+            text=_join_segments(segment for _path, segment in group),
+        )
+        for index, group in enumerate(groups, start=1)
+    ]
+
+
+def _chunk_prompt(prompt: str, chunk: DiffChunk) -> str:
+    """Добавить к chunk-prompt детерминированную метку «фрагмент i/N».
+
+    Метка ставится ВНЕ diff-текста: сам сегмент остаётся байт-в-байт и не
+    может быть усечён этой строкой.
+    """
+    return (
+        f"{prompt}\n\n---\n"
+        f"Это фрагмент {chunk.index}/{chunk.total} diff'а. "
+        "Полный манифест файлов PR — в блоке файлов выше; "
+        "в этом фрагменте: " + ", ".join(chunk.files) + "."
+    )
+
+
+def _chunk_table(outcomes: Iterable[ChunkOutcome]) -> str:
+    """Компактная chunk-таблица для summary: индексы и вердикты, без diff."""
+    return "chunks: " + " ".join(
+        f"{item.index}/{item.total}={item.verdict}" for item in outcomes
+    )
+
+
+def aggregate_chunk_outcomes(outcomes: Iterable[ChunkOutcome]) -> str:
+    """Свернуть вердикты чанков: reject > unavailable > approve.
+
+    Любой reject → reject: при early-stop reject список частичный, но
+    reject в нём уже есть и доминирует. Иначе любой unavailable →
+    unavailable. Approve возможен только при полном покрытии (каждый
+    ``index`` из 1..``total`` ровно один раз, все approve): частичный
+    список без reject не доказывает approve. Пустой список →
+    ``ReviewError`` (агрегировать нечего).
+    """
+    items = list(outcomes)
+    if not items:
+        raise ReviewError("cannot aggregate an empty chunk outcome list")
+    verdicts = [str(item.verdict).strip().lower() for item in items]
+    if any(verdict == "reject" for verdict in verdicts):
+        return "reject"
+    if any(verdict != "approve" for verdict in verdicts):
+        return "unavailable"
+    totals = {item.total for item in items}
+    if len(totals) != 1:
+        return "unavailable"
+    total = next(iter(totals))
+    if len(items) != total or sorted(item.index for item in items) != list(
+        range(1, total + 1)
+    ):
+        return "unavailable"
+    return "approve"
+
+
+def finalize_verdict(verdict: str, *, truncated: bool = False) -> str:
+    """Финальный вердикт: усечённый diff запрещает approve (→ reject)."""
+    value = str(verdict or "").strip().lower()
+    if truncated and value == "approve":
+        return "reject"
+    return value
 
 
 def files_without_patch(files_raw: list[dict[str, Any]]) -> list[str]:
@@ -1116,6 +1375,9 @@ class ReviewLLMConfig:
     budget_seconds: int
     llm_timeout: int
     publish_reserve_seconds: int
+    chunk_threshold_chars: int = CHUNK_THRESHOLD_CHARS
+    chunk_max_chars: int = CHUNK_MAX_CHARS
+    max_chunks: int = MAX_CHUNKS
 
 
 def _validate_model_name(name: object, *, field: str) -> str:
@@ -1248,6 +1510,9 @@ def review_config_from_env(
     budget_seconds: int | None = None,
     llm_timeout: int | None = None,
     publish_reserve_seconds: int | None = None,
+    chunk_threshold_chars: int | None = None,
+    chunk_max_chars: int | None = None,
+    max_chunks: int | None = None,
 ) -> ReviewLLMConfig:
     """Собрать конфигурацию цепочки: явный аргумент > env > default.
 
@@ -1255,7 +1520,9 @@ def review_config_from_env(
     (default 2), ``REVIEW_BUDGET_SECONDS`` (default 1500 — бюджет от начала
     review), ``REVIEW_LLM_TIMEOUT`` (default 600 на попытку),
     ``REVIEW_PUBLISH_RESERVE_SECONDS`` (default 60; алиас
-    ``REVIEW_PUBLISH_RESERVE``). Любой мусор — ``ReviewError``.
+    ``REVIEW_PUBLISH_RESERVE``), ``REVIEW_CHUNK_THRESHOLD_CHARS`` /
+    ``REVIEW_CHUNK_MAX_CHARS`` / ``REVIEW_MAX_CHUNKS`` (порог и лимиты
+    чанкинга diff). Любой мусор — ``ReviewError``.
     """
     source: Mapping[str, Any] = os.environ if env is None else env
     reserve_raw: object = source.get("REVIEW_PUBLISH_RESERVE_SECONDS")
@@ -1296,6 +1563,30 @@ def review_config_from_env(
             default=PUBLISH_RESERVE_SECONDS,
             minimum=0,
             maximum=_MAX_PUBLISH_RESERVE_SECONDS,
+        ),
+        chunk_threshold_chars=_resolve_int(
+            chunk_threshold_chars,
+            source.get("REVIEW_CHUNK_THRESHOLD_CHARS"),
+            name="REVIEW_CHUNK_THRESHOLD_CHARS",
+            default=CHUNK_THRESHOLD_CHARS,
+            minimum=0,
+            maximum=_MAX_CHUNK_THRESHOLD,
+        ),
+        chunk_max_chars=_resolve_int(
+            chunk_max_chars,
+            source.get("REVIEW_CHUNK_MAX_CHARS"),
+            name="REVIEW_CHUNK_MAX_CHARS",
+            default=CHUNK_MAX_CHARS,
+            minimum=1,
+            maximum=_MAX_CHUNK_CHARS,
+        ),
+        max_chunks=_resolve_int(
+            max_chunks,
+            source.get("REVIEW_MAX_CHUNKS"),
+            name="REVIEW_MAX_CHUNKS",
+            default=MAX_CHUNKS,
+            minimum=1,
+            maximum=_MAX_CHUNKS_CAP,
         ),
     )
 
@@ -1387,6 +1678,202 @@ def parse_verdict(content: str) -> tuple[str, list[str]]:
     if not reasons:
         raise ReviewError("reviewer answer has no usable reasons")
     return verdict, reasons
+
+
+def _run_review_unit(
+    prompt: str,
+    *,
+    llm: Any,
+    review_api_key: str,
+    models: list[str],
+    cfg: ReviewLLMConfig,
+    review_started: float,
+    clock_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+    retry_backoff: Callable[[], float],
+    accepts_timeout: bool,
+    attempts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Прогнать ОДИН prompt через цепочку моделей в общем бюджете review.
+
+    Возвращает ``{"verdict": approve|reject|unavailable, "reasons": [...],
+    "model": <модель вердикта или "">, "budget_exhausted": bool}``.
+    ``attempts`` пополняется записями прежнего формата. Бюджет считается от
+    ``review_started``, поэтому несколько вызовов (чанков) делят одни часы:
+    timeout каждой попытки = ``min(llm_timeout, remaining - reserve)``.
+    """
+    last_exc: Exception | None = None
+    budget_exhausted = False
+    last_detail = "no attempt made"
+
+    def _remaining_seconds() -> float:
+        return cfg.budget_seconds - (float(clock_fn()) - review_started)
+
+    def _duration_ms(started_at: float) -> int:
+        return max(0, int(round((float(clock_fn()) - started_at) * 1000)))
+
+    for attempt_model in models:
+        if budget_exhausted:
+            break
+        # model_attempt=1 — основной вызов; =2 — единственный повтор ТОЙ ЖЕ
+        # модели при transient 5xx/read timeout. Distinct-модели ограничены
+        # срезом models[:max_attempts] у вызывающего: повтор не даёт
+        # появиться третьей модели.
+        for model_attempt in range(1, MAX_RETRY_PER_MODEL + 2):
+            remaining = _remaining_seconds()
+            if remaining < MIN_REMAINING_SECONDS:
+                # Остатка не хватит даже на минимальную попытку и
+                # публикацию — цепочку останавливаем без вызова.
+                budget_exhausted = True
+                break
+            attempt_timeout = min(
+                cfg.llm_timeout,
+                int(remaining - cfg.publish_reserve_seconds),
+            )
+            if attempt_timeout <= 0:
+                budget_exhausted = True
+                break
+            attempt_started = float(clock_fn())
+            try:
+                if accepts_timeout:
+                    answer = llm(
+                        review_api_key,
+                        prompt=prompt,
+                        model=attempt_model,
+                        timeout=attempt_timeout,
+                    )
+                else:
+                    answer = llm(
+                        review_api_key,
+                        prompt=prompt,
+                        model=attempt_model,
+                    )
+            except Exception as exc:  # noqa: BLE001 — недоступность модели
+                # Read timeout / HTTP / пустой ответ reasoning-модели и
+                # прочие сбои вызова — недоступность МОДЕЛИ, а не вердикт.
+                # Только 5xx/read timeout получают один повтор той же
+                # модели (с backoff в бюджете); 4xx и прочие — сразу
+                # переход к следующей модели.
+                status, kind, retryable = _llm_error_diagnostic(exc)
+                sanitized = _sanitized_error(exc, status, kind)
+                last_exc = exc
+                last_detail = sanitized
+                attempts.append(
+                    {
+                        "model": attempt_model,
+                        "attempt": model_attempt,
+                        "ok": False,
+                        "duration_ms": _duration_ms(attempt_started),
+                        "error": sanitized,
+                        "error_status": status,
+                        "error_kind": kind,
+                    }
+                )
+                print(
+                    f"meta_review: model {attempt_model} "
+                    f"attempt={model_attempt} unavailable: {sanitized}",
+                    file=sys.stderr,
+                )
+                if retryable and model_attempt == 1:
+                    remaining_now = _remaining_seconds()
+                    if remaining_now < MIN_REMAINING_SECONDS:
+                        budget_exhausted = True
+                        break
+                    try:
+                        backoff = retry_backoff()
+                    except Exception as backoff_exc:  # noqa: BLE001
+                        b_status, b_kind, _b_retry = _llm_error_diagnostic(
+                            backoff_exc
+                        )
+                        last_exc = backoff_exc
+                        last_detail = _sanitized_error(backoff_exc, b_status, b_kind)
+                        break
+                    projected = remaining_now - backoff
+                    if (
+                        projected < MIN_REMAINING_SECONDS
+                        or projected - cfg.publish_reserve_seconds < 1
+                    ):
+                        budget_exhausted = True
+                        break
+                    try:
+                        sleep_fn(backoff)
+                    except Exception as sleep_exc:  # noqa: BLE001
+                        # Сбой самого backoff — fail-closed: повтор не
+                        # делаем, идём к следующей модели.
+                        s_status, s_kind, _s_retry = _llm_error_diagnostic(sleep_exc)
+                        last_exc = sleep_exc
+                        last_detail = _sanitized_error(sleep_exc, s_status, s_kind)
+                        break
+                    continue
+                break
+            # Ответ получен, но ещё не разобран: непарсимый ответ — тоже
+            # недоступность модели, пробуем следующую. Слепого повтора той
+            # же модели при парсинге нет. Распарсенный verdict финален.
+            try:
+                verdict, reasons = parse_verdict(answer)
+            except ReviewError as exc:
+                sanitized = _sanitized_error(exc, None, "parse_error")
+                last_exc = exc
+                last_detail = sanitized
+                attempts.append(
+                    {
+                        "model": attempt_model,
+                        "attempt": model_attempt,
+                        "ok": False,
+                        "duration_ms": _duration_ms(attempt_started),
+                        "error": sanitized,
+                        "error_status": None,
+                        "error_kind": "parse_error",
+                    }
+                )
+                print(
+                    f"meta_review: model {attempt_model} "
+                    f"attempt={model_attempt} returned an "
+                    f"unparsable answer: {sanitized}",
+                    file=sys.stderr,
+                )
+                break
+            attempts.append(
+                {
+                    "model": attempt_model,
+                    "attempt": model_attempt,
+                    "ok": True,
+                    "duration_ms": _duration_ms(attempt_started),
+                }
+            )
+            return {
+                "verdict": verdict,
+                "reasons": reasons,
+                "model": attempt_model,
+                "budget_exhausted": False,
+            }
+    detail = last_detail if last_exc is not None else "no attempt made"
+    if budget_exhausted:
+        reasons = [
+            "reviewer unavailable: review budget exhausted "
+            f"(budget {cfg.budget_seconds}s, attempted {len(attempts)} "
+            f"attempts across {len(models)} models: "
+            + ", ".join(models)
+            + f"); last error: {detail}"
+        ]
+    elif last_exc is None:
+        reasons = [
+            "reviewer unavailable: all models failed ("
+            + ", ".join(models)
+            + "); last error: no reviewer model configured"
+        ]
+    else:
+        reasons = [
+            "reviewer unavailable: all models failed ("
+            + ", ".join(models)
+            + f"); last error: {detail}"
+        ]
+    return {
+        "verdict": "unavailable",
+        "reasons": reasons,
+        "model": "",
+        "budget_exhausted": budget_exhausted,
+    }
 
 
 # ------------------------------------------------------------------- verdicts
@@ -1716,6 +2203,14 @@ def review_pull(
                     )
             return prepared, truncated
 
+        # Сборщик chunk-prompt'ов того же режима: чанкинг не меняет ни
+        # контекст (issue/lesson/channel), ни полный манифест файлов — только
+        # значение {{DIFF}}. Чанкуются все четыре режима (план
+        # mode-independent), но meta-edit/target-register по своим guard'ам
+        # меняют ровно один файл, поэтому там план всегда None и работает
+        # прежний single-call путь; реально дробятся kernel/manual diff'ы.
+        chunk_builder: Callable[[str], str] | None = None
+
         if mode == "target-register":
             check_kernel_files(file_names)
             check_target_register_files(pr, file_names)
@@ -1761,6 +2256,18 @@ def review_pull(
                 files=file_names,
                 diff_truncated=is_truncated,
             )
+
+            def chunk_builder(chunk: str) -> str:
+                return build_target_register_prompt(
+                    template,
+                    issue_title=issue_title,
+                    issue_body=issue_body,
+                    diff=chunk,
+                    title=str(pr.get("title") or ""),
+                    body=body,
+                    alias=alias,
+                    files=file_names,
+                )
         elif mode == "kernel":
             check_kernel_files(file_names)
             issue_number = extract_issue_number(pr)
@@ -1799,6 +2306,17 @@ def review_pull(
                 files=file_names,
                 diff_truncated=is_truncated,
             )
+
+            def chunk_builder(chunk: str) -> str:
+                return build_kernel_prompt(
+                    template,
+                    issue_title=issue_title,
+                    issue_body=issue_body,
+                    diff=chunk,
+                    title=str(pr.get("title") or ""),
+                    body=body,
+                    files=file_names,
+                )
         elif mode == MODE_MANUAL_CHANNEL:
             if not file_names:
                 raise ReviewError("manual-channel PR has no changed files")
@@ -1864,6 +2382,21 @@ def review_pull(
                 body=body,
                 diff_truncated=is_truncated,
             )
+
+            def chunk_builder(chunk: str) -> str:
+                return build_manual_channel_prompt(
+                    template,
+                    channel_id=channel_id,
+                    issue_title=issue_title,
+                    issue_body=issue_body,
+                    issue_repo=issue_repo,
+                    issue_number=issue_number,
+                    head_sha=publication_sha,
+                    files=file_names,
+                    diff=chunk,
+                    title=title,
+                    body=body,
+                )
         else:
             check_allow_list(file_names)
 
@@ -1902,7 +2435,17 @@ def review_pull(
                 diff_truncated=is_truncated,
             )
 
-        # Только длина prompt'а — содержимое в диагностику не попадает.
+            def chunk_builder(chunk: str) -> str:
+                return build_prompt(
+                    template,
+                    lesson=lesson,
+                    diff=chunk,
+                    title=str(pr.get("title") or ""),
+                    body=body,
+                    files=file_names,
+                )
+
+        # Только длина prompt'а/чанков — содержимое в диагностику не попадает.
         result["prompt_chars"] = len(prompt)
         if not review_api_key.strip():
             result["verdict"] = "unavailable"
@@ -1920,9 +2463,28 @@ def review_pull(
                 models = reviewer_models(model, cfg.fallback_models)[
                     : cfg.max_attempts
                 ]
+                # План чанков зависит от env-настроек (REVIEW_CHUNK_*),
+                # поэтому считается в том же try, что и конфиг: мусорный env
+                # → unavailable, а не reject. None = прежний single-call путь.
+                planned_chunks = (
+                    plan_diff_chunks(
+                        diff,
+                        truncated=diff_truncated,
+                        threshold=cfg.chunk_threshold_chars,
+                        max_chars=cfg.chunk_max_chars,
+                        max_chunks=cfg.max_chunks,
+                    )
+                    if chunk_builder is not None
+                    else None
+                )
+                chunk_prompts = [
+                    _chunk_prompt(chunk_builder(chunk.text), chunk)
+                    for chunk in (planned_chunks or [])
+                ]
             except ReviewError as exc:
-                # Мусор в env/явной конфигурации цепочки — fail-closed:
-                # ни одного вызова LLM, verdict unavailable, не approve.
+                # Мусор в env/явной конфигурации цепочки или чанкинга —
+                # fail-closed: ни одного вызова LLM, verdict unavailable,
+                # не approve.
                 result["verdict"] = "unavailable"
                 result["conclusion"] = "failure"
                 result["reasons"] = [
@@ -1936,158 +2498,129 @@ def review_pull(
                 result["model_chain"] = models
                 result["budget_seconds"] = cfg.budget_seconds
                 attempts: list[dict[str, Any]] = []
-                last_exc: Exception | None = None
-                verdict_found = False
-                budget_exhausted = False
                 accepts_timeout = _llm_accepts_timeout(llm)
 
-                def _duration_ms(started_at: float) -> int:
-                    return max(0, int(round((float(clock_fn()) - started_at) * 1000)))
-
-                last_detail = "no attempt made"
-
-                def _remaining_seconds() -> float:
-                    return cfg.budget_seconds - (
-                        float(clock_fn()) - review_started
-                    )
-
-                for attempt_model in models:
-                    if verdict_found or budget_exhausted:
-                        break
-                    # model_attempt=1 — основной вызов; =2 — единственный
-                    # повтор ТОЙ ЖЕ модели при transient 5xx/read timeout.
-                    # Distinct-модели ограничены срезом models[:max_attempts]
-                    # выше: повтор не даёт появиться третьей модели.
-                    for model_attempt in range(1, MAX_RETRY_PER_MODEL + 2):
-                        remaining = _remaining_seconds()
-                        if remaining < MIN_REMAINING_SECONDS:
-                            # Остатка не хватит даже на минимальную попытку и
-                            # публикацию — цепочку останавливаем без вызова.
-                            budget_exhausted = True
-                            break
-                        attempt_timeout = min(
-                            cfg.llm_timeout,
-                            int(remaining - cfg.publish_reserve_seconds),
+                if chunk_prompts:
+                    total = len(chunk_prompts)
+                    result["prompt_chars"] = sum(len(text) for text in chunk_prompts)
+                    result["chunks"] = total
+                    outcomes: list[ChunkOutcome] = []
+                    last_model = ""
+                    for index, chunk_prompt in enumerate(chunk_prompts, start=1):
+                        # Каждый chunk-call берёт timeout
+                        # min(llm_timeout, remaining - publish_reserve) на
+                        # общих часах review: бюджет не дублируется на чанк.
+                        unit = _run_review_unit(
+                            chunk_prompt,
+                            llm=llm,
+                            review_api_key=review_api_key,
+                            models=models,
+                            cfg=cfg,
+                            review_started=review_started,
+                            clock_fn=clock_fn,
+                            sleep_fn=sleep_fn,
+                            retry_backoff=_retry_backoff,
+                            accepts_timeout=accepts_timeout,
+                            attempts=attempts,
                         )
-                        if attempt_timeout <= 0:
-                            budget_exhausted = True
+                        if unit["model"]:
+                            last_model = str(unit["model"])
+                        outcomes.append(
+                            ChunkOutcome(
+                                index=index,
+                                total=total,
+                                verdict=str(unit["verdict"]),
+                                reasons=tuple(str(r) for r in unit["reasons"]),
+                                model=str(unit["model"]),
+                            )
+                        )
+                        # Early-stop только на reject: approve НЕ
+                        # короткозамыкается (все чанки ревьюятся), а
+                        # unavailable продолжается ради reject в позднем
+                        # чанке (reject приоритетнее). После исчерпания
+                        # бюджета остаток станет unavailable без вызовов.
+                        if unit["verdict"] == "reject":
                             break
-                        attempt_started = float(clock_fn())
-                        try:
-                            if accepts_timeout:
-                                answer = llm(
-                                    review_api_key,
-                                    prompt=prompt,
-                                    model=attempt_model,
-                                    timeout=attempt_timeout,
-                                )
-                            else:
-                                answer = llm(
-                                    review_api_key,
-                                    prompt=prompt,
-                                    model=attempt_model,
-                                )
-                        except Exception as exc:  # noqa: BLE001 — недоступность модели
-                            # Read timeout / HTTP / пустой ответ reasoning-модели
-                            # и прочие сбои вызова — недоступность МОДЕЛИ, а не
-                            # вердикт. Только 5xx/read timeout получают один
-                            # повтор той же модели (с backoff в бюджете);
-                            # 4xx и прочие — сразу переход к следующей модели.
-                            status, kind, retryable = _llm_error_diagnostic(exc)
-                            sanitized = _sanitized_error(exc, status, kind)
-                            last_exc = exc
-                            last_detail = sanitized
-                            attempts.append(
-                                {
-                                    "model": attempt_model,
-                                    "attempt": model_attempt,
-                                    "ok": False,
-                                    "duration_ms": _duration_ms(attempt_started),
-                                    "error": sanitized,
-                                    "error_status": status,
-                                    "error_kind": kind,
-                                }
-                            )
-                            print(
-                                f"meta_review: model {attempt_model} "
-                                f"attempt={model_attempt} unavailable: {sanitized}",
-                                file=sys.stderr,
-                            )
-                            if retryable and model_attempt == 1:
-                                remaining_now = _remaining_seconds()
-                                if remaining_now < MIN_REMAINING_SECONDS:
-                                    budget_exhausted = True
-                                    break
-                                try:
-                                    backoff = _retry_backoff()
-                                except Exception as backoff_exc:  # noqa: BLE001
-                                    b_status, b_kind, _b_retry = (
-                                        _llm_error_diagnostic(backoff_exc)
-                                    )
-                                    last_exc = backoff_exc
-                                    last_detail = _sanitized_error(
-                                        backoff_exc, b_status, b_kind
-                                    )
-                                    break
-                                projected = remaining_now - backoff
-                                if (
-                                    projected < MIN_REMAINING_SECONDS
-                                    or projected - cfg.publish_reserve_seconds < 1
-                                ):
-                                    budget_exhausted = True
-                                    break
-                                try:
-                                    sleep_fn(backoff)
-                                except Exception as sleep_exc:  # noqa: BLE001
-                                    # Сбой самого backoff — fail-closed:
-                                    # повтор не делаем, идём к следующей модели.
-                                    s_status, s_kind, _s_retry = (
-                                        _llm_error_diagnostic(sleep_exc)
-                                    )
-                                    last_exc = sleep_exc
-                                    last_detail = _sanitized_error(
-                                        sleep_exc, s_status, s_kind
-                                    )
-                                    break
-                                continue
-                            break
-                        # Ответ получен, но ещё не разобран: непарсимый ответ —
-                        # тоже недоступность модели, пробуем следующую.
-                        # Слепого повтора той же модели при парсинге нет.
-                        # Распарсенный verdict финален: его не переспрашиваем у
-                        # другой модели, иначе reject одной можно было бы обойти
-                        # approve'ом другой — это снизило бы fail-closed.
-                        try:
-                            verdict, reasons = parse_verdict(answer)
-                        except ReviewError as exc:
-                            sanitized = _sanitized_error(exc, None, "parse_error")
-                            last_exc = exc
-                            last_detail = sanitized
-                            attempts.append(
-                                {
-                                    "model": attempt_model,
-                                    "attempt": model_attempt,
-                                    "ok": False,
-                                    "duration_ms": _duration_ms(attempt_started),
-                                    "error": sanitized,
-                                    "error_status": None,
-                                    "error_kind": "parse_error",
-                                }
-                            )
-                            print(
-                                f"meta_review: model {attempt_model} "
-                                f"attempt={model_attempt} returned an "
-                                f"unparsable answer: {sanitized}",
-                                file=sys.stderr,
-                            )
-                            break
-                        result["model"] = attempt_model
-                        if diff_truncated and verdict == "approve":
-                            # Fail-closed контракт усечения: approve запрещён, даже
-                            # если модель его всё равно выдала (prompt-инжекция в
-                            # diff или ошибка модели не должны открывать
-                            # непоказанный хвост). Распарсенный вердикт финален:
-                            # другую модель не переспрашиваем.
+                    if last_model:
+                        result["model"] = last_model
+                    result["chunk_outcomes"] = [
+                        {
+                            "index": item.index,
+                            "verdict": item.verdict,
+                            "reason": (
+                                item.reasons[0] if item.reasons else ""
+                            )[:MAX_REASON_CHARS],
+                        }
+                        for item in outcomes
+                    ]
+                    table = _chunk_table(outcomes)
+                    aggregate = aggregate_chunk_outcomes(outcomes)
+                    if aggregate == "reject":
+                        details = [
+                            f"chunk {item.index}/{item.total}: {reason}"
+                            for item in outcomes
+                            if item.verdict == "reject"
+                            for reason in item.reasons[:1]
+                        ]
+                        result["verdict"] = "reject"
+                        result["conclusion"] = "failure"
+                        result["reasons"] = [table] + (
+                            details or ["diff chunking: reject"]
+                        )
+                    elif aggregate == "unavailable":
+                        details = [
+                            "chunk "
+                            f"{item.index}/{item.total}: "
+                            + (item.reasons[0] if item.reasons else "no verdict")
+                            for item in outcomes
+                            if item.verdict == "unavailable"
+                        ]
+                        result["verdict"] = "unavailable"
+                        result["conclusion"] = "failure"
+                        result["unavailable"] = True
+                        result["reasons"] = [
+                            table,
+                            "reviewer unavailable: chunk review incomplete: "
+                            + ("; ".join(details[:MAX_REASONS]) or "no chunk verdict"),
+                        ]
+                    else:
+                        result["verdict"] = "approve"
+                        result["conclusion"] = "success"
+                        result["reasons"] = [
+                            table,
+                            f"diff chunking: all {total} chunks approve",
+                        ]
+                else:
+                    unit = _run_review_unit(
+                        prompt,
+                        llm=llm,
+                        review_api_key=review_api_key,
+                        models=models,
+                        cfg=cfg,
+                        review_started=review_started,
+                        clock_fn=clock_fn,
+                        sleep_fn=sleep_fn,
+                        retry_backoff=_retry_backoff,
+                        accepts_timeout=accepts_timeout,
+                        attempts=attempts,
+                    )
+                    if unit["verdict"] == "unavailable":
+                        # Ни одна модель не дала вердикта — fail-closed.
+                        result["verdict"] = "unavailable"
+                        result["conclusion"] = "failure"
+                        result["unavailable"] = True
+                        result["reasons"] = list(unit["reasons"])
+                    else:
+                        result["model"] = str(unit["model"]) or result["model"]
+                        verdict = str(unit["verdict"])
+                        finalized = finalize_verdict(
+                            verdict, truncated=diff_truncated
+                        )
+                        if finalized != verdict:
+                            # Fail-closed контракт усечения: approve запрещён,
+                            # даже если модель его всё равно выдала
+                            # (prompt-инжекция или ошибка модели не должны
+                            # открывать непоказанный хвост).
                             result["verdict"] = "reject"
                             result["conclusion"] = "failure"
                             result["reasons"] = [
@@ -2095,48 +2628,10 @@ def review_pull(
                             ]
                         else:
                             result["verdict"] = verdict
-                            result["reasons"] = reasons
+                            result["reasons"] = list(unit["reasons"])
                             result["conclusion"] = (
                                 "success" if verdict == "approve" else "failure"
                             )
-                        attempts.append(
-                            {
-                                "model": attempt_model,
-                                "attempt": model_attempt,
-                                "ok": True,
-                                "duration_ms": _duration_ms(attempt_started),
-                            }
-                        )
-                        verdict_found = True
-                        break
-                if not verdict_found:
-                    # Ни одна модель не дала вердикта — fail-closed: failure.
-                    # last_detail — только тип/статус/вид ошибки, без тела
-                    # ответа, prompt и секретов.
-                    detail = last_detail if last_exc is not None else "no attempt made"
-                    result["verdict"] = "unavailable"
-                    result["conclusion"] = "failure"
-                    result["unavailable"] = True
-                    if budget_exhausted:
-                        result["reasons"] = [
-                            "reviewer unavailable: review budget exhausted "
-                            f"(budget {cfg.budget_seconds}s, attempted "
-                            f"{len(attempts)} attempts across {len(models)} models: "
-                            + ", ".join(models)
-                            + f"); last error: {detail}"
-                        ]
-                    elif last_exc is None:
-                        result["reasons"] = [
-                            "reviewer unavailable: all models failed ("
-                            + ", ".join(models)
-                            + "); last error: no reviewer model configured"
-                        ]
-                    else:
-                        result["reasons"] = [
-                            "reviewer unavailable: all models failed ("
-                            + ", ".join(models)
-                            + f"); last error: {detail}"
-                        ]
                 result["model_attempts"] = attempts
     except ReviewError as exc:
         result["verdict"] = "reject"

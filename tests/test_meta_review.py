@@ -3169,5 +3169,557 @@ class ManualChannelModeTest(unittest.TestCase):
                 self.assertEqual(calls, [])
 
 
+def make_diff_section(path: str, size: int, marker: str = "") -> str:
+    """Файловая git-diff секция ровно ``size`` символов.
+
+    ``marker`` попадает только в hunk-контент (уникальный след сегмента).
+    """
+    header = f"diff --git a/{path} b/{path}\n"
+    tail = f"@@ -1 +1 @@\n+{marker or path}\n"
+    filler_len = size - len(header) - len(tail) - 1
+    if filler_len < 0:
+        raise ValueError(f"section size {size} is too small for {path}")
+    return header + "+" * filler_len + "\n" + tail
+
+
+class SplitDiffFilesTest(unittest.TestCase):
+    """split_diff_files: [(path, segment)] по ^diff --git, без потерь."""
+
+    def test_multi_file_split_preserves_all_text(self) -> None:
+        diff = (
+            make_diff_section("publish/a.py", 300)
+            + make_diff_section("publish/b.py", 300)
+            + make_diff_section("tests/test_b.py", 300)
+        )
+        sections = meta_review.split_diff_files(diff)
+        self.assertEqual(
+            [path for path, _segment in sections],
+            ["publish/a.py", "publish/b.py", "tests/test_b.py"],
+        )
+        self.assertEqual("".join(segment for _p, segment in sections), diff)
+
+    def test_rename_section_keeps_new_path(self) -> None:
+        diff = (
+            "diff --git a/old/name.py b/new/name.py\n"
+            "similarity index 90%\n"
+            "rename from old/name.py\n"
+            "rename to new/name.py\n"
+        )
+        self.assertEqual(meta_review.split_diff_files(diff), [("new/name.py", diff)])
+
+    def test_binary_section_without_hunks(self) -> None:
+        diff = (
+            "diff --git a/assets/logo.png b/assets/logo.png\n"
+            "Binary files a/assets/logo.png and b/assets/logo.png differ\n"
+        )
+        self.assertEqual(
+            meta_review.split_diff_files(diff), [("assets/logo.png", diff)]
+        )
+
+    def test_no_newline_marker_stays_in_segment(self) -> None:
+        diff = (
+            "diff --git a/x.txt b/x.txt\n"
+            "--- a/x.txt\n"
+            "+++ b/x.txt\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n"
+            "\\ No newline at end of file"
+        )
+        sections = meta_review.split_diff_files(diff)
+        self.assertEqual(len(sections), 1)
+        self.assertTrue(sections[0][1].endswith("\\ No newline at end of file"))
+
+    def test_empty_diff_has_no_sections(self) -> None:
+        self.assertEqual(meta_review.split_diff_files(""), [])
+
+    def test_non_git_diff_is_single_segment(self) -> None:
+        text = "+only a hunk without headers\n"
+        self.assertEqual(meta_review.split_diff_files(text), [("<diff>", text)])
+
+    def test_header_like_hunk_line_does_not_split(self) -> None:
+        diff = (
+            "diff --git a/a.py b/a.py\n"
+            "--- a/a.py\n"
+            "+++ b/a.py\n"
+            "@@ -1 +1 @@\n"
+            "+diff --git a/fake b/fake\n"
+        )
+        sections = meta_review.split_diff_files(diff)
+        self.assertEqual(len(sections), 1)
+        self.assertEqual(sections[0][0], "a.py")
+
+
+class GroupDiffChunksTest(unittest.TestCase):
+    """group_diff_chunks: жадная упаковка; CHUNK_MAX_CHARS — мягкий лимит."""
+
+    def test_packing_stays_under_soft_limit(self) -> None:
+        sections = [
+            ("a.py", make_diff_section("a.py", 15_000)),
+            ("b.py", make_diff_section("b.py", 15_000)),
+            ("c.py", make_diff_section("c.py", 15_000)),
+        ]
+        groups = meta_review.group_diff_chunks(sections)
+        self.assertEqual([[path for path, _s in group] for group in groups], [["a.py", "b.py"], ["c.py"]])
+        for group in groups:
+            self.assertLessEqual(
+                len(meta_review._join_segments(s for _p, s in group)),
+                meta_review.CHUNK_MAX_CHARS,
+            )
+
+    def test_exactly_soft_limit_fits_one_group(self) -> None:
+        sections = [
+            ("a.py", make_diff_section("a.py", 20_000)),
+            ("b.py", make_diff_section("b.py", 20_000)),
+        ]
+        groups = meta_review.group_diff_chunks(sections)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(
+            len(meta_review._join_segments(s for _p, s in groups[0])),
+            meta_review.CHUNK_MAX_CHARS,
+        )
+
+    def test_oversized_segment_gets_its_own_group(self) -> None:
+        big = make_diff_section("big.py", meta_review.CHUNK_MAX_CHARS + 1)
+        small = make_diff_section("small.py", 1_000)
+        groups = meta_review.group_diff_chunks([("big.py", big), ("small.py", small)])
+        self.assertEqual(
+            [[path for path, _s in group] for group in groups],
+            [["big.py"], ["small.py"]],
+        )
+        self.assertGreater(len(groups[0][0][1]), meta_review.CHUNK_MAX_CHARS)
+
+    def test_empty_sections(self) -> None:
+        self.assertEqual(meta_review.group_diff_chunks([]), [])
+
+
+class PlanDiffChunksTest(unittest.TestCase):
+    """plan_diff_chunks: коридор (threshold, MAX_DIFF_CHARS], иначе None."""
+
+    def test_below_and_exactly_threshold_is_none(self) -> None:
+        for size in (30_000, meta_review.CHUNK_THRESHOLD_CHARS):
+            with self.subTest(size=size):
+                half = size // 2
+                diff = make_diff_section("a.py", half) + make_diff_section(
+                    "b.py", size - half
+                )
+                self.assertEqual(len(diff), size)
+                self.assertIsNone(meta_review.plan_diff_chunks(diff))
+
+    def test_above_threshold_yields_chunks(self) -> None:
+        diff = make_diff_section("a.py", 30_001) + make_diff_section(
+            "b.py", 30_001
+        )
+        chunks = meta_review.plan_diff_chunks(diff)
+        self.assertIsNotNone(chunks)
+        assert chunks is not None
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual([chunk.index for chunk in chunks], [1, 2])
+        self.assertEqual([chunk.total for chunk in chunks], [2, 2])
+        self.assertEqual([chunk.files for chunk in chunks], [("a.py",), ("b.py",)])
+
+    def test_truncated_disables_chunking(self) -> None:
+        diff = make_diff_section("a.py", 40_000) + make_diff_section("b.py", 40_000)
+        self.assertIsNone(meta_review.plan_diff_chunks(diff, truncated=True))
+
+    def test_beyond_max_diff_is_none(self) -> None:
+        diff = make_diff_section("a.py", 100_000) + make_diff_section(
+            "b.py", 100_001
+        )
+        self.assertGreater(len(diff), meta_review.MAX_DIFF_CHARS)
+        self.assertIsNone(meta_review.plan_diff_chunks(diff))
+
+    def test_empty_diff_is_none(self) -> None:
+        self.assertIsNone(meta_review.plan_diff_chunks(""))
+
+    def test_single_file_is_none(self) -> None:
+        self.assertIsNone(
+            meta_review.plan_diff_chunks(make_diff_section("only.py", 61_000))
+        )
+
+    def test_more_than_max_chunks_is_none(self) -> None:
+        diff = "".join(
+            make_diff_section(f"f{i}.py", 21_000) for i in range(9)
+        )
+        self.assertLessEqual(len(diff), meta_review.MAX_DIFF_CHARS)
+        self.assertIsNone(meta_review.plan_diff_chunks(diff))
+
+    def test_exactly_max_chunks(self) -> None:
+        diff = "".join(make_diff_section(f"f{i}.py", 24_000) for i in range(8))
+        chunks = meta_review.plan_diff_chunks(diff)
+        self.assertIsNotNone(chunks)
+        assert chunks is not None
+        self.assertEqual(len(chunks), meta_review.MAX_CHUNKS)
+
+    def test_oversized_file_is_its_own_chunk(self) -> None:
+        diff = make_diff_section("big.py", 50_000) + make_diff_section(
+            "small.py", 15_000
+        )
+        chunks = meta_review.plan_diff_chunks(diff)
+        self.assertIsNotNone(chunks)
+        assert chunks is not None
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[0].files, ("big.py",))
+        self.assertGreater(len(chunks[0].text), meta_review.CHUNK_MAX_CHARS)
+
+    def test_oversized_segment_beyond_max_diff_is_none(self) -> None:
+        big = make_diff_section("big.py", meta_review.MAX_DIFF_CHARS + 1)
+        self.assertIsNone(meta_review.plan_diff_chunks(big))
+
+    def test_env_overrides_chunk_settings(self) -> None:
+        cfg = meta_review.review_config_from_env(
+            env={
+                "REVIEW_CHUNK_THRESHOLD_CHARS": "1000",
+                "REVIEW_CHUNK_MAX_CHARS": "500",
+                "REVIEW_MAX_CHUNKS": "3",
+            }
+        )
+        self.assertEqual(
+            (cfg.chunk_threshold_chars, cfg.chunk_max_chars, cfg.max_chunks),
+            (1000, 500, 3),
+        )
+
+    def test_garbage_chunk_env_fails_closed(self) -> None:
+        for name, value in (
+            ("REVIEW_CHUNK_THRESHOLD_CHARS", "-1"),
+            ("REVIEW_CHUNK_MAX_CHARS", "0"),
+            ("REVIEW_MAX_CHUNKS", "8.5"),
+            ("REVIEW_MAX_CHUNKS", "999"),
+        ):
+            with self.subTest(name=name, value=value):
+                with self.assertRaises(meta_review.ReviewError):
+                    meta_review.review_config_from_env(env={name: value})
+
+
+class AggregateChunkOutcomesTest(unittest.TestCase):
+    """aggregate_chunk_outcomes: reject > unavailable > полный approve."""
+
+    @staticmethod
+    def _chunk_outcome(index: int, verdict: str, total: int = 3) -> meta_review.ChunkOutcome:
+        return meta_review.ChunkOutcome(
+            index=index, total=total, verdict=verdict
+        )
+
+    def test_empty_list_fails_closed(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.aggregate_chunk_outcomes([])
+
+    def test_all_approve_and_complete_is_approve(self) -> None:
+        self.assertEqual(
+            meta_review.aggregate_chunk_outcomes(
+                [self._chunk_outcome(1, "approve"), self._chunk_outcome(2, "approve"), self._chunk_outcome(3, "approve")]
+            ),
+            "approve",
+        )
+
+    def test_any_reject_wins(self) -> None:
+        for verdicts in (
+            ("approve", "reject"),
+            ("unavailable", "reject"),
+            ("reject", "approve"),
+            ("reject",),
+        ):
+            with self.subTest(verdicts=verdicts):
+                outcomes = [self._chunk_outcome(i, v) for i, v in enumerate(verdicts, 1)]
+                self.assertEqual(
+                    meta_review.aggregate_chunk_outcomes(outcomes), "reject"
+                )
+
+    def test_any_unavailable_blocks_approve(self) -> None:
+        for verdicts in (
+            ("approve", "unavailable"),
+            ("unavailable", "approve"),
+            ("unavailable",),
+        ):
+            with self.subTest(verdicts=verdicts):
+                outcomes = [self._chunk_outcome(i, v) for i, v in enumerate(verdicts, 1)]
+                self.assertEqual(
+                    meta_review.aggregate_chunk_outcomes(outcomes), "unavailable"
+                )
+
+    def test_partial_all_approve_is_unavailable(self) -> None:
+        # Early-stop бывает только на reject; частичный список approve
+        # не доказывает, что остальные чанки ревьюились.
+        self.assertEqual(
+            meta_review.aggregate_chunk_outcomes(
+                [self._chunk_outcome(1, "approve"), self._chunk_outcome(2, "approve")]
+            ),
+            "unavailable",
+        )
+
+    def test_duplicate_or_unknown_outcomes_are_unavailable(self) -> None:
+        self.assertEqual(
+            meta_review.aggregate_chunk_outcomes(
+                [self._chunk_outcome(1, "approve"), self._chunk_outcome(1, "approve"), self._chunk_outcome(2, "approve")]
+            ),
+            "unavailable",
+        )
+        self.assertEqual(
+            meta_review.aggregate_chunk_outcomes([self._chunk_outcome(1, "maybe")]),
+            "unavailable",
+        )
+
+
+class FinalizeVerdictTest(unittest.TestCase):
+    def test_truncated_approve_becomes_reject(self) -> None:
+        self.assertEqual(
+            meta_review.finalize_verdict("approve", truncated=True), "reject"
+        )
+
+    def test_other_combinations_unchanged(self) -> None:
+        self.assertEqual(meta_review.finalize_verdict("approve"), "approve")
+        self.assertEqual(
+            meta_review.finalize_verdict("reject", truncated=True), "reject"
+        )
+        self.assertEqual(
+            meta_review.finalize_verdict("unavailable", truncated=True),
+            "unavailable",
+        )
+
+
+class DiffChunkingFlowTest(unittest.TestCase):
+    """review_pull: чанкинг, агрегация, бюджет и один check-run."""
+
+    FILES = ["publish/a.py", "publish/b.py", "publish/c.py", "publish/d.py"]
+
+    def _diff(self, count: int = 3, size: int = 25_000) -> str:
+        return "".join(
+            make_diff_section(self.FILES[i], size) for i in range(count)
+        )
+
+    def _gh(self, diff: str) -> FakeGH:
+        return FakeGH(pr=make_kernel_pr(), files=list(self.FILES), diff=diff)
+
+    def _review(self, gh: FakeGH, llm, **kwargs):
+        return meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            model="z-ai/glm-5.3-flash",
+            fallback_models=["minimaxai/minimax-m3.1-flash"],
+            llm=llm,
+            **kwargs,
+        )
+
+    def test_all_approve_single_success_check_run_on_head(self) -> None:
+        gh = self._gh(self._diff())
+        prompts: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = self._review(gh, llm)
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["chunks"], 3)
+        self.assertEqual(result["prompt_chars"], sum(len(p) for p in prompts))
+        self.assertIsInstance(result["prompt_chars"], int)
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "success")
+        self.assertEqual(gh.check_runs[0]["head_sha"], HEAD_SHA)
+        self.assertIn("chunks: 1/3=approve 2/3=approve 3/3=approve", gh.check_runs[0]["summary"])
+
+    def test_one_reject_stops_remaining_chunks(self) -> None:
+        gh = self._gh(self._diff())
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(prompt)
+            if len(calls) == 2:
+                return json.dumps({"verdict": "reject", "reasons": ["дубль"]})
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = self._review(gh, llm)
+        self.assertEqual(len(calls), 2)  # третий чанк не ревьюился
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("chunk 2/3: дубль", " ".join(result["reasons"]))
+
+    def test_one_unavailable_blocks_approve(self) -> None:
+        gh = self._gh(self._diff())
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            if len(calls) == 1:
+                return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+            raise meta_review.NvidiaHTTPError(400, "client error")
+
+        result = self._review(gh, llm)
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertNotEqual(result["verdict"], "approve")
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("1/3=approve", gh.check_runs[0]["summary"])
+        self.assertIn("chunk review incomplete", " ".join(result["reasons"]))
+
+    def test_reject_in_later_chunk_wins_over_earlier_unavailable(self) -> None:
+        # unavailable не короткозамыкает: reject позднего чанка приоритетнее
+        # (агрегация reject > unavailable), поэтому чанки продолжаются.
+        gh = self._gh(self._diff())
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            if len(calls) <= 2:  # чанк 1: обе модели недоступны
+                raise meta_review.NvidiaHTTPError(400, "client error")
+            if len(calls) == 3:  # чанк 2: reject
+                return json.dumps({"verdict": "reject", "reasons": ["небезопасно"]})
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = self._review(gh, llm)
+        self.assertEqual(len(calls), 3)  # после reject третий чанк не ревьюился
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+
+    def test_budget_exhaustion_marks_remainder_unavailable(self) -> None:
+        gh = self._gh(self._diff(count=4))
+        clock = FakeClock()
+        timeouts: list[int] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            timeout = kwargs["timeout"]
+            timeouts.append(timeout)
+            clock.advance(min(700, timeout))
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = self._review(gh, llm, budget_seconds=1500, clock=clock)
+        # Бюджет общий: 600 + 600 + 240 = 1440, на 4-й чанк остаётся < минимума.
+        self.assertEqual(timeouts, [600, 600, 240])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("4/4=unavailable", gh.check_runs[0]["summary"])
+        self.assertIn("budget exhausted", " ".join(result["reasons"]))
+
+    def test_retry_only_transient_per_chunk(self) -> None:
+        gh = self._gh(self._diff(count=2, size=31_000))
+        clock = FakeClock()
+        sleeps: list[float] = []
+        calls: list[int] = []
+        timeouts: list[int] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(1)
+            timeouts.append(kwargs["timeout"])
+            if len(calls) == 1:
+                raise meta_review.NvidiaHTTPError(504, "gateway timeout")
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = self._review(
+            gh,
+            llm,
+            clock=clock,
+            sleep=sleeps.append,
+            retry_backoff_seconds=lambda: 7.0,
+        )
+        self.assertEqual(len(calls), 3)  # retry 1-го чанка + 2-й чанк
+        self.assertEqual(sleeps, [7.0])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(
+            [a["attempt"] for a in result["model_attempts"]], [1, 2, 1]
+        )
+
+    def test_truncated_multi_file_uses_single_call(self) -> None:
+        diff = make_diff_section("publish/a.py", 110_000) + make_diff_section(
+            "publish/b.py", 110_000
+        )
+        gh = self._gh(diff)
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = self._review(gh, llm)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(result["diff_truncated"], True)
+        self.assertEqual(result["verdict"], "reject")  # truncated downgrade
+        self.assertNotIn("фрагмент 1/", calls[0])
+
+    def test_manifest_and_fragment_label_in_every_chunk_prompt(self) -> None:
+        markers = {name: f"UNIQUE-{i}" for i, name in enumerate(self.FILES[:3])}
+        diff = "".join(
+            make_diff_section(name, 25_000, marker=markers[name])
+            for name in self.FILES[:3]
+        )
+        gh = self._gh(diff)
+        prompts: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        self._review(gh, llm)
+        self.assertEqual(len(prompts), 3)
+        for index, prompt in enumerate(prompts, start=1):
+            for name in self.FILES[:3]:
+                self.assertIn(f"- {name}", prompt)  # полный манифест
+            self.assertIn(f"фрагмент {index}/3", prompt)
+            own = markers[self.FILES[index - 1]]
+            self.assertIn(own, prompt)
+            for other in markers.values():
+                if other != own:
+                    self.assertNotIn(other, prompt)  # сегменты не перетекают
+
+    def test_below_threshold_keeps_single_prompt(self) -> None:
+        gh = self._gh(
+            make_diff_section("publish/a.py", 20_000)
+            + make_diff_section("publish/b.py", 20_000)
+        )
+        prompts: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = self._review(gh, llm)
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("фрагмент 1/", prompts[0])
+        self.assertNotIn("chunks", result)
+        self.assertEqual(result["prompt_chars"], len(prompts[0]))
+
+    def test_garbage_chunk_env_is_unavailable_without_llm(self) -> None:
+        gh = self._gh(self._diff())
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        with mock.patch.dict(
+            os.environ, {"REVIEW_MAX_CHUNKS": "not-a-number"}, clear=False
+        ):
+            result = self._review(gh, llm)
+        self.assertEqual(calls, [])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("invalid review configuration", " ".join(result["reasons"]))
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+
+    def test_summary_has_chunk_table_without_prompt_diff_or_secrets(self) -> None:
+        marker = "SECRET-DIFF-MARKER"
+        diff = make_diff_section("publish/a.py", 31_000, marker=marker) + make_diff_section(
+            "publish/b.py", 31_000, marker=marker + "-B"
+        )
+        gh = self._gh(diff)
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        self._review(gh, llm)
+        summary = gh.check_runs[0]["summary"]
+        self.assertIn("chunks: 1/2=approve 2/2=approve", summary)
+        self.assertNotIn(marker, summary)
+        self.assertNotIn("diff --git", summary)
+        self.assertNotIn("secret", summary.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
