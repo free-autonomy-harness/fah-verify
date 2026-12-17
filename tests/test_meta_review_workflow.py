@@ -237,9 +237,36 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         )
         self.assertEqual(env["REVIEW_FALLBACK_MODELS"], "z-ai/glm-5.3-flash")
         self.assertEqual(env["REVIEW_MAX_ATTEMPTS"], "2")
-        self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "1500")
-        self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "600")
+        self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "2100")
+        self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "900")
         self.assertEqual(env["REVIEW_PUBLISH_RESERVE_SECONDS"], "60")
+
+    def test_review_budget_fits_job_timeout_and_lease_ttl(self) -> None:
+        """Бюджет ревью укладывается в timeout job'а, а job — в lease TTL.
+
+        Арифметика бюджета (``_run_attempt_chain``): timeout попытки =
+        min(llm_timeout, remaining - reserve), reserve = 60s, цепочка
+        останавливается при remaining < 60s. ``LEASE_TTL_SECONDS = 2700``
+        объявлен в ``scripts/review_streams.py`` (PR #20); здесь TTL
+        зафиксирован контрактом, потому что workflow-тесты не импортируют
+        review-скрипты.
+        """
+        doc = _workflow()
+        job_timeout = int(doc["jobs"]["review"]["timeout-minutes"]) * 60
+        env = _step(doc, "Review PR")["env"]
+        budget = int(env["REVIEW_BUDGET_SECONDS"])
+        llm_timeout = int(env["REVIEW_LLM_TIMEOUT"])
+        reserve = int(env["REVIEW_PUBLISH_RESERVE_SECONDS"])
+        lease_ttl = 2700
+
+        # Резерв публикации и минимум на одну попытку помещаются в бюджет.
+        self.assertLessEqual(budget + reserve, job_timeout)
+        self.assertLessEqual(llm_timeout, budget - reserve)
+        # Две полные попытки (primary + fallback) без «огрызка» второй модели.
+        self.assertLessEqual(2 * llm_timeout, budget - reserve)
+        # Post-review шаги (failure check run, summary, release lease) ~300s:
+        # даже в худшем случае job не переживает свой lease.
+        self.assertLessEqual(job_timeout + 300, lease_ttl)
 
     def test_manual_workflow_input_cannot_enable_mode_by_branch(self) -> None:
         doc = _workflow()
