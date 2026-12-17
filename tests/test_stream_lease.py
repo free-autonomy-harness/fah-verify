@@ -1,0 +1,239 @@
+"""Тесты lease-резервирования потока meta-review (канон T43/UVA-12).
+
+Покрываются: захват lowest free, payload как предпочтение, гонка
+(проигравший берёт следующий свободный), исчерпание потоков — явная
+capacity-ошибка, TTL умерших lease, release (и его fail-safe).
+"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import stream_lease  # noqa: E402
+from stream_lease import LeaseGitHub, acquire  # noqa: E402
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.value = 1000.0
+
+    def __call__(self) -> float:
+        return self.value
+
+
+class FakeLeaseGH:
+    """Подмена GitHub для lease-операций: id монотонны (серверная семантика)."""
+
+    def __init__(self, initial_leases: list[dict] | None = None) -> None:
+        self._next_id = 100 + 10 * len(initial_leases or [])
+        self.leases: list[dict] = list(initial_leases or [])
+        self.created: list[int] = []
+        self.completed: list[int] = []
+        self.list_calls = 0
+
+    def _row(self, lease_id: int, stream: int) -> dict:
+        import datetime as dt
+
+        return {
+            "id": lease_id,
+            "name": "meta-review-stream-lease",
+            "status": "in_progress",
+            "created_at": dt.datetime.now(dt.timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z"),
+            # Live API: заголовок вложен в output.title.
+            "output": {"title": f"stream={stream}"},
+            "external_id": "run",
+        }
+
+    def list_leases(self, repo: str) -> list[dict]:
+        self.list_calls += 1
+        return [self._row(lid, stream) for lid, stream in self.leases]
+
+    def create_lease(self, repo: str, *, stream: int, run_id: str, run_attempt: str) -> int:
+        self._next_id += 1
+        self.leases.append((self._next_id, stream))
+        self.created.append((self._next_id, stream))
+        return self._next_id
+
+    def complete_lease(self, repo: str, lease_id: int) -> None:
+        self.completed.append(lease_id)
+        self.leases = [(lid, s) for lid, s in self.leases if lid != lease_id]
+
+
+class AcquireTest(unittest.TestCase):
+    def _acquire(self, gh: FakeLeaseGH, **kwargs: object) -> dict:
+        params = {
+            "payload_stream": None,
+            "run_id": "run-1",
+            "run_attempt": "1",
+            "now": FakeClock(),
+        }
+        params.update(kwargs)
+        return acquire(gh, "o/fah-verify", **params)  # type: ignore[arg-type]
+
+    def test_no_leases_acquires_stream1(self) -> None:
+        gh = FakeLeaseGH()
+        selection = self._acquire(gh)
+        self.assertEqual(selection["stream"], 1)
+        self.assertEqual(selection["stream_source"], "computed")
+        self.assertEqual(gh.created, [(selection["lease_id"], 1)])
+
+    def test_busy_stream1_selects_stream2(self) -> None:
+        gh = FakeLeaseGH([(100, 1)])
+        selection = self._acquire(gh)
+        self.assertEqual(selection["stream"], 2)
+        self.assertEqual(selection["busy_stream_ids"], [1])
+
+    def test_payload_preferred_only_if_lowest_free(self) -> None:
+        gh = FakeLeaseGH()
+        selection = self._acquire(gh, payload_stream=1)
+        self.assertEqual((selection["stream"], selection["stream_source"]), (1, "payload"))
+
+        gh = FakeLeaseGH([(100, 1), (101, 2)])
+        selection = self._acquire(gh, payload_stream=3)
+        self.assertEqual((selection["stream"], selection["stream_source"]), (3, "payload"))
+
+        # Dispatcher выбрал занятый поток → lowest free по свежим lease'ам.
+        gh = FakeLeaseGH([(100, 1)])
+        selection = self._acquire(gh, payload_stream=1)
+        self.assertEqual((selection["stream"], selection["stream_source"]), (2, "lowest_free"))
+
+    def test_race_loser_takes_next_free_stream(self) -> None:
+        # Гонка: у конкурента lease с меньшим id на том же потоке —
+        # проигравший завершает свою lease и берёт следующий свободный.
+        gh = FakeLeaseGH()
+        # Конкурент появляется между select и resolve (только в раунде 1)
+        # и остаётся в общем списке — детерминированный тай-брейк по id.
+        original_list = gh.list_leases
+        state = {"injected": False}
+
+        def list_with_race_winner(repo: str) -> list[dict]:
+            if gh.created and not state["injected"]:
+                state["injected"] = True
+                our_id, our_stream = gh.created[-1]
+                gh.leases.append((our_id - 1, our_stream))
+            return original_list(repo)
+
+        gh.list_leases = list_with_race_winner  # type: ignore[method-assign]
+        selection = self._acquire(gh)
+        # Проиграли на stream 1 → взяли stream 2; своя проигранная lease
+        # завершена (capacity не держит).
+        self.assertEqual(selection["stream"], 2)
+        self.assertEqual(len(gh.created), 2)
+        self.assertIn(gh.created[0][0], gh.completed)
+
+    def test_all_busy_is_explicit_capacity_error(self) -> None:
+        # Канон UVA-12: исчерпание всех потоков = явная ошибка, без shared.
+        gh = FakeLeaseGH([(100, 1), (101, 2), (102, 3)])
+        with self.assertRaises(Exception) as ctx:
+            self._acquire(gh)
+        self.assertIn("all review streams are busy", str(ctx.exception))
+        self.assertEqual(gh.created, [])
+
+    def test_api_error_retries_then_fails_closed(self) -> None:
+        from review_streams import StreamConfigError
+
+        class Flaky(FakeLeaseGH):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def list_leases(self, repo: str) -> list[dict]:
+                self.calls += 1
+                # Реальный LeaseGitHub оборачивает сбои API в
+                # StreamConfigError — имитируем его контракт.
+                raise StreamConfigError("boom")
+
+        gh = Flaky()
+        with self.assertRaises(Exception) as ctx:
+            self._acquire(gh)
+        # Ровно attempts попыток, затем fail-closed с точной причиной.
+        self.assertEqual(gh.calls, stream_lease.LEASE_MAX_ATTEMPTS)
+        self.assertIn("boom", str(ctx.exception))
+
+    def test_stale_lease_does_not_hold_capacity(self) -> None:
+        import datetime as dt
+
+        stale = {
+            "id": 99,
+            "name": "meta-review-stream-lease",
+            "status": "in_progress",
+            "created_at": (
+                dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=10_000)
+            ).isoformat().replace("+00:00", "Z"),
+            "output": {"title": "stream=1"},
+            "external_id": "dead",
+        }
+        gh = FakeLeaseGH()
+        original_list = gh.list_leases
+        gh.list_leases = lambda repo: [stale] + original_list(repo)  # type: ignore[method-assign]
+        # Реальное время: TTL сравнивается с настоящими timestamps.
+        selection = self._acquire(gh, now=__import__("time").time)
+        # Умерший прогон (lease старше TTL) поток 1 не держит.
+        self.assertEqual(selection["stream"], 1)
+
+
+class LeaseGitHubValidationTest(unittest.TestCase):
+    def test_missing_token_fails_closed(self) -> None:
+        import os
+        from unittest import mock
+
+        gh = LeaseGitHub("")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(Exception) as ctx:
+                gh.list_leases("o/fah-verify")
+        self.assertIn("GH_TOKEN", str(ctx.exception))
+
+    def test_list_leases_sends_filter_all(self) -> None:
+        # Дефолт check-runs API — filter=latest: он прячет одновременные
+        # lease'ы с одинаковым именем. Параметр обязан реально уходить в
+        # запрос, иначе взаимного исключения потоков нет.
+        gh = LeaseGitHub("token")
+        paths: list[str] = []
+
+        def fake_request(method: str, path: str, data: object = None) -> dict:
+            paths.append(path)
+            return {"check_runs": []}
+
+        gh._request = fake_request  # type: ignore[method-assign]
+        self.assertEqual(gh.list_leases("o/fah-verify"), [])
+        self.assertEqual(len(paths), 2)
+        for path in paths:
+            self.assertIn("filter=all", path)
+            self.assertIn("check_name=meta-review-stream-lease", path)
+            self.assertIn("per_page=100", path)
+        self.assertIn("status=in_progress", paths[0])
+        self.assertIn("status=queued", paths[1])
+
+
+class ReleaseTest(unittest.TestCase):
+    def test_release_completes_lease(self) -> None:
+        gh = FakeLeaseGH([(100, 2)])
+        gh.complete_lease("o/fah-verify", 100)
+        self.assertEqual(gh.completed, [100])
+
+    def test_release_error_is_fail_safe(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        class Broken(FakeLeaseGH):
+            def complete_lease(self, repo: str, lease_id: int) -> None:
+                raise Exception("api down")
+
+        buffer = io.StringIO()
+        with redirect_stderr(buffer):
+            # release в CLI глотает сбой (lease стареет по TTL) — exit 0.
+            code = stream_lease.main(
+                ["release", "--repo", "o/fah-verify", "--lease-id", "5"]
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("ages out by TTL", buffer.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

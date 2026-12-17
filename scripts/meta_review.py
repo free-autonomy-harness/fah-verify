@@ -58,6 +58,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+# Параллельные потоки ревью (схема владельца 2026-12-17): декларативный
+# список stream → ordered models живёт в review_streams (единый источник
+# правды ревьюера), meta_review только строит цепочку и ведёт audit trail.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import review_streams  # noqa: E402
+from review_streams import StreamConfigError  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT_PATH = ROOT / "review" / "meta_review_prompt.md"
 KERNEL_PROMPT_PATH = ROOT / "review" / "kernel_review_prompt.md"
@@ -187,6 +195,16 @@ class NvidiaHTTPError(ReviewError):
     def __init__(self, status: int, body: str = "") -> None:
         self.status = int(status)
         super().__init__(f"NVIDIA API {self.status}: {str(body)[:300]}")
+
+
+class NvidiaNonStreamResponseError(ReviewError):
+    """Маршрут вернул не-стримовый контент там, где контракт требует SSE.
+
+    Канон T43/UVA-13: non-stream ответ — ЯВНАЯ fail-closed ошибка с
+    точной причиной (verdict unavailable), без тихого переключения на
+    non-stream контент и без перебора моделей/потоков: нарушение контракта
+    маршрута не является проблемой конкретной модели.
+    """
 
 
 class GitHubError(RuntimeError):
@@ -1072,6 +1090,12 @@ def _llm_error_diagnostic(
         # Это транзиентный сетевой шум, как 5xx/read timeout: один повтор
         # той же модели в бюджете.
         return None, "stream_interrupted", True
+    if isinstance(exc, NvidiaNonStreamResponseError):
+        # Не-стримовый ответ маршрута — ЯВНАЯ fail-closed ошибка (канон
+        # T43/UVA-13): без тихого переключения на non-stream контент и
+        # без перебора моделей/потоков (нарушение контракта маршрута, не
+        # модели).
+        return None, "non_stream_response", False
     reason = getattr(exc, "reason", None)
     if (
         status is None
@@ -1108,6 +1132,15 @@ def _llm_error_diagnostic(
     if status is not None:
         if 500 <= status <= 599:
             return status, "http_5xx", True
+        if status == 429:
+            # Канон T43/UVA-13: 429 — provider-проблема, триггер failover
+            # (следующая модель/поток), без слепого повтора той же модели.
+            return status, "http_429", False
+        if status == 401:
+            # 401 — невалидный ключ маршрута, а не проблема модели/потока:
+            # все потоки ходят с ОДНИМ общим REVIEW_API_KEY. Явный kind +
+            # fail-closed без перебора (см. attempt loop).
+            return status, "http_auth", False
         if 400 <= status <= 499:
             return status, "http_4xx", False
         return status, "http_status", False
@@ -1174,7 +1207,7 @@ def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
                 except json.JSONDecodeError:
                     parsed = None
                 if isinstance(parsed, (dict, list)):
-                    raise ReviewError(
+                    raise NvidiaNonStreamResponseError(
                         "non-SSE response: expected text/event-stream, got JSON"
                     )
             # Последнее событие без завершающей пустой строки всё равно
@@ -1677,6 +1710,82 @@ def reviewer_models(
     return _dedupe_models(candidates, field="reviewer model")
 
 
+# Потоки ревью: cap числа потоков в цепочке failover (primary + fallback'и).
+# Env ``REVIEW_MAX_STREAMS``; мусор — ReviewError (fail-closed), не default.
+DEFAULT_MAX_STREAMS = 3
+_MAX_STREAMS_CAP = 10
+
+
+def _resolve_attempt_chain(
+    *,
+    model: str,
+    cfg: ReviewLLMConfig,
+    stream: str | int | None,
+    fallback_streams: str | None,
+) -> tuple[int | None, list[tuple[int | None, str]]]:
+    """Построить упорядоченную цепочку попыток (stream_id, model).
+
+    Два режима:
+
+    - **streams** (схема владельца 2026-12-17): задан ``stream`` (arg
+      ``--stream`` / env ``REVIEW_STREAM``) — цепочка строится из
+      декларативного списка потоков (``review_streams``): модели
+      выбранного потока по порядку, затем разрешённые fallback-потоки
+      (``fallback_streams``/``REVIEW_FALLBACK_STREAMS``, default — все
+      остальные потоки по возрастанию). Distinct-моделей на поток — не
+      больше ``max_attempts``; потоков в цепочке — не больше
+      ``REVIEW_MAX_STREAMS`` (default 3).
+    - **legacy**: ``stream`` не задан — прежняя цепочка
+      ``reviewer_models(model, cfg.fallback_models)`` (primary + fallback
+      из env), stream_id у попыток None.
+
+    Любой мусор в конфигурации — ReviewError (fail-closed, ни одного
+    вызова LLM), а не молчаливый default.
+    """
+    try:
+        if stream is None or (isinstance(stream, str) and not stream.strip()):
+            models = reviewer_models(model, cfg.fallback_models)[
+                : cfg.max_attempts
+            ]
+            return None, [(None, name) for name in models]
+        if isinstance(stream, bool) or not isinstance(stream, (str, int)):
+            raise ReviewError(
+                f"invalid review stream {stream!r}: expected a stream number"
+            )
+        try:
+            primary_id = int(str(stream).strip())
+        except ValueError as exc:
+            raise ReviewError(
+                f"invalid review stream {stream!r}: expected a stream number"
+            ) from exc
+        streams = review_streams.load_streams()
+        fallback_ids = review_streams.parse_stream_ids(fallback_streams)
+        chain_ids = review_streams.ordered_stream_ids(
+            primary_id, fallback_ids, streams
+        )
+        max_streams = _parse_int_env(
+            os.environ.get("REVIEW_MAX_STREAMS"),
+            name="REVIEW_MAX_STREAMS",
+            default=DEFAULT_MAX_STREAMS,
+            minimum=1,
+            maximum=_MAX_STREAMS_CAP,
+        )
+        entries: list[tuple[int | None, str]] = []
+        for sid in chain_ids[:max_streams]:
+            stream_entry = review_streams.stream_by_id(streams, sid)
+            for model_name in stream_entry.models[: cfg.max_attempts]:
+                if (sid, model_name) not in entries:
+                    entries.append((sid, model_name))
+        if not entries:
+            raise ReviewError(
+                f"review stream {primary_id} produced an empty model chain"
+            )
+        return primary_id, entries
+    except StreamConfigError as exc:
+        # Мусор в декларативном списке потоков — fail-closed конфигурация.
+        raise ReviewError(f"invalid review streams configuration: {exc}") from exc
+
+
 def _llm_accepts_timeout(llm: Any) -> bool:
     """Принимает ли callable параметр ``timeout`` (или ``**kwargs``).
 
@@ -1738,7 +1847,7 @@ def _run_review_unit(
     *,
     llm: Any,
     review_api_key: str,
-    models: list[str],
+    entries: list[tuple[int | None, str]],
     cfg: ReviewLLMConfig,
     review_started: float,
     clock_fn: Callable[[], float],
@@ -1747,16 +1856,20 @@ def _run_review_unit(
     accepts_timeout: bool,
     attempts: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Прогнать ОДИН prompt через цепочку моделей в общем бюджете review.
+    """Прогнать ОДИН prompt через цепочку (stream, model) в общем бюджете review.
 
     Возвращает ``{"verdict": approve|reject|unavailable, "reasons": [...],
-    "model": <модель вердикта или "">, "budget_exhausted": bool}``.
-    ``attempts`` пополняется записями прежнего формата. Бюджет считается от
-    ``review_started``, поэтому несколько вызовов (чанков) делят одни часы:
-    timeout каждой попытки = ``min(llm_timeout, remaining - reserve)``.
+    "model": <модель вердикта или "">, "stream": <поток вердикта или None>,
+    "budget_exhausted": bool, "auth_failed": bool, "fatal_kind": str}``.
+    ``attempts`` пополняется записями прежнего формата (с stream для аудита).
+    Бюджет считается от ``review_started``, поэтому несколько вызовов
+    (чанков) делят одни часы: timeout каждой попытки =
+    ``min(llm_timeout, remaining - reserve)``.
     """
     last_exc: Exception | None = None
     budget_exhausted = False
+    auth_failed = False
+    fatal_kind = ""
     last_detail = "no attempt made"
 
     def _remaining_seconds() -> float:
@@ -1765,13 +1878,14 @@ def _run_review_unit(
     def _duration_ms(started_at: float) -> int:
         return max(0, int(round((float(clock_fn()) - started_at) * 1000)))
 
-    for attempt_model in models:
-        if budget_exhausted:
+    for attempt_stream, attempt_model in entries:
+        if budget_exhausted or auth_failed:
             break
         # model_attempt=1 — основной вызов; =2 — единственный повтор ТОЙ ЖЕ
-        # модели при transient 5xx/read timeout. Distinct-модели ограничены
-        # срезом models[:max_attempts] у вызывающего: повтор не даёт
-        # появиться третьей модели.
+        # модели при transient 5xx/read timeout. Distinct-модели на поток
+        # ограничены срезом models[:max_attempts] в _resolve_attempt_chain:
+        # повтор не расширяет цепочку, после исчерпания потока она
+        # переходит к следующему разрешённому fallback-потоку.
         for model_attempt in range(1, MAX_RETRY_PER_MODEL + 2):
             remaining = _remaining_seconds()
             if remaining < MIN_REMAINING_SECONDS:
@@ -1814,6 +1928,7 @@ def _run_review_unit(
                 attempts.append(
                     {
                         "model": attempt_model,
+                        "stream": attempt_stream,
                         "attempt": model_attempt,
                         "ok": False,
                         "duration_ms": _duration_ms(attempt_started),
@@ -1827,6 +1942,14 @@ def _run_review_unit(
                     f"attempt={model_attempt} unavailable: {sanitized}",
                     file=sys.stderr,
                 )
+                if status == 401 or kind == "non_stream_response":
+                    # Явные fail-closed классы без перебора моделей/потоков
+                    # (канон T43/UVA-13): 401 — общий REVIEW_API_KEY всех
+                    # потоков, non_stream_response — нарушение контракта
+                    # маршрута (тихое переключение на non-stream запрещено).
+                    fatal_kind = kind
+                    auth_failed = True
+                    break
                 if retryable and model_attempt == 1:
                     remaining_now = _remaining_seconds()
                     if remaining_now < MIN_REMAINING_SECONDS:
@@ -1871,6 +1994,7 @@ def _run_review_unit(
                 attempts.append(
                     {
                         "model": attempt_model,
+                        "stream": attempt_stream,
                         "attempt": model_attempt,
                         "ok": False,
                         "duration_ms": _duration_ms(attempt_started),
@@ -1889,6 +2013,7 @@ def _run_review_unit(
             attempts.append(
                 {
                     "model": attempt_model,
+                    "stream": attempt_stream,
                     "attempt": model_attempt,
                     "ok": True,
                     "duration_ms": _duration_ms(attempt_started),
@@ -1898,34 +2023,73 @@ def _run_review_unit(
                 "verdict": verdict,
                 "reasons": reasons,
                 "model": attempt_model,
+                "stream": attempt_stream,
                 "budget_exhausted": False,
+                "auth_failed": False,
+                "fatal_kind": "",
             }
     detail = last_detail if last_exc is not None else "no attempt made"
-    if budget_exhausted:
+    chain_models = [name for _sid, name in entries]
+    stream_chain = list(
+        dict.fromkeys(sid for sid, _name in entries if sid is not None)
+    )
+    stream_label = f", streams {stream_chain}" if stream_chain else ""
+    if auth_failed:
+        fatal_model = "?"
+        for entry in reversed(attempts):
+            if isinstance(entry, dict) and entry.get("model"):
+                fatal_model = str(entry["model"])
+                break
+        if fatal_kind == "non_stream_response":
+            reasons = [
+                "reviewer unavailable: non-stream response: "
+                f"маршрут вернул не-SSE контент для модели "
+                f"{fatal_model} там, где контракт требует "
+                "text/event-stream — тихое переключение на "
+                "non-stream контент запрещено (канон "
+                "T43/UVA-13), перебор моделей/потоков не "
+                "выполняется (chain: "
+                + ", ".join(chain_models)
+                + f"); last error: {detail}"
+            ]
+        else:
+            reasons = [
+                "reviewer unavailable: NVIDIA auth error "
+                f"(HTTP 401) on model {fatal_model}: один "
+                "общий REVIEW_API_KEY для всех потоков — "
+                "failover моделей/потоков не выполняется, "
+                "нужна рабочая версия ключа (chain: "
+                + ", ".join(chain_models)
+                + f"); last error: {detail}"
+            ]
+    elif budget_exhausted:
         reasons = [
             "reviewer unavailable: review budget exhausted "
             f"(budget {cfg.budget_seconds}s, attempted {len(attempts)} "
-            f"attempts across {len(models)} models: "
-            + ", ".join(models)
+            f"attempts across {len(chain_models)} models{stream_label}: "
+            + ", ".join(chain_models)
             + f"); last error: {detail}"
         ]
     elif last_exc is None:
         reasons = [
             "reviewer unavailable: all models failed ("
-            + ", ".join(models)
+            + ", ".join(chain_models)
             + "); last error: no reviewer model configured"
         ]
     else:
         reasons = [
             "reviewer unavailable: all models failed ("
-            + ", ".join(models)
-            + f"); last error: {detail}"
+            + ", ".join(chain_models)
+            + f"{stream_label}); last error: {detail}"
         ]
     return {
         "verdict": "unavailable",
         "reasons": reasons,
         "model": "",
+        "stream": None,
         "budget_exhausted": budget_exhausted,
+        "auth_failed": auth_failed,
+        "fatal_kind": fatal_kind,
     }
 
 
@@ -1971,9 +2135,9 @@ def format_comment(
 def _format_attempts_summary(result: dict[str, Any]) -> str:
     """Диагностика попыток для check-run summary — без prompt/ответов/секретов.
 
-    В summary попадают только структурные поля попытки: модель, номер
-    попытки этой модели, ok, длительность и код/вид ошибки. Сырой текст
-    ошибки намеренно не публикуется.
+    В summary попадают только структурные поля попытки: поток, модель,
+    номер попытки этой модели, ok, длительность и код/вид ошибки. Сырой
+    текст ошибки намеренно не публикуется.
     """
     attempts = result.get("model_attempts")
     if not isinstance(attempts, list) or not attempts:
@@ -1997,6 +2161,10 @@ def _format_attempts_summary(result: dict[str, Any]) -> str:
             f"ok={str(bool(entry.get('ok'))).lower()}",
             f"duration_ms={duration_ms}",
         ]
+        raw_stream = entry.get("stream")
+        if isinstance(raw_stream, int) and not isinstance(raw_stream, bool):
+            # Audit trail потока: вставляем сразу после model.
+            parts.insert(1, f"stream={raw_stream}")
         status = entry.get("error_status")
         if isinstance(status, int) and not isinstance(status, bool):
             parts.append(f"error_status={status}")
@@ -2047,6 +2215,19 @@ def _publish(
         if mode == MODE_MANUAL_CHANNEL
         else ("Issue" if mode in ("kernel", "target-register") else "Lesson")
     )
+    stream_line = ""
+    if isinstance(result.get("stream"), int):
+        # Audit trail потока ревью: назначенный primary и упорядоченная
+        # цепочка failover-потоков (без секретов).
+        chain = result.get("stream_chain")
+        chain_text = (
+            "[" + ", ".join(str(sid) for sid in chain) + "]"
+            if isinstance(chain, list) and chain
+            else "[]"
+        )
+        stream_line = (
+            f"stream: {result['stream']} (failover chain {chain_text})\n\n"
+        )
     gh.create_check_run(
         repo,
         head_sha,
@@ -2059,6 +2240,7 @@ def _publish(
         summary=(
             f"{context_kind}: `{subject or 'unknown'}`\n\n"
             f"Verdict: `{verdict}`\n\n"
+            f"{stream_line}"
             f"diff_truncated: {str(bool(result.get('diff_truncated'))).lower()}\n\n"
             f"prompt_chars: {result.get('prompt_chars') if isinstance(result.get('prompt_chars'), int) else 0}\n\n"
             f"model_attempts:\n{_format_attempts_summary(result)}\n\n"
@@ -2090,6 +2272,8 @@ def review_pull(
     fallback_models: str | Iterable[str] | None = None,
     max_attempts: int | None = None,
     publish_reserve_seconds: int | None = None,
+    stream: str | int | None = None,
+    fallback_streams: str | None = None,
     clock: Callable[[], float] | None = None,
     sleep: Callable[[float], None] | None = None,
     retry_backoff_seconds: Callable[[], float] | None = None,
@@ -2113,7 +2297,20 @@ def review_pull(
     инжектятся тестами), и только если после backoff в бюджете остаётся
     минимум на попытку и публикацию. 4xx и непарсимый вердикт того же
     слепого повтора не получают. Повтор не расширяет distinct-цепочку:
-    моделей по-прежнему не больше ``max_attempts``, третья не появляется.
+    моделей на поток не больше ``max_attempts``, третья модель одного
+    потока не появляется.
+
+    Потоки ревью (схема владельца 2026-12-17): при заданном ``stream``
+    (arg ``--stream`` / env ``REVIEW_STREAM``) цепочка строится из
+    декларативного списка потоков ``review_streams`` — модели выбранного
+    потока, затем разрешённые fallback-потоки (``fallback_streams`` /
+    ``REVIEW_FALLBACK_STREAMS``, default — остальные по возрастанию).
+    Ordered failover: ошибка вызова/парсинга — следующая модель того же
+    потока, затем следующий поток. Распарсенный reject/approve финален и
+    не переспрашивается. HTTP 401 (общий ключ всех потоков) — fail-closed
+    немедленно, без перебора моделей/потоков. Гард-ошибки (allow-list,
+    immune-пути, SHA mismatch и т.п.) возникают до цепочки и в failover
+    не входят — surfaced с точной причиной.
     """
     if clock is not None and not callable(clock):
         raise ReviewError(f"invalid review clock {clock!r}: expected a callable")
@@ -2161,6 +2358,8 @@ def review_pull(
         "comment_posted": False,
         "model": model,
         "model_chain": [],
+        "stream": None,
+        "stream_chain": [],
         "budget_seconds": None,
         "model_attempts": [],
         "prompt_chars": 0,
@@ -2513,9 +2712,12 @@ def review_pull(
                     llm_timeout=llm_timeout,
                     publish_reserve_seconds=publish_reserve_seconds,
                 )
-                models = reviewer_models(model, cfg.fallback_models)[
-                    : cfg.max_attempts
-                ]
+                primary_stream, entries = _resolve_attempt_chain(
+                    model=model,
+                    cfg=cfg,
+                    stream=stream,
+                    fallback_streams=fallback_streams,
+                )
                 # План чанков зависит от env-настроек (REVIEW_CHUNK_*),
                 # поэтому считается в том же try, что и конфиг: мусорный env
                 # → unavailable, а не reject. None = прежний single-call путь.
@@ -2540,9 +2742,9 @@ def review_pull(
                     for chunk in (planned_chunks or [])
                 ]
             except ReviewError as exc:
-                # Мусор в env/явной конфигурации цепочки или чанкинга —
-                # fail-closed: ни одного вызова LLM, verdict unavailable,
-                # не approve.
+                # Мусор в env/явной конфигурации цепочки (включая
+                # декларативный список потоков) или чанкинга — fail-closed:
+                # ни одного вызова LLM, verdict unavailable, не approve.
                 result["verdict"] = "unavailable"
                 result["conclusion"] = "failure"
                 result["reasons"] = [
@@ -2553,7 +2755,13 @@ def review_pull(
                 result["budget_seconds"] = None
                 result["model_attempts"] = []
             else:
-                result["model_chain"] = models
+                result["model_chain"] = [name for _sid, name in entries]
+                result["stream"] = primary_stream
+                result["stream_chain"] = list(
+                    dict.fromkeys(
+                        sid for sid, _name in entries if sid is not None
+                    )
+                )
                 result["budget_seconds"] = cfg.budget_seconds
                 attempts: list[dict[str, Any]] = []
                 accepts_timeout = _llm_accepts_timeout(llm)
@@ -2564,6 +2772,7 @@ def review_pull(
                     result["chunks"] = total
                     outcomes: list[ChunkOutcome] = []
                     last_model = ""
+                    last_stream: int | None = None
                     for index, chunk_prompt in enumerate(chunk_prompts, start=1):
                         # Каждый chunk-call берёт timeout
                         # min(llm_timeout, remaining - publish_reserve) на
@@ -2572,7 +2781,7 @@ def review_pull(
                             chunk_prompt,
                             llm=llm,
                             review_api_key=review_api_key,
-                            models=models,
+                            entries=entries,
                             cfg=cfg,
                             review_started=review_started,
                             clock_fn=clock_fn,
@@ -2583,6 +2792,8 @@ def review_pull(
                         )
                         if unit["model"]:
                             last_model = str(unit["model"])
+                        if unit["stream"] is not None:
+                            last_stream = unit["stream"]
                         outcomes.append(
                             ChunkOutcome(
                                 index=index,
@@ -2597,10 +2808,14 @@ def review_pull(
                         # unavailable продолжается ради reject в позднем
                         # чанке (reject приоритетнее). После исчерпания
                         # бюджета остаток станет unavailable без вызовов.
-                        if unit["verdict"] == "reject":
+                        # auth/non-stream fatal классы не перебирают
+                        # модели/потоки и не повторяются на следующем чанке.
+                        if unit["verdict"] == "reject" or unit.get("auth_failed"):
                             break
                     if last_model:
                         result["model"] = last_model
+                    if last_stream is not None:
+                        result["verdict_stream"] = last_stream
                     result["chunk_outcomes"] = [
                         {
                             "index": item.index,
@@ -2653,7 +2868,7 @@ def review_pull(
                         prompt,
                         llm=llm,
                         review_api_key=review_api_key,
-                        models=models,
+                        entries=entries,
                         cfg=cfg,
                         review_started=review_started,
                         clock_fn=clock_fn,
@@ -2667,9 +2882,11 @@ def review_pull(
                         result["verdict"] = "unavailable"
                         result["conclusion"] = "failure"
                         result["unavailable"] = True
+                        result["verdict_stream"] = unit["stream"]
                         result["reasons"] = list(unit["reasons"])
                     else:
                         result["model"] = str(unit["model"]) or result["model"]
+                        result["verdict_stream"] = unit["stream"]
                         verdict = str(unit["verdict"])
                         finalized = finalize_verdict(
                             verdict, truncated=diff_truncated
@@ -2827,6 +3044,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default="", help="куда писать JSON-результат")
     parser.add_argument("--model", default=os.environ.get("REVIEW_MODEL", DEFAULT_MODEL))
     parser.add_argument(
+        "--stream",
+        default=os.environ.get("REVIEW_STREAM", ""),
+        help=(
+            "номер потока ревью (декларативный список review_streams); "
+            "пусто — legacy-цепочка из --model/REVIEW_FALLBACK_MODELS"
+        ),
+    )
+    parser.add_argument(
+        "--fallback-streams",
+        default=os.environ.get("REVIEW_FALLBACK_STREAMS", ""),
+        help=(
+            "comma-list разрешённых fallback-потоков (пусто — все остальные "
+            "потоки по возрастанию номеров)"
+        ),
+    )
+    parser.add_argument(
         "--post-failure",
         action="store_true",
         help="fallback-режим: поставить failure check run без ревью",
@@ -2886,6 +3119,8 @@ def main(argv: list[str] | None = None) -> int:
             channel_id=args.channel_id,
             issue_repo=args.issue_repo,
             issue_number=args.issue_number,
+            stream=args.stream,
+            fallback_streams=args.fallback_streams,
         )
     except Exception as exc:  # noqa: BLE001 — любой сбой = failure, не success
         reason = f"reviewer unavailable: {type(exc).__name__}: {str(exc)[:300]}"
@@ -2908,6 +3143,8 @@ def main(argv: list[str] | None = None) -> int:
             "comment_posted": False,
             "error": reason,
             "model_chain": [],
+            "stream": None,
+            "stream_chain": [],
             "budget_seconds": None,
             "model_attempts": [],
             "prompt_chars": 0,

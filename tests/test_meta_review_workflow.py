@@ -6,6 +6,7 @@ Reviewer App отделён от App merger'а, а token остаётся repo-s
 """
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -25,6 +26,38 @@ def _steps(doc: dict) -> list[dict]:
 
 def _step(doc: dict, name: str) -> dict:
     return next(step for step in _steps(doc) if step.get("name") == name)
+
+
+def _executed_after_failure(doc: dict, failed_name: str) -> list[str]:
+    """Шаги, которые Actions исполнит, если ``failed_name`` упадёт.
+
+    Модель семантики: шаг без ``if`` идёт только при success() предыдущих,
+    ``always()`` идёт независимо, но его output-условия проверяются по
+    сценарию. Сценарий: Select review stream падает до записи lease_id, а
+    Review PR не стартует, поэтому ``steps.stream.outputs.lease_id`` и
+    ``steps.review.outputs.check_posted`` пусты.
+    """
+    scenario = {("stream", "lease_id"): "", ("review", "check_posted"): ""}
+    executed: list[str] = []
+    failed = False
+    for step in _steps(doc):
+        name = step.get("name")
+        condition = str(step.get("if") or "")
+        if failed:
+            if "always()" not in condition:
+                continue
+            blocked = any(
+                scenario.get((step_id, output), "") == expected
+                for step_id, output, expected in re.findall(
+                    r"steps\.(\w+)\.outputs\.(\w+) != '([^']*)'", condition
+                )
+            )
+            if blocked:
+                continue
+        executed.append(name)
+        if name == failed_name:
+            failed = True
+    return executed
 
 
 class MetaReviewWorkflowTest(unittest.TestCase):
@@ -84,6 +117,142 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             self.assertNotIn("${{ github.event.client_payload", run)
             self.assertNotIn("${{ inputs.", run)
             self.assertNotIn("${{ github.event.inputs.", run)
+
+    def test_review_stream_selection_step_contract(self) -> None:
+        """Схема потоков владельца: lease-резервирование свободного потока."""
+        doc = _workflow()
+        # checks:write — lease check run на anchor-коммите fah-verify;
+        # lease-код работает только с check-runs API, actions:read не нужен.
+        # Токен reviewer App эти права не получает.
+        permissions = doc["permissions"]
+        self.assertEqual(permissions["contents"], "read")
+        self.assertNotIn("actions", permissions)
+        self.assertEqual(permissions["checks"], "write")
+
+        stream_step = _step(doc, "Select review stream")
+        env = stream_step["env"]
+        self.assertEqual(env["RUNS_REPO"], "${{ github.repository }}")
+        # Токен — собственный GITHUB_TOKEN fah-verify, не App и не секреты.
+        self.assertEqual(env["GH_TOKEN"], "${{ github.token }}")
+        self.assertEqual(
+            env["PAYLOAD_STREAM"], "${{ steps.pr.outputs.stream }}"
+        )
+        run = stream_step["run"]
+        # Выбор — через lease-скрипт (единый источник правды потоков);
+        # низкоуровневой возни с curl/jq в шаге нет.
+        self.assertIn("python scripts/stream_lease.py acquire", run)
+        self.assertIn("--payload-stream", run)
+        self.assertIn("--run-id", run)
+        # Никаких shared-потоков и count-аппроксимаций в шаге.
+        self.assertNotIn("stream_shared", run)
+        self.assertNotIn("active_others", run)
+
+        # Освобождение lease после ревью — always(), по lease_id.
+        release = _step(doc, "Release review stream lease")
+        self.assertIn("always()", str(release["if"]))
+        self.assertEqual(
+            release["env"]["LEASE_ID"], "${{ steps.stream.outputs.lease_id }}"
+        )
+        self.assertIn("python scripts/stream_lease.py release", release["run"])
+
+        review = _step(doc, "Review PR")
+        self.assertEqual(
+            review["env"]["STREAM"], "${{ steps.stream.outputs.stream }}"
+        )
+        self.assertEqual(
+            review["env"]["FALLBACK_STREAMS"],
+            "${{ steps.stream.outputs.fallback_streams }}",
+        )
+        self.assertIn('--stream "$STREAM"', review["run"])
+        self.assertIn('--fallback-streams "$FALLBACK_STREAMS"', review["run"])
+
+    def test_release_stream_lease_runs_after_review(self) -> None:
+        """Release lease — в КОНЦЕ job, после ревью и upload.
+
+        Иначе lease освобождается до ревью и взаимного исключения потоков
+        нет (P0 ревью T43). Проверяем именно порядок шагов, а не только
+        наличие release-шага.
+        """
+        doc = _workflow()
+        names = [step.get("name") for step in _steps(doc)]
+        release = names.index("Release review stream lease")
+        self.assertGreater(
+            release, names.index("Select review stream")
+        )
+        self.assertGreater(release, names.index("Review PR"))
+        self.assertGreater(release, names.index("Fallback failure check run"))
+        self.assertGreater(release, names.index("Upload meta-review report"))
+        # Последний шаг job: lease не может освободиться, пока идёт ревью.
+        self.assertEqual(release, len(names) - 1)
+
+    def test_capacity_exhaustion_fails_closed_to_fallback_check(self) -> None:
+        """Исчерпание потоков: шаг падает → fallback failure check run."""
+        doc = _workflow()
+        fallback = _step(doc, "Fallback failure check run")
+        # always() + check_posted != true: capacity-ошибка выбора потока
+        # даёт явный unavailable check run на exact SHA (никаких approve).
+        self.assertIn("always()", str(fallback["if"]))
+        self.assertIn("steps.review.outputs.check_posted != 'true'", str(fallback["if"]))
+        self.assertIn("reviewer unavailable: meta-review did not complete", fallback["run"])
+
+    def test_stream_selection_failure_still_publishes_failure_check(self) -> None:
+        """Сбой Select не оставляет merger без failure check (P0 ревью T43).
+
+        Если Select review stream падает (capacity exhausted или ошибка
+        lease API), Fallback failure check run обязан всё равно
+        опубликовать unavailable check run на exact SHA. Для этого
+        Reviewer App token должен быть выпущен ДО Select: иначе шаг
+        пропускается и GH_TOKEN fallback'а пуст, а merger ждёт таймаут.
+        Проверяем исход по графу шагов, а не только статический текст.
+        """
+        doc = _workflow()
+        executed = _executed_after_failure(doc, "Select review stream")
+        self.assertIn("Reviewer App token", executed)
+        self.assertIn("Fallback failure check run", executed)
+        self.assertLess(
+            executed.index("Reviewer App token"),
+            executed.index("Fallback failure check run"),
+        )
+        # Fallback публикует именно токеном уже исполненного шага token.
+        fallback = _step(doc, "Fallback failure check run")
+        self.assertEqual(
+            fallback["env"]["GH_TOKEN"], "${{ steps.work.outputs.token }}"
+        )
+        # Фикс — перестановка, а не always() на выпуске токена: при сбое
+        # preflight токен по-прежнему не выдаётся.
+        self.assertNotIn(
+            "always()", str(_step(doc, "Reviewer App token").get("if") or "")
+        )
+
+    def test_review_stream_payload_flows_through_env(self) -> None:
+        """Payload stream/fallback_streams идут через env без интерполяции."""
+        doc = _workflow()
+        resolve = _step(doc, "Resolve PR coordinates")
+        env = resolve["env"]
+        self.assertEqual(
+            env["DISPATCH_STREAM"],
+            "${{ github.event.client_payload.stream }}",
+        )
+        self.assertEqual(
+            env["DISPATCH_FALLBACK_STREAMS"],
+            "${{ github.event.client_payload.fallback_streams }}",
+        )
+        self.assertEqual(env["MANUAL_STREAM"], "${{ inputs.stream }}")
+        self.assertEqual(
+            env["MANUAL_FALLBACK_STREAMS"], "${{ inputs.fallback_streams }}"
+        )
+        triggers = doc.get("on", doc.get(True))
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertIn("stream", inputs)
+        self.assertIn("fallback_streams", inputs)
+
+    def test_single_shared_review_api_key_comment(self) -> None:
+        """Один NVIDIA API key на все потоки: ключ ревьюера не от агента."""
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("REVIEW_API_KEY", text)
+        # Ключи агента/мерджера в ревьюере не используются.
+        self.assertNotIn("AGENT_API_KEY", text)
+        self.assertNotIn("MANAGE_APP_PRIVATE_KEY", text)
 
     def test_default_repo_uses_fah_work_after_rename(self) -> None:
         doc = _workflow()
