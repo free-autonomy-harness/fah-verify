@@ -783,17 +783,70 @@ def plan_diff_chunks(
     ]
 
 
-def _chunk_prompt(prompt: str, chunk: DiffChunk) -> str:
-    """Добавить к chunk-prompt детерминированную метку «фрагмент i/N».
+def _chunk_scope_block(
+    chunk: DiffChunk,
+    *,
+    manifest: Iterable[str] | None = None,
+    planned: Iterable[DiffChunk] | None = None,
+) -> str:
+    """Scoping-текст чанка: плановое разбиение ≠ усечение diff'а.
+
+    Явно перечисляет полный манифест файлов PR и где каждый файл ревьюится
+    (этот фрагмент / другой фрагмент / не показан в diff). Без этого модель
+    видит в diff'е лишь часть файлов манифеста и трактует это как truncation,
+    реджектя валидный чанк (живой факт 2026-12: чанк 1/3 отвергнут как
+    «diff усечён», хотя разбиение было плановым).
+    """
+    names = [str(name) for name in (manifest or [])]
+    location: dict[str, int] = {name: chunk.index for name in chunk.files}
+    for item in planned or ():
+        for name in item.files:
+            location.setdefault(name, item.index)
+    if names:
+        lines = [f"Полный манифест файлов PR ({len(names)}; каждый ревьюится ровно один раз):"]
+        for name in names:
+            where = location.get(name)
+            if where == chunk.index:
+                tag = f"этот фрагмент {chunk.index}/{chunk.total}"
+            elif where is not None:
+                tag = f"другой фрагмент {where}/{chunk.total}"
+            else:
+                tag = "нет секции в diff (binary/too large)"
+            lines.append(f"- {name} [{tag}]")
+        manifest_text = "\n".join(lines)
+    else:
+        manifest_text = "Полный манифест файлов PR не передан."
+    own = ", ".join(chunk.files) if chunk.files else "(нет)"
+    return (
+        f"КОНТЕКСТ ФРАГМЕНТА (плановое разбиение diff'а, НЕ усечение): "
+        f"это фрагмент {chunk.index}/{chunk.total}.\n"
+        f"Diff PR разбит на {chunk.total} фрагментов по файлам; ни один файл "
+        "не потерян. Ревьюй только файлы этого фрагмента: " + own + ".\n"
+        "Файлы из других фрагментов отсутствуют здесь ожидаемо — они "
+        "ревьюятся в своих фрагментах.\n"
+        "НЕ ставь reject из-за неполного diff'а, отсутствия файлов манифеста "
+        "или слова «фрагмент»: это не усечение (diff_truncated: false). "
+        "Правило «усечённый diff → reject» применяется только при явных "
+        "маркерах усечения в тексте diff'а (заголовок об усечении в начале и "
+        "маркер обрезки в конце) — в этом фрагменте таких маркеров нет.\n"
+        + manifest_text
+    )
+
+
+def _chunk_prompt(
+    prompt: str,
+    chunk: DiffChunk,
+    *,
+    manifest: Iterable[str] | None = None,
+    planned: Iterable[DiffChunk] | None = None,
+) -> str:
+    """Добавить к chunk-prompt детерминированную метку «фрагмент i/N» и scope.
 
     Метка ставится ВНЕ diff-текста: сам сегмент остаётся байт-в-байт и не
     может быть усечён этой строкой.
     """
-    return (
-        f"{prompt}\n\n---\n"
-        f"Это фрагмент {chunk.index}/{chunk.total} diff'а. "
-        "Полный манифест файлов PR — в блоке файлов выше; "
-        "в этом фрагменте: " + ", ".join(chunk.files) + "."
+    return f"{prompt}\n\n---\n" + _chunk_scope_block(
+        chunk, manifest=manifest, planned=planned
     )
 
 
@@ -2478,7 +2531,12 @@ def review_pull(
                     else None
                 )
                 chunk_prompts = [
-                    _chunk_prompt(chunk_builder(chunk.text), chunk)
+                    _chunk_prompt(
+                        chunk_builder(chunk.text),
+                        chunk,
+                        manifest=file_names,
+                        planned=planned_chunks,
+                    )
                     for chunk in (planned_chunks or [])
                 ]
             except ReviewError as exc:
