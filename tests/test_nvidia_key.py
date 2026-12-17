@@ -8,7 +8,7 @@ from scripts.nvidia_key import select_secret_name
 class NvidiaKeyConfigTest(unittest.TestCase):
     def test_explicit_repo_alias_wins(self) -> None:
         name = select_secret_name(
-            {"nvidia": {"secret": "VERIFY_NVIDIA_API_KEY"}},
+            {"providers": {"nvidia": {"secret": "VERIFY_NVIDIA_API_KEY"}}},
             {"VERIFY_NVIDIA_API_KEY": "q2-value", "NVIDIA_API_KEY_2": "other"},
             "service",
         )
@@ -23,13 +23,13 @@ class NvidiaKeyConfigTest(unittest.TestCase):
             "NVIDIA_API_KEY_4": "even-4",
             "FAIN_NVIDIA_API_KEY": "not-generic",
         }
-        config = {"nvidia": {"secret": "VERIFY_NVIDIA_API_KEY"}}
+        config = {"providers": {"nvidia": {"secret": "VERIFY_NVIDIA_API_KEY"}}}
         self.assertEqual(select_secret_name(config, secrets, "service", 0), "NVIDIA_API_KEY_2")
         self.assertEqual(select_secret_name(config, secrets, "service", 1), "NVIDIA_API_KEY_4")
         self.assertEqual(select_secret_name(config, secrets, "service", 2), "NVIDIA_API_KEY_2")
 
     def test_new_even_key_is_discovered_without_config_changes(self) -> None:
-        config = {"nvidia": {"queue": "service"}}
+        config = {"providers": {"nvidia": {"queue": "service"}}}
         before = {"NVIDIA_API_KEY_2": "two"}
         after = {**before, "NVIDIA_API_KEY_4": "four"}
         self.assertEqual(select_secret_name(config, before, "service", 1), "NVIDIA_API_KEY_2")
