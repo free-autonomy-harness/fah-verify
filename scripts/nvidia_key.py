@@ -4,7 +4,7 @@
 Q1 (issue): base NVIDIA_API_KEY и нечётные NVIDIA_API_KEY_1/3/5…
 Q2 (service): чётные NVIDIA_API_KEY_2/4/6…
 
-Явный алиас из harness.config.yml имеет приоритет. Если алиас недоступен,
+Явный алиас из fah.config.yml имеет приоритет. Если алиас недоступен,
 чётный ключ выбирается динамически из toJSON(secrets): добавление _4 не
 требует изменений кода/variables. Возвращается только имя, не значение.
 """
@@ -55,7 +55,7 @@ def select_secret_name(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="harness.config.yml")
+    parser.add_argument("--config", default="fah.config.yml")
     parser.add_argument("--queue", choices=("issue", "service"), required=True)
     parser.add_argument("--discriminator", type=int, default=0)
     args = parser.parse_args()

@@ -273,7 +273,7 @@ jobs:
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
         run: python scripts/reviewer_app_identity.py
 
-      # Декларативный mini-config harness.config.yml: секрет можно переименовать
+      # Декларативный mini-config fah.config.yml: секрет можно переименовать
       # без правки workflow. Если алиас недоступен, скрипт выбирает чётный
       # NVIDIA_API_KEY_2/4/6… из toJSON(secrets); значения/JSON не печатаются.
       - name: Resolve Q2 NVIDIA key
