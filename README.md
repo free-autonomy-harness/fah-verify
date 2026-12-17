@@ -132,15 +132,30 @@ Branch protection для `fah-verify` применяется автоматич�
 используется только если `--stream` пуст (`scripts/meta_review.py`,
 `_resolve_attempt_chain`).
 
-Дефолты workflow и скрипта различаются. Workflow `meta-review.yml`:
-`REVIEW_MODEL` = `minimaxai/minimax-m3.1-flash` (если `vars.REVIEW_MODEL` не
-задан), `REVIEW_FALLBACK_MODELS` = `z-ai/glm-5.3-flash`,
-`REVIEW_MAX_ATTEMPTS` = 2, бюджеты `REVIEW_BUDGET_SECONDS` = 1500,
-`REVIEW_LLM_TIMEOUT` = 600, `REVIEW_PUBLISH_RESERVE_SECONDS` = 60. Скрипт
-`scripts/meta_review.py`: `DEFAULT_MODEL` = `z-ai/glm-5.3-flash`,
-`FALLBACK_MODELS` = (`minimaxai/minimax-m3.1-flash`,). Fallback срабатывает
-при ошибке вызова (timeout/сеть/пустой ответ) и при непарсимом ответе; уже
-распарсенный вердикт (approve/reject) другой моделью не переспрашивается.
+### Модели и бюджеты ревьюера
+
+`REVIEW_MODEL` / `REVIEW_FALLBACK_MODELS` workflow-цепочки — legacy fallback
+(поток 1): используются только при пустом `--stream`, то есть при прямом
+запуске скрипта без выбранного потока. CI primary — первая модель выбранного
+потока (`select_stream`: свободный SubQ-поток 4 в приоритете, иначе
+lowest-numbered free); модели потоков перечислены выше (`DEFAULT_STREAMS`).
+Ключи: `REVIEW_API_KEY` для NVIDIA-моделей (потоки 1–3), `SUBQ_API_KEY` для
+SubQ-потока 4. Fallback срабатывает при ошибке вызова (timeout/сеть/пустой
+ответ) и при непарсимом ответе; уже распарсенный вердикт (approve/reject)
+другой моделью не переспрашивается.
+
+| Параметр | Workflow env (`meta-review.yml`) | Script defaults (`meta_review.py`) |
+|---|---|---|
+| legacy primary, `REVIEW_MODEL` | `vars.REVIEW_MODEL` или `minimaxai/minimax-m3.1-flash` | `z-ai/glm-5.3-flash` (`DEFAULT_MODEL`) |
+| legacy fallback, `REVIEW_FALLBACK_MODELS` | `z-ai/glm-5.3-flash` | `minimaxai/minimax-m3.1-flash` |
+| попытки, `REVIEW_MAX_ATTEMPTS` | `2` | `2` |
+| бюджет review, `REVIEW_BUDGET_SECONDS` | `1500` с от начала review | `1500` с |
+| timeout попытки, `REVIEW_LLM_TIMEOUT` | `600` с | `600` с |
+| резерв публикации, `REVIEW_PUBLISH_RESERVE_SECONDS` | `60` с | `60` с |
+| job timeout | `25` мин | — |
+
+Бюджеты workflow сейчас 1500/600/60 (job timeout 25 мин); PR #21 поднимает
+их до 2100/900/40. Script defaults (`meta_review.py`) остаются 1500/600/60.
 Цепочка deadline-aware: timeout попытки не выходит за остаток бюджета минус
 резерв на публикацию, при остатке <60 с цепочка останавливается с failure.
 
