@@ -3391,6 +3391,64 @@ class PlanDiffChunksTest(unittest.TestCase):
                     meta_review.review_config_from_env(env={name: value})
 
 
+class ChunkPromptScopeTest(unittest.TestCase):
+    """_chunk_prompt: фрагмент — плановое разбиение, а не усечение diff'а."""
+
+    @staticmethod
+    def _chunk(
+        index: int = 1, total: int = 3, files: tuple[str, ...] = ("a.py",)
+    ) -> meta_review.DiffChunk:
+        return meta_review.DiffChunk(index=index, total=total, files=files, text="diff")
+
+    @staticmethod
+    def _planned() -> list[meta_review.DiffChunk]:
+        return [
+            meta_review.DiffChunk(index=1, total=3, files=("a.py",), text="a"),
+            meta_review.DiffChunk(index=2, total=3, files=("b.py",), text="b"),
+            meta_review.DiffChunk(index=3, total=3, files=("c.py",), text="c"),
+        ]
+
+    def test_scoping_text_forbids_partial_diff_reject(self) -> None:
+        prompt = meta_review._chunk_prompt(
+            "BASE", self._chunk(), manifest=["a.py", "b.py", "c.py"]
+        )
+        self.assertTrue(prompt.startswith("BASE"))
+        self.assertIn("фрагмент 1/3", prompt)
+        self.assertIn("плановое разбиение", prompt)
+        self.assertIn("НЕ усечение", prompt)
+        self.assertIn("Ревьюй только файлы этого фрагмента: a.py", prompt)
+        self.assertIn("НЕ ставь reject", prompt)
+        self.assertIn("diff_truncated: false", prompt)
+        # В чанке нет маркеров усечения: правило «truncated → reject» неприменимо.
+        self.assertNotIn(meta_review.DIFF_TRUNCATED_HEADER, prompt)
+        self.assertNotIn(meta_review.DIFF_TRUNCATED_MARKER, prompt)
+
+    def test_full_manifest_marks_own_and_other_chunks(self) -> None:
+        prompt = meta_review._chunk_prompt(
+            "BASE",
+            self._chunk(index=2, files=("b.py",)),
+            manifest=["a.py", "b.py", "c.py"],
+            planned=self._planned(),
+        )
+        self.assertIn("- a.py [другой фрагмент 1/3]", prompt)
+        self.assertIn("- b.py [этот фрагмент 2/3]", prompt)
+        self.assertIn("- c.py [другой фрагмент 3/3]", prompt)
+
+    def test_manifest_file_absent_from_every_chunk_is_marked_not_hidden(self) -> None:
+        prompt = meta_review._chunk_prompt(
+            "BASE",
+            self._chunk(),
+            manifest=["a.py", "logo.png"],
+            planned=self._planned(),
+        )
+        self.assertIn("- logo.png [нет секции в diff (binary/too large)]", prompt)
+
+    def test_without_manifest_still_explains_scope(self) -> None:
+        prompt = meta_review._chunk_prompt("BASE", self._chunk())
+        self.assertIn("НЕ ставь reject", prompt)
+        self.assertIn("Полный манифест файлов PR не передан", prompt)
+
+
 class AggregateChunkOutcomesTest(unittest.TestCase):
     """aggregate_chunk_outcomes: reject > unavailable > полный approve."""
 
@@ -3666,6 +3724,44 @@ class DiffChunkingFlowTest(unittest.TestCase):
             for other in markers.values():
                 if other != own:
                     self.assertNotIn(other, prompt)  # сегменты не перетекают
+
+    def test_chunk_prompts_explain_planned_split_not_truncation(self) -> None:
+        # Регрессия fah-core#272: чанк с частью файлов манифеста не должен
+        # читаться моделью как усечённый diff.
+        gh = self._gh(self._diff())
+        prompts: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = self._review(gh, llm)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertIs(result["diff_truncated"], False)
+        self.assertFalse(
+            any("truncat" in reason.lower() for reason in result["reasons"])
+        )
+        self.assertEqual(len(prompts), 3)
+        for index, prompt in enumerate(prompts, start=1):
+            self.assertIn(f"фрагмент {index}/3", prompt)
+            self.assertIn("НЕ ставь reject", prompt)
+            self.assertIn("diff_truncated: false", prompt)
+            # Маркер усечения встречается в самом шаблоне правил; важно, что
+            # в diff-блоке чанка нет заголовка усечения.
+            self.assertNotIn(meta_review.DIFF_TRUNCATED_HEADER, prompt)
+
+    def test_chunk_reject_is_not_masked_by_scope_note(self) -> None:
+        # Scoping-текст не фильтрует реальный reject модели, даже если она
+        # назвала причину «diff truncated»: fail-closed не ослабляется.
+        gh = self._gh(self._diff())
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            return json.dumps({"verdict": "reject", "reasons": ["diff truncated"]})
+
+        result = self._review(gh, llm)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("diff truncated", " ".join(result["reasons"]))
 
     def test_below_threshold_keeps_single_prompt(self) -> None:
         gh = self._gh(
