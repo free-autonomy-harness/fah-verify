@@ -273,12 +273,24 @@ jobs:
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
         run: python scripts/reviewer_app_identity.py
 
+      # Декларативный mini-config harness.keys.yml: секрет можно переименовать
+      # без правки workflow. Если алиас недоступен, скрипт выбирает чётный
+      # NVIDIA_API_KEY_2/4/6… из toJSON(secrets); значения/JSON не печатаются.
+      - name: Resolve Q2 NVIDIA key
+        id: nvidia-key
+        env:
+          ALL_SECRETS_JSON: ${{ toJSON(secrets) }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr }}
+        run: |
+          NAME=$(python3 scripts/nvidia_key.py --queue service --discriminator "$PR_NUMBER")
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
       - name: Review PR
         id: review
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
           # Отдельный секрет ревьюера: ключ агента не должен попадать сюда.
-          REVIEW_API_KEY: ${{ secrets.VERIFY_NVIDIA_API_KEY || secrets.NVIDIA_API_KEY_2 }}
+          REVIEW_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
           REVIEW_FALLBACK_MODELS: z-ai/glm-5.3-flash
           REVIEW_MAX_ATTEMPTS: '2'
