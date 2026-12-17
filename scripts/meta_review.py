@@ -833,6 +833,9 @@ def _chunk_scope_block(
     )
 
 
+_RESPONSE_RULES_HEADING = "## Правила ответа"
+
+
 def _chunk_prompt(
     prompt: str,
     chunk: DiffChunk,
@@ -840,14 +843,19 @@ def _chunk_prompt(
     manifest: Iterable[str] | None = None,
     planned: Iterable[DiffChunk] | None = None,
 ) -> str:
-    """Добавить к chunk-prompt детерминированную метку «фрагмент i/N» и scope.
+    """Вставить в chunk-prompt scope-блок перед правилами ответа.
 
-    Метка ставится ВНЕ diff-текста: сам сегмент остаётся байт-в-байт и не
-    может быть усечён этой строкой.
+    Блок ставится ВНЕ diff-текста (перед последней секцией «Правила ответа»,
+    а если её нет — в конец prompt'а): сам сегмент остаётся байт-в-байт, а
+    модель явно видит, что фрагмент i/N — штатная фрагментация, а не
+    усечение. rfind — чтобы заголовок, пришедший из diff-данных, не
+    перехватывал вставку.
     """
-    return f"{prompt}\n\n---\n" + _chunk_scope_block(
-        chunk, manifest=manifest, planned=planned
-    )
+    note = "---\n" + _chunk_scope_block(chunk, manifest=manifest, planned=planned)
+    position = prompt.rfind(_RESPONSE_RULES_HEADING)
+    if position >= 0:
+        return prompt[:position] + note + "\n\n" + prompt[position:]
+    return prompt.rstrip("\n") + "\n\n" + note + "\n"
 
 
 def _chunk_table(outcomes: Iterable[ChunkOutcome]) -> str:
