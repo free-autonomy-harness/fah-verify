@@ -5,8 +5,10 @@ Q1 (issue): base NVIDIA_API_KEY и нечётные NVIDIA_API_KEY_1/3/5…
 Q2 (service): чётные NVIDIA_API_KEY_2/4/6…
 
 Явный алиас из fah.config.yml имеет приоритет. Если алиас недоступен,
-чётный ключ выбирается динамически из toJSON(secrets): добавление _4 не
-требует изменений кода/variables. Возвращается только имя, не значение.
+чётный ключ выбирается динамически из ограниченного набора NVIDIA_API_KEY_1..16:
+добавление _4 не требует изменений кода/variables. Возвращается только имя,
+не значение. Полный toJSON(secrets) не используется: workflow передаёт в шаг
+только NVIDIA-переменные и явный repo-алиас.
 """
 from __future__ import annotations
 
@@ -41,6 +43,10 @@ def select_secret_name(
         raise ValueError("discriminator must be >= 0")
     providers = config.get("providers") if isinstance(config, Mapping) else None
     nvidia = (providers or {}).get("nvidia") if isinstance(providers, Mapping) else None
+    if isinstance(nvidia, Mapping):
+        configured_queue = str(nvidia.get("queue") or "").strip()
+        if configured_queue and configured_queue != queue:
+            raise ValueError(f"config queue {configured_queue!r} does not match requested {queue!r}")
     alias = str((nvidia or {}).get("secret") or "").strip() if isinstance(nvidia, Mapping) else ""
     if alias and str(secrets.get(alias) or "").strip():
         return alias

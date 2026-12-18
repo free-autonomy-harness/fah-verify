@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
 from scripts.nvidia_key import select_secret_name
 
@@ -47,6 +48,31 @@ class NvidiaKeyConfigTest(unittest.TestCase):
             "NVIDIA_API_KEY_3",
         )
         self.assertEqual(select_secret_name({}, {"NVIDIA_API_KEY": "base"}, "issue"), "NVIDIA_API_KEY")
+
+    def test_config_queue_mismatch_is_fail_closed(self) -> None:
+        config = {"providers": {"nvidia": {"secret": "VERIFY_NVIDIA_API_KEY", "queue": "issue"}}}
+        with self.assertRaises(ValueError):
+            select_secret_name(config, {"VERIFY_NVIDIA_API_KEY": "q2"}, "service")
+
+
+class WorkflowKeyContractTest(unittest.TestCase):
+    def test_workflow_uses_bounded_nvidia_only_and_masked_env(self) -> None:
+        workflow = (Path(__file__).parents[1] / ".github" / "workflows" / "meta-review.yml").read_text()
+        self.assertNotIn("toJSON(secrets)", workflow)
+        self.assertNotIn("ALL_SECRETS_JSON", workflow)
+        self.assertNotIn("secrets[steps.nvidia-key.outputs.name]", workflow)
+        self.assertIn("NVIDIA_API_KEY_16:", workflow)
+        self.assertIn("REVIEW_API_KEY=${!NAME}", workflow)
+        self.assertIn(">> \"$GITHUB_ENV\"", workflow)
+        self.assertIn("python -m pip install 'PyYAML>=6.0,<7'", workflow)
+        self.assertIn("--queue service --discriminator \"$PR_NUMBER\"", workflow)
+
+    def test_config_is_declarative_and_has_no_values(self) -> None:
+        config = (Path(__file__).parents[1] / "fah.config.yml").read_text()
+        self.assertIn("providers:", config)
+        self.assertIn("secret: VERIFY_NVIDIA_API_KEY", config)
+        self.assertIn("queue: service", config)
+        self.assertNotIn("NVIDIA_API_KEY_2\"", config)
 
 
 if __name__ == "__main__":

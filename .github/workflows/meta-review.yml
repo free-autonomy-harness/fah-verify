@@ -274,23 +274,45 @@ jobs:
         run: python scripts/reviewer_app_identity.py
 
       # Декларативный mini-config fah.config.yml: секрет можно переименовать
-      # без правки workflow. Если алиас недоступен, скрипт выбирает чётный
-      # NVIDIA_API_KEY_2/4/6… из toJSON(secrets); значения/JSON не печатаются.
+      # без правки workflow. В шаг попадают ТОЛЬКО NVIDIA-переменные и явный
+      # repo-алиас, не весь секретный JSON. Если алиас недоступен, скрипт
+      # выбирает чётный NVIDIA_API_KEY_2/4/6… из bounded allowlist 1..16.
+      - name: Install key-config dependency
+        run: python -m pip install 'PyYAML>=6.0,<7'
+
       - name: Resolve Q2 NVIDIA key
         id: nvidia-key
         env:
-          ALL_SECRETS_JSON: ${{ toJSON(secrets) }}
           PR_NUMBER: ${{ steps.pr.outputs.pr }}
+          VERIFY_NVIDIA_API_KEY: ${{ secrets.VERIFY_NVIDIA_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
+          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
+          NVIDIA_API_KEY_3: ${{ secrets.NVIDIA_API_KEY_3 }}
+          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
+          NVIDIA_API_KEY_5: ${{ secrets.NVIDIA_API_KEY_5 }}
+          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
+          NVIDIA_API_KEY_7: ${{ secrets.NVIDIA_API_KEY_7 }}
+          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
+          NVIDIA_API_KEY_9: ${{ secrets.NVIDIA_API_KEY_9 }}
+          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
+          NVIDIA_API_KEY_11: ${{ secrets.NVIDIA_API_KEY_11 }}
+          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
+          NVIDIA_API_KEY_13: ${{ secrets.NVIDIA_API_KEY_13 }}
+          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
+          NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
+          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
         run: |
           NAME=$(python3 scripts/nvidia_key.py --queue service --discriminator "$PR_NUMBER")
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "::add-mask::${!NAME}"
+          echo "REVIEW_API_KEY=${!NAME}" >> "$GITHUB_ENV"
 
       - name: Review PR
         id: review
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
-          # Отдельный секрет ревьюера: ключ агента не должен попадать сюда.
-          REVIEW_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
+          # REVIEW_API_KEY уже установлен шагом nvidia-key через masked GITHUB_ENV.
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
           REVIEW_FALLBACK_MODELS: z-ai/glm-5.3-flash
           REVIEW_MAX_ATTEMPTS: '2'
