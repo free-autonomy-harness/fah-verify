@@ -111,24 +111,38 @@ Branch protection для `fah-verify` применяется автоматич�
   Merge выполняет `manage / kernel-merge` при зелёных гейтах.
 
 Ревьюер читает diff PR, урок/issue из `memory/published.json`, спрашивает LLM
-по NVIDIA-маршруту (модель по умолчанию — `z-ai/glm-5.3-flash`,
-переопределяется переменной `REVIEW_MODEL`), публикует check run `meta-review`
+(обычные модели — NVIDIA-маршрут; модель с префиксом `subq/` идёт на прямой
+провайдер SubQ `https://api.subq.ai/v1`, ключ `SUBQ_API_KEY`, не NVIDIA),
+публикует check run `meta-review`
 (success = approve, failure = reject) и обычный комментарий в PR с причинами
 вердикта. GitHub review (`APPROVE`/`REQUEST_CHANGES`) не создаётся:
 единственным merge-гейтом остаётся check run `meta-review`.
 
-Модель-цепочка: сначала `REVIEW_MODEL` (primary; дефолт workflow и скрипта —
-`z-ai/glm-5.3-flash`), затем fallback-модели (по умолчанию
-`minimaxai/minimax-m3.1-flash`; env `REVIEW_FALLBACK_MODELS` — comma-list,
-`REVIEW_MAX_ATTEMPTS` — максимум попыток, default 2) — на случай отказа
-первичной модели на большом diff. Fallback срабатывает при ошибке вызова
-(timeout/сеть/пустой ответ) и при непарсимом ответе; уже распарсенный вердикт
-(approve/reject) другой моделью не переспрашивается. Цепочка deadline-aware:
-env `REVIEW_BUDGET_SECONDS` (default 1500 с от начала review),
-`REVIEW_LLM_TIMEOUT` (default 600 с на попытку) и
-`REVIEW_PUBLISH_RESERVE_SECONDS` (default 60 с); timeout попытки не выходит
-за остаток бюджета минус резерв на публикацию, при остатке <60 с цепочка
-останавливается с failure.
+Потоки ревью (`scripts/review_streams.py` — единый источник правды,
+`DEFAULT_STREAMS`): 4 потока — 1: `minimaxai/minimax-m3.1-flash` →
+`z-ai/glm-5.3-flash`; 2: `thinkingmachines/inkling-2-small` →
+`mistralai/mistral-large-4-1t-a52b`; 3: `moonshotai/kimi-k3.1-pro`; 4:
+`subq/subq-savant-1.4` (прямой провайдер SubQ, `https://api.subq.ai/v1`).
+`select_stream` предпочитает свободный SubQ-поток (безлимитный провайдер не
+делит ключ с NVIDIA-очередями), иначе берёт свободный поток с наименьшим
+номером; все заняты — явная fail-closed ошибка. Workflow
+(`.github/workflows/meta-review.yml`, шаг «Select review stream») выбирает
+поток по live lease'ам и передаёт скрипту `--stream` (`--fallback-streams`
+для failover). `REVIEW_MODEL`-цепочка workflow — legacy fallback (поток 1):
+используется только если `--stream` пуст (`scripts/meta_review.py`,
+`_resolve_attempt_chain`).
+
+Дефолты workflow и скрипта различаются. Workflow `meta-review.yml`:
+`REVIEW_MODEL` = `minimaxai/minimax-m3.1-flash` (если `vars.REVIEW_MODEL` не
+задан), `REVIEW_FALLBACK_MODELS` = `z-ai/glm-5.3-flash`,
+`REVIEW_MAX_ATTEMPTS` = 2, бюджеты `REVIEW_BUDGET_SECONDS` = 1500,
+`REVIEW_LLM_TIMEOUT` = 600, `REVIEW_PUBLISH_RESERVE_SECONDS` = 60. Скрипт
+`scripts/meta_review.py`: `DEFAULT_MODEL` = `z-ai/glm-5.3-flash`,
+`FALLBACK_MODELS` = (`minimaxai/minimax-m3.1-flash`,). Fallback срабатывает
+при ошибке вызова (timeout/сеть/пустой ответ) и при непарсимом ответе; уже
+распарсенный вердикт (approve/reject) другой моделью не переспрашивается.
+Цепочка deadline-aware: timeout попытки не выходит за остаток бюджета минус
+резерв на публикацию, при остатке <60 с цепочка останавливается с failure.
 
 Fail-closed: нет `REVIEW_API_KEY` → failure («reviewer unavailable»);
 непарсимый ответ всех моделей цепочки → failure; недоступность всех моделей
