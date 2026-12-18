@@ -65,7 +65,8 @@ def _lease(
 
 class DefaultStreamsTest(unittest.TestCase):
     def test_owner_stream_scheme_exact_models_and_order(self) -> None:
-        # Схема владельца: один NVIDIA API key, три потока с exact model id.
+        # Схема владельца: потоки 1–3 — NVIDIA-модели через один NVIDIA
+        # API key; поток 4 — SubQ (прямой провайдер, отдельный ключ).
         self.assertEqual(
             DEFAULT_STREAMS,
             (
@@ -86,6 +87,10 @@ class DefaultStreamsTest(unittest.TestCase):
                 ReviewStream(
                     stream_id=3,
                     models=("moonshotai/kimi-k3.1-pro",),
+                ),
+                ReviewStream(
+                    stream_id=4,
+                    models=("subq/subq-savant-1.4",),
                 ),
             ),
         )
@@ -175,20 +180,24 @@ class ParseStreamsTest(unittest.TestCase):
 
 class SelectStreamTest(unittest.TestCase):
     def test_lowest_free_stream_wins(self) -> None:
-        # Канон UVA-12: lowest-numbered СВОБОДНЫЙ поток.
-        self.assertEqual(select_stream(set()), 1)
-        self.assertEqual(select_stream({1}), 2)
-        self.assertEqual(select_stream({1, 2}), 3)
-        self.assertEqual(select_stream({1, 3}), 2)
-        self.assertEqual(select_stream({2}), 1)
+        # Канон UVA-12: lowest-numbered СВОБОДНЫЙ поток — но свободный
+        # SubQ-поток (4) предпочтительнее (безлимитный провайдер).
+        self.assertEqual(select_stream(set()), 4)
+        self.assertEqual(select_stream({1}), 4)
+        self.assertEqual(select_stream({1, 3}), 4)
+        # SubQ занят — прежнее lowest-free правило по NVIDIA-потокам.
+        self.assertEqual(select_stream({4}), 1)
+        self.assertEqual(select_stream({4, 1}), 2)
+        self.assertEqual(select_stream({4, 1, 2}), 3)
+        self.assertEqual(select_stream({4, 1, 3}), 2)
 
     def test_all_busy_is_explicit_capacity_error(self) -> None:
         # Канон UVA-12: исчерпание всех потоков = явная ошибка, а не
         # общий занятый поток (никаких shared).
         with self.assertRaises(StreamCapacityError) as ctx:
-            select_stream({1, 2, 3})
+            select_stream({1, 2, 3, 4})
         self.assertIn("all review streams are busy", str(ctx.exception))
-        self.assertIn("[1, 2, 3]", str(ctx.exception))
+        self.assertIn("[1, 2, 3, 4]", str(ctx.exception))
 
     def test_busy_ids_validated(self) -> None:
         with self.assertRaises(StreamConfigError):
@@ -213,9 +222,10 @@ class ParseStreamIdsTest(unittest.TestCase):
 
 class OrderedStreamIdsTest(unittest.TestCase):
     def test_default_fallbacks_are_other_streams_ascending(self) -> None:
-        self.assertEqual(ordered_stream_ids(1), [1, 2, 3])
-        self.assertEqual(ordered_stream_ids(2), [2, 1, 3])
-        self.assertEqual(ordered_stream_ids(3), [3, 1, 2])
+        self.assertEqual(ordered_stream_ids(1), [1, 2, 3, 4])
+        self.assertEqual(ordered_stream_ids(2), [2, 1, 3, 4])
+        self.assertEqual(ordered_stream_ids(3), [3, 1, 2, 4])
+        self.assertEqual(ordered_stream_ids(4), [4, 1, 2, 3])
 
     def test_explicit_fallback_order_preserved(self) -> None:
         self.assertEqual(ordered_stream_ids(1, [3, 2]), [1, 3, 2])
@@ -293,44 +303,49 @@ class ParseLeasesTest(unittest.TestCase):
 
 
 class SelectReviewStreamTest(unittest.TestCase):
-    def test_no_busy_picks_stream1_computed(self) -> None:
+    def test_no_busy_picks_subq_stream4_computed(self) -> None:
         selection = select_review_stream(payload_stream=None, busy_stream_ids=[])
         self.assertEqual(
             selection,
             {
-                "stream": 1,
+                "stream": 4,
                 "stream_source": "computed",
                 "busy_stream_ids": [],
-                "fallback_streams": "2,3",
+                "fallback_streams": "1,2,3",
             },
         )
 
     def test_lowest_free_by_actual_busy_ids(self) -> None:
-        # Фактически заняты 1 и 3 (по lease'ам) → свободный lowest = 2.
+        # Фактически заняты 1 и 3 (по lease'ам) → свободный SubQ = 4.
         selection = select_review_stream(payload_stream=None, busy_stream_ids={1, 3})
-        self.assertEqual(selection["stream"], 2)
+        self.assertEqual(selection["stream"], 4)
         self.assertEqual(selection["busy_stream_ids"], [1, 3])
+        # SubQ тоже занят → lowest free среди NVIDIA-потоков = 2.
+        selection = select_review_stream(
+            payload_stream=None, busy_stream_ids={1, 3, 4}
+        )
+        self.assertEqual(selection["stream"], 2)
 
     def test_payload_honored_only_when_it_is_lowest_free(self) -> None:
-        selection = select_review_stream(payload_stream=2, busy_stream_ids={1})
-        self.assertEqual(selection["stream"], 2)
+        selection = select_review_stream(payload_stream=4, busy_stream_ids={1})
+        self.assertEqual(selection["stream"], 4)
         self.assertEqual(selection["stream_source"], "payload")
 
-        # Dispatcher выбрал занятый поток → ревьюер берёт lowest free.
+        # Dispatcher выбрал занятый поток → ревьюер берёт свободный SubQ.
         selection = select_review_stream(payload_stream=1, busy_stream_ids={1})
-        self.assertEqual(selection["stream"], 2)
+        self.assertEqual(selection["stream"], 4)
         self.assertEqual(selection["stream_source"], "lowest_free")
 
-        # Dispatcher выбрал свободный, но не минимальный → lowest free.
-        selection = select_review_stream(payload_stream=3, busy_stream_ids={1})
+        # SubQ занят, dispatcher выбрал свободный, но не минимальный → lowest.
+        selection = select_review_stream(payload_stream=3, busy_stream_ids={1, 4})
         self.assertEqual(selection["stream"], 2)
         self.assertEqual(selection["stream_source"], "lowest_free")
 
     def test_all_busy_is_explicit_capacity_error(self) -> None:
         with self.assertRaises(StreamCapacityError):
-            select_review_stream(payload_stream=None, busy_stream_ids={1, 2, 3})
+            select_review_stream(payload_stream=None, busy_stream_ids={1, 2, 3, 4})
         with self.assertRaises(StreamCapacityError):
-            select_review_stream(payload_stream=1, busy_stream_ids={1, 2, 3})
+            select_review_stream(payload_stream=1, busy_stream_ids={1, 2, 3, 4})
 
     def test_unknown_payload_stream_fails_closed(self) -> None:
         with self.assertRaises(StreamConfigError):

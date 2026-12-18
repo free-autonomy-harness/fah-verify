@@ -377,8 +377,14 @@ jobs:
           # Один и тот же REVIEW_API_KEY работает для всех потоков/моделей.
           # Legacy-цепочка на случай пустого --stream (сбой выбора потока):
           # совпадает с потоком 1 из scripts/review_streams.py.
+          # Поток 4 — SubQ: при выборе свободного потока он в приоритете
+          # (см. SUBQ_API_KEY ниже и select_stream).
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
           REVIEW_FALLBACK_MODELS: z-ai/glm-5.3-flash
+          # SubQ-поток 4: отдельный секрет провайдера; шаг nvidia-key
+          # (allowlist NVIDIA_*) его не выбирает и не подменяет. Нет
+          # секрета — попытка SubQ быстро падает, цепочка уходит в NVIDIA.
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           REVIEW_MAX_ATTEMPTS: '2'
           REVIEW_BUDGET_SECONDS: '1500'
           REVIEW_LLM_TIMEOUT: '600'

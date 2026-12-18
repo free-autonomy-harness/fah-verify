@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
 """Декларативный список параллельных потоков ревью (streams) meta-review.
 
-Единый источник правды схемы владельца (2026-12-17, канон T43/UVA-12):
-все модели ревьюера работают через ОДИН NVIDIA API key, а потоки
-распределяют одновременные meta-review по разным моделям:
+Единый источник правды схемы владельца (2026-12-17, канон T43/UVA-12;
+SubQ-поток добавлен по предложению владельца 2026-12-18): потоки
+распределяют одновременные meta-review по разным моделям.
 
 - Поток 1: ``minimaxai/minimax-m3.1-flash``, затем ``z-ai/glm-5.3-flash``;
 - Поток 2: ``thinkingmachines/inkling-2-small``, затем
   ``mistralai/mistral-large-4-1t-a52b``;
-- Поток 3: ``moonshotai/kimi-k3.1-pro``.
+- Поток 3: ``moonshotai/kimi-k3.1-pro``;
+- Поток 4: ``subq/subq-savant-1.4`` (прямой провайдер SubQ,
+  ``SUBQ_API_KEY`` — безлимитный ключ владельца; префикс ``subq/`` —
+  маркер маршрутизации в meta_review.call_nvidia на
+  https://api.subq.ai/v1/chat/completions).
+
+NVIDIA-модели (потоки 1–3) работают через ОДИН NVIDIA API key.
+Свободный SubQ-поток при выборе предпочтительнее lowest-numbered
+(безлимитный провайдер не делит ключ с NVIDIA-очередями) — см.
+``select_stream``; занят SubQ — работает прежнее lowest-free правило.
 
 Правило выбора (канон UVA-12): берётся lowest-numbered СВОБОДНЫЙ поток;
 **исчерпание всех потоков — явная ошибка** (``StreamCapacityError``,
@@ -112,6 +121,10 @@ DEFAULT_STREAMS: tuple[ReviewStream, ...] = (
     ReviewStream(
         stream_id=3,
         models=("moonshotai/kimi-k3.1-pro",),
+    ),
+    ReviewStream(
+        stream_id=4,
+        models=("subq/subq-savant-1.4",),
     ),
 )
 
@@ -420,10 +433,14 @@ def select_stream(
     busy_stream_ids: Iterable[int],
     streams: Sequence[ReviewStream] | None = None,
 ) -> int:
-    """Свободный поток с наименьшим номером; исчерпание — StreamCapacityError.
+    """Свободный поток: сначала SubQ (если есть и свободен), иначе с
+    наименьшим номером; исчерпание — StreamCapacityError.
 
     Канон UVA-12: lowest-numbered free stream; все потоки заняты — ЯВНАЯ
-    ошибка (fail-closed), общего занятого потока/shared нет.
+    ошибка (fail-closed), общего занятого потока/shared нет. SubQ-исключение
+    (предложение владельца 2026-12-18): безлимитный провайдер отдельным
+    ключом не делит очередь с NVIDIA, поэтому его свободный поток
+    предпочтительнее; занят он — действует lowest-free как раньше.
     """
     ordered = validate_streams(
         streams if streams is not None else DEFAULT_STREAMS
@@ -435,6 +452,11 @@ def select_stream(
                 f"invalid busy stream id {raw!r}: expected a positive integer"
             )
         busy.add(raw)
+    for stream in ordered:
+        if stream.stream_id in busy:
+            continue
+        if any(m.startswith("subq/") for m in stream.models):
+            return stream.stream_id
     for stream in ordered:
         if stream.stream_id not in busy:
             return stream.stream_id
