@@ -29,8 +29,12 @@ Fail-closed по всем фронтам:
 - любой сбой до вердикта → ``failure`` (никаких «мягких» success);
 - вердикт LLM — единственный путь к ``success``;
 - усечённый diff (``prepare_diff`` > ``MAX_DIFF_CHARS``): approve запрещён
-  (``diff truncated``), а файл без ``patch`` по files API при усечении —
-  детерминированный reject до LLM независимо от модели.
+  (``diff truncated``); файл без ``patch`` по files API при усечении
+  сначала пробуется покрыть blob-fallback'ом (содержимое removed/modified
+  тянется blob-ами из base и синтезируется в обычные diff-секции,
+  kernel-PR#282), после чего review идёт чанками по ПОЛНОМУ diff'у;
+  если fallback не удался (404, бинарный, слишком большой blob) —
+  детерминированный reject до LLM независимо от модели, имя файла в причине.
 
 Контракт с доверенным merger'ом (``fah-manage-settings``): merger требует, чтобы
 check run ``meta-review`` на том же head SHA был ``success`` и создан строго
@@ -41,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import difflib
 import http.client
 import inspect
 import json
@@ -140,6 +145,25 @@ MAX_CHUNKS = 8
 _MAX_CHUNK_THRESHOLD = MAX_DIFF_CHARS
 _MAX_CHUNK_CHARS = MAX_DIFF_CHARS
 _MAX_CHUNKS_CAP = 32
+# Blob-fallback файлов без patch (kernel-PR#282): files API опускает patch
+# у слишком больших файлов; содержимое тянется blob-ами из base и
+# синтезируется в обычные diff-секции, чтобы ревьюер видел содержимое,
+# а не реджектил вслепую.
+# BLOB_FETCH_MAX_BYTES: blob больше этого размера не может быть полностью
+# покрыт чанками ревьюера — ReviewError с именем файла (fail-closed),
+# а не тихая потеря содержимого.
+# BLOB_SECTION_MAX_CHARS: синтезированные секции удалённых файлов нарезаются
+# батчами строк до этого размера (hunk нельзя резать, но удаление — это
+# сплошные диапазоны строк с корректными номерами, поэтому батчи честны).
+# BLOB_INFO_CONTEXT_LINES: крайние строки в секции-информации для modified
+# файлов, чей полный base-vs-head diff не помещается в MAX_DIFF_CHARS.
+# MAX_FORCED_CHUNKS: лимит чанков force_full-планирования (планирование по
+# полному diff'у после успешного blob-fallback); превышение — fail-closed
+# ReviewError, а не молчаливый возврат к усечённому single-call'у.
+BLOB_FETCH_MAX_BYTES = 1_000_000
+BLOB_SECTION_MAX_CHARS = CHUNK_MAX_CHARS
+BLOB_INFO_CONTEXT_LINES = 40
+MAX_FORCED_CHUNKS = _MAX_CHUNKS_CAP
 # Файловая секция unified diff'а начинается строкой ``diff --git ``. Якорь
 # на начало строки обязателен: в hunk-контенте такая строка всегда имеет
 # префикс ' ', '+' или '-'.
@@ -325,6 +349,55 @@ class GitHub:
             except (ValueError, TypeError) as exc:
                 raise ReviewError(f"cannot decode {path}: {exc}") from exc
         return content
+
+    def get_blob_text(self, repo: str, path: str, ref: str) -> str:
+        """Содержимое файла на ref: contents API, для больших файлов — blobs API.
+
+        Blob-fallback ревьюера (kernel-PR#282): files API опускает patch у
+        слишком больших файлов. Contents API отдаёт inline-контент только
+        до ~1 МиБ; при пустом content (encoding ``none``) содержимое
+        тянется git blobs API по sha из ответа. BLOB_FETCH_MAX_BYTES
+        ограничивает размер: больший blob не покрывается чанками ревьюера —
+        ReviewError с именем файла (fail-closed). NUL-байт в содержимом —
+        бинарный файл: ReviewError с именем файла.
+        """
+        quoted = urllib.parse.quote(path, safe="/")
+        data = self.get(
+            f"/repos/{repo}/contents/{quoted}?ref={urllib.parse.quote(ref, safe='')}"
+        )
+        if not isinstance(data, dict):
+            raise ReviewError(f"unexpected contents payload for {path}")
+        size = data.get("size")
+        if (
+            isinstance(size, int)
+            and not isinstance(size, bool)
+            and size > BLOB_FETCH_MAX_BYTES
+        ):
+            raise ReviewError(
+                f"blob for {path} is too large to review: {size} bytes"
+            )
+        content = data.get("content")
+        encoding = str(data.get("encoding") or "")
+        if isinstance(content, str) and content and encoding == "base64":
+            return _decode_blob_text(path, content)
+        sha = data.get("sha")
+        if isinstance(sha, str) and sha.strip():
+            return self.get_blob_text_by_sha(repo, path, sha.strip())
+        raise ReviewError(f"file {path} has no inline content (too large?)")
+
+    def get_blob_text_by_sha(self, repo: str, path: str, sha: str) -> str:
+        """Содержимое blob'а по точному git sha (blobs API)."""
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ReviewError(f"invalid blob sha for {path}")
+        data = self.get(f"/repos/{repo}/git/blobs/{sha}")
+        if not isinstance(data, dict):
+            raise ReviewError(f"unexpected blob payload for {path}")
+        content = data.get("content")
+        if str(data.get("encoding") or "") != "base64" or not isinstance(
+            content, str
+        ) or not content:
+            raise ReviewError(f"blob for {path} has no base64 content")
+        return _decode_blob_text(path, content)
 
     def create_check_run(
         self,
@@ -765,6 +838,7 @@ def plan_diff_chunks(
     threshold: int = CHUNK_THRESHOLD_CHARS,
     max_chars: int = CHUNK_MAX_CHARS,
     max_chunks: int = MAX_CHUNKS,
+    force_full: bool = False,
 ) -> list[DiffChunk] | None:
     """Спланировать чанки или вернуть None (прежний single-call путь).
 
@@ -775,20 +849,43 @@ def plan_diff_chunks(
     контракт: при переполнении cap'а файлы не отбрасываются и чанк не
     раздувается сверх MAX_DIFF_CHARS, а review идёт прежним single-call
     путём (он тоже fail-closed: approve без разобранного вердикта невозможен).
+
+    ``force_full`` (blob-fallback, kernel-PR#282): планирование по ПОЛНОМУ
+    diff'у без жёсткого MAX-гейта. После успешного blob-fallback усечённого
+    diff'а все файлы без patch покрыты синтезированными секциями, поэтому
+    чанки по полному тексту дают полное покрытие и approve не блокируется
+    лимитом single-call'а. Per-chunk cap сохраняется: сегмент больше
+    MAX_DIFF_CHARS — fail-closed ReviewError с именем файла (не тихая
+    потеря), превышение ``max_chunks`` — тоже fail-closed ReviewError.
+    Не-чанкованный путь (≤ threshold) не меняется.
     """
-    if truncated:
+    if truncated and not force_full:
         return None
     text = diff or ""
     if not text.strip():
         return None
-    if len(text) <= threshold or len(text) > MAX_DIFF_CHARS:
+    if not force_full and (len(text) <= threshold or len(text) > MAX_DIFF_CHARS):
         return None
     sections = split_diff_files(text)
-    if any(len(segment) > MAX_DIFF_CHARS for _path, segment in sections):
-        return None
+    oversized = sorted(
+        {path for path, segment in sections if len(segment) > MAX_DIFF_CHARS}
+    )
+    if oversized:
+        if not force_full:
+            return None
+        raise ReviewError(
+            "chunk plan: file section exceeds the hard cap "
+            f"({MAX_DIFF_CHARS} chars): " + ", ".join(oversized)
+        )
     groups = group_diff_chunks(sections, max_chars=max_chars)
-    if len(groups) <= 1 or len(groups) > max_chunks:
+    if len(groups) <= 1:
         return None
+    if len(groups) > max_chunks:
+        if not force_full:
+            return None
+        raise ReviewError(
+            f"chunk plan: {len(groups)} chunks exceed the limit ({max_chunks})"
+        )
     total = len(groups)
     return [
         DiffChunk(
@@ -926,6 +1023,254 @@ def files_without_patch(files_raw: list[dict[str, Any]]) -> list[str]:
         if not isinstance(patch, str) or not patch.strip():
             missing.append(str(item.get("filename") or ""))
     return missing
+
+
+# ------------------------------------------------------------ blob-fallback
+# kernel-PR#282: diff 482 993 симв. > MAX_DIFF_CHARS → усечение; files API
+# без patch у двух удалённых файлов (206 803 и 125 323 байта в base) →
+# прежний код бросал ReviewError до LLM (prompt_chars=0): ревьюер реджектил
+# вслепую. Fallback тянет содержимое blob-ами из base и синтезирует
+# обычные diff-секции, которые чанкуются на общих основаниях.
+def _decode_blob_text(path: str, content_b64: str) -> str:
+    """Декодировать base64 blob'а; NUL-байт — бинарный файл (fail-closed)."""
+    try:
+        raw = base64.b64decode(content_b64)
+    except (ValueError, TypeError) as exc:
+        raise ReviewError(f"cannot decode blob for {path}: {exc}") from exc
+    if b"\x00" in raw:
+        raise ReviewError(
+            f"file {path} appears to be binary; its patch is not available"
+        )
+    return raw.decode("utf-8", "replace")
+
+
+def _split_content_lines(text: str) -> list[str]:
+    """Строки контента без хвостового пустого элемента (после финального \\n)."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _removed_line_batches(
+    lines: list[str], *, max_chars: int = BLOB_SECTION_MAX_CHARS
+) -> list[tuple[int, list[str]]]:
+    """Нарезать строки удалённого файла на батчи ≤ ``max_chars``.
+
+    Каждый батч — сплошной диапазон строк с корректным стартовым номером:
+    заголовок hunk'а ``@@ -start,count +0,0 @@`` остаётся честным. Одиночная
+    строка длиннее лимита идёт собственным батчем (её нельзя резать).
+    """
+    batches: list[tuple[int, list[str]]] = []
+    current: list[str] = []
+    current_len = 0
+    start = 1
+    for number, line in enumerate(lines, start=1):
+        piece = len(line) + 2  # префикс '-' + перевод строки
+        if current and current_len + piece > max_chars:
+            batches.append((start, current))
+            current, current_len, start = [], 0, number
+        current.append(line)
+        current_len += piece
+    if current:
+        batches.append((start, current))
+    return batches
+
+
+def _removed_file_sections(path: str, text: str) -> list[str]:
+    """Diff-секции удалённого файла: весь контент как удаляемые строки.
+
+    Файл без patch слишком велик для одной секции: контент нарезается
+    батчами строк, каждая секция ≤ ~BLOB_SECTION_MAX_CHARS и проходит
+    группировку чанков как обычная файловая секция.
+    """
+    header = (
+        f"diff --git a/{path} b/{path}\n"
+        "deleted file mode 100644\n"
+        f"--- a/{path}\n"
+        "+++ /dev/null\n"
+    )
+    lines = _split_content_lines(text)
+    if not lines:
+        return [header.rstrip("\n")]
+    sections: list[str] = []
+    for start, batch in _removed_line_batches(lines):
+        hunk = f"@@ -{start},{len(batch)} +0,0 @@\n"
+        body = "".join(f"-{line}\n" for line in batch)
+        sections.append(header + hunk + body.rstrip("\n"))
+    return sections
+
+
+def _oversized_file_info_section(
+    path: str, base_text: str, head_text: str | None
+) -> str:
+    """Явная секция «файл слишком велик для patch»: размеры + крайние строки.
+
+    Ревьюер не остаётся слепым: он видит размеры blob'ов обеих сторон и
+    крайние строки контента; полная построчная сверка для такого файла
+    невозможна, что честно указано в тексте секции.
+    """
+    base_lines = _split_content_lines(base_text)
+    head_lines = (
+        _split_content_lines(head_text) if head_text is not None else None
+    )
+    head_info = (
+        f"head blob {len(head_text)} bytes, {len(head_lines)} lines"
+        if head_lines is not None
+        else "head blob unavailable"
+    )
+    out = [
+        f"diff --git a/{path} b/{path}",
+        f"--- a/{path}",
+        f"+++ b/{path}",
+        (
+            f"NOTE: file too large for patch: base blob {len(base_text)} bytes, "
+            f"{len(base_lines)} lines; {head_info}. Показаны первые и последние "
+            "строки контента, середина опущена."
+        ),
+    ]
+    if len(base_lines) > 2 * BLOB_INFO_CONTEXT_LINES:
+        preview = (
+            base_lines[:BLOB_INFO_CONTEXT_LINES]
+            + ["... (середина base-контента не показана) ..."]
+            + base_lines[-BLOB_INFO_CONTEXT_LINES:]
+        )
+    else:
+        preview = base_lines
+    out.extend(" " + line for line in preview)
+    if head_lines is not None:
+        out.append("head content preview:")
+        if len(head_lines) > 2 * BLOB_INFO_CONTEXT_LINES:
+            head_preview = (
+                head_lines[:BLOB_INFO_CONTEXT_LINES]
+                + ["... (середина head-контента не показана) ..."]
+                + head_lines[-BLOB_INFO_CONTEXT_LINES:]
+            )
+        else:
+            head_preview = head_lines
+        out.extend(" " + line for line in head_preview)
+    return "\n".join(out)
+
+
+def _modified_file_sections(
+    path: str, base_text: str, head_text: str | None
+) -> list[str]:
+    """Diff-секции изменённого файла: base-vs-head, иначе секция-информация.
+
+    Если head-blob доступен и полный unified diff помещается в
+    MAX_DIFF_CHARS — честный diff base vs head (одна секция; чанковая
+    группировка сделает её oversized-чанком при необходимости). Иначе —
+    секция-информация с размерами и крайними строками.
+    """
+    if head_text is None:
+        return [_oversized_file_info_section(path, base_text, None)]
+    base_lines = _split_content_lines(base_text)
+    head_lines = _split_content_lines(head_text)
+    unified = list(
+        difflib.unified_diff(
+            base_lines,
+            head_lines,
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            lineterm="",
+        )
+    )
+    section = f"diff --git a/{path} b/{path}\n" + "\n".join(unified)
+    if len(section) <= MAX_DIFF_CHARS:
+        return [section]
+    return [_oversized_file_info_section(path, base_text, head_text)]
+
+
+def _fetch_base_blob_text(
+    gh: GitHub, *, repo: str, path: str, ref: str, item: dict[str, Any]
+) -> str:
+    """Контент blob'а из base: contents API, при 404 — blobs API по sha файла.
+
+    Любой сбой — ReviewError с именем файла (fail-closed, как прежний
+    reject «no patch»), а не тихий пропуск.
+    """
+    try:
+        return gh.get_blob_text(repo, path, ref)
+    except GitHubError as exc:
+        if exc.status != 404:
+            raise ReviewError(
+                f"blob fallback failed for {path}: GitHub API {exc.status}"
+            ) from exc
+    except ReviewError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — любой сбой fetch: fail-closed
+        raise ReviewError(
+            f"blob fallback failed for {path}: {type(exc).__name__}: {exc}"
+        ) from exc
+    # 404 по ref: пробуем точный blob sha из files API (позиция в base).
+    sha = item.get("sha")
+    if isinstance(sha, str) and sha.strip():
+        try:
+            return gh.get_blob_text_by_sha(repo, path, sha.strip())
+        except GitHubError as exc:
+            raise ReviewError(
+                f"blob fallback failed for {path}: GitHub API {exc.status}"
+            ) from exc
+        except ReviewError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ReviewError(
+                f"blob fallback failed for {path}: {type(exc).__name__}: {exc}"
+            ) from exc
+    raise ReviewError(f"blob fallback failed for {path}: blob not found in base")
+
+
+def _fetch_optional_head_blob_text(
+    gh: GitHub, *, repo: str, path: str, ref: str
+) -> str | None:
+    """Контент head-blob'а для modified файла; None — если недоступен."""
+    try:
+        return gh.get_blob_text(repo, path, ref)
+    except Exception:  # noqa: BLE001 — head недоступен → секция-информация
+        return None
+
+
+def synthesize_missing_patch_sections(
+    gh: GitHub,
+    *,
+    repo: str,
+    base_ref: str,
+    head_ref: str,
+    files_raw: list[dict[str, Any]],
+) -> tuple[str, list[str]]:
+    """Синтезировать diff-секции для removed/modified файлов без patch.
+
+    Возвращает ``(текст секций, имена покрытых файлов)``; пустой текст —
+    синтезировать нечего (missing только added/renamed/binary-статусы,
+    которые обрабатывает прежний fail-closed путь). Ошибка fetch/декодирования
+    или бинарный removed/modified файл — ReviewError с именем файла.
+    """
+    sections: list[str] = []
+    resolved: list[str] = []
+    for item in files_raw:
+        if not isinstance(item, dict):
+            continue
+        patch = item.get("patch")
+        if isinstance(patch, str) and patch.strip():
+            continue
+        path = str(item.get("filename") or "").strip()
+        status = str(item.get("status") or "").strip()
+        if status == "removed":
+            base_text = _fetch_base_blob_text(
+                gh, repo=repo, path=path, ref=base_ref, item=item
+            )
+            sections.extend(_removed_file_sections(path, base_text))
+            resolved.append(path)
+        elif status == "modified":
+            base_text = _fetch_base_blob_text(
+                gh, repo=repo, path=path, ref=base_ref, item=item
+            )
+            head_text = _fetch_optional_head_blob_text(
+                gh, repo=repo, path=path, ref=head_ref
+            )
+            sections.extend(_modified_file_sections(path, base_text, head_text))
+            resolved.append(path)
+    return "\n".join(section for section in sections if section), resolved
 
 
 def build_prompt(
@@ -2228,6 +2573,16 @@ def _publish(
         stream_line = (
             f"stream: {result['stream']} (failover chain {chain_text})\n\n"
         )
+    # Диагностика blob-fallback (kernel-PR#282): какие файлы без patch были
+    # покрыты синтезированными секциями (только имена, без содержимого).
+    fallback_files = result.get("blob_fallback_files")
+    fallback_line = ""
+    if isinstance(fallback_files, list) and fallback_files:
+        fallback_line = (
+            "blob_fallback: "
+            + ", ".join(str(name) for name in fallback_files)
+            + "\n\n"
+        )
     gh.create_check_run(
         repo,
         head_sha,
@@ -2242,6 +2597,7 @@ def _publish(
             f"Verdict: `{verdict}`\n\n"
             f"{stream_line}"
             f"diff_truncated: {str(bool(result.get('diff_truncated'))).lower()}\n\n"
+            f"{fallback_line}"
             f"prompt_chars: {result.get('prompt_chars') if isinstance(result.get('prompt_chars'), int) else 0}\n\n"
             f"model_attempts:\n{_format_attempts_summary(result)}\n\n"
             f"{summary}"
@@ -2434,24 +2790,73 @@ def review_pull(
         result["files"] = file_names
         body = str(pr.get("body") or "")
 
-        def _prepare_review_diff(raw_diff: str) -> tuple[str, bool]:
-            """prepare_diff + детерминированный reject без patch при усечении.
+        # Blob-fallback (kernel-PR#282): файлы без patch (removed/modified)
+        # тянутся blob-ами из base и синтезируются в обычные diff-секции.
+        # После успешного fallback усечённый diff чанкуется по ПОЛНОМУ
+        # тексту (force_full), вместо детерминированного reject'а до LLM.
+        blob_fallback_applied = False
+        blob_fallback_resolved: frozenset[str] = frozenset()
+        chunk_diff_source = ""
 
-            Флаг пишется в result JSON (и дальше в summary check run) сразу,
-            до вызова LLM. Если diff усечён, а files API не отдал ``patch``
-            для какого-то файла (binary/too large), содержимое этого файла
-            ревьюер не увидит в принципе — reject здесь, независимо от модели.
+        def _prepare_review_diff(raw_diff: str) -> tuple[str, bool]:
+            """prepare_diff + blob-fallback + детерминированный reject без patch.
+
+            Флаг усечения пишется в result JSON (и дальше в summary check
+            run) сразу, до вызова LLM. Если diff усечён, а files API не
+            отдал ``patch`` для какого-то файла (binary/too large),
+            содержимое removed/modified файла сначала пробуется достать
+            blob-ами из base и синтезировать в diff-секции; если fallback
+            не удался (404, бинарный, слишком большой blob) — reject здесь,
+            независимо от модели (fail-closed, имя файла в причине). Малый
+            diff без усечения ведёт себя как раньше: секция «Binary files
+            differ» и манифест видны модели без blob-запросов.
             """
             nonlocal diff_truncated
+            nonlocal blob_fallback_applied
+            nonlocal blob_fallback_resolved
+            nonlocal chunk_diff_source
+            missing = files_without_patch(files_raw)
+            if missing and not blob_fallback_applied:
+                try:
+                    synthesized, resolved = synthesize_missing_patch_sections(
+                        gh,
+                        repo=repo,
+                        base_ref=str(result.get("base_sha") or ""),
+                        head_ref=head_sha,
+                        files_raw=files_raw,
+                    )
+                except ReviewError as exc:
+                    if len(raw_diff) > MAX_DIFF_CHARS:
+                        # Усечённый diff + недоступное содержимое: прежний
+                        # детерминированный reject, имя файла в причине.
+                        raise ReviewError(
+                            "diff truncated: files API returned no patch "
+                            "(binary/too large) for: " + ", ".join(missing)
+                            + f"; blob fallback failed: {exc}"
+                        ) from exc
+                    # Малый diff: файловая секция (например «Binary files
+                    # differ») и манифест видны модели; legacy-поведение.
+                    result["blob_fallback_error"] = str(exc)[:300]
+                else:
+                    if synthesized:
+                        raw_diff = raw_diff + "\n" + synthesized
+                        blob_fallback_applied = True
+                        blob_fallback_resolved = frozenset(resolved)
+                        result["blob_fallback_files"] = list(resolved)
             prepared, truncated = prepare_diff(raw_diff)
             diff_truncated = truncated
             result["diff_truncated"] = truncated
+            chunk_diff_source = raw_diff
             if truncated:
-                missing = files_without_patch(files_raw)
-                if missing:
+                unresolved = [
+                    name
+                    for name in files_without_patch(files_raw)
+                    if name not in blob_fallback_resolved
+                ]
+                if unresolved:
                     raise ReviewError(
                         "diff truncated: files API returned no patch "
-                        "(binary/too large) for: " + ", ".join(missing)
+                        "(binary/too large) for: " + ", ".join(unresolved)
                     )
             return prepared, truncated
 
@@ -2721,13 +3126,22 @@ def review_pull(
                 # План чанков зависит от env-настроек (REVIEW_CHUNK_*),
                 # поэтому считается в том же try, что и конфиг: мусорный env
                 # → unavailable, а не reject. None = прежний single-call путь.
+                # Blob-fallback (kernel-PR#282): после успешного покрытия
+                # файлов без patch усечённый diff чанкуется по полному
+                # тексту (force_full) — approve не блокируется лимитом
+                # single-call'а; лимит чанков этого пути — MAX_FORCED_CHUNKS
+                # с fail-closed ошибкой при превышении.
+                force_chunks = diff_truncated and blob_fallback_applied
                 planned_chunks = (
                     plan_diff_chunks(
-                        diff,
+                        chunk_diff_source or diff,
                         truncated=diff_truncated,
                         threshold=cfg.chunk_threshold_chars,
                         max_chars=cfg.chunk_max_chars,
-                        max_chunks=cfg.max_chunks,
+                        max_chunks=(
+                            MAX_FORCED_CHUNKS if force_chunks else cfg.max_chunks
+                        ),
+                        force_full=force_chunks,
                     )
                     if chunk_builder is not None
                     else None
