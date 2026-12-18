@@ -2681,7 +2681,7 @@ class MetaReviewRetry5xxTest(unittest.TestCase):
         self.assertEqual(gh.check_runs[0]["conclusion"], "success")
 
     def test_4xx_not_retried_same_model(self) -> None:
-        for status in (400, 401, 404):
+        for status in (400, 403, 404):
             with self.subTest(status=status):
                 gh = FakeGH()
                 calls: list[str] = []
@@ -2705,13 +2705,48 @@ class MetaReviewRetry5xxTest(unittest.TestCase):
                 )
 
                 # Без слепого повтора той же модели и без sleep; переход к
-                # следующей модели прежний.
+                # следующей модели прежний (403 может быть модель-специфичным
+                # entitlement'ом, поэтому failover сохранён).
                 self.assertEqual(calls, [self.PRIMARY, self.FALLBACK])
                 self.assertEqual(sleeps, [])
                 self.assertEqual(result["verdict"], "approve")
                 self.assertEqual(result["model_attempts"][0]["attempt"], 1)
                 self.assertEqual(result["model_attempts"][0]["error_status"], status)
                 self.assertEqual(result["model_attempts"][0]["error_kind"], "http_4xx")
+
+    def test_401_auth_error_fails_closed_without_model_failover(self) -> None:
+        # 401 — невалидный ключ маршрута, а не проблема модели: все потоки
+        # ходят с ОДНИМ общим REVIEW_API_KEY, перебор моделей бессмыслен.
+        # Fail-closed немедленно с точной причиной; verdict unavailable
+        # (не reject), approve невозможен.
+        gh = FakeGH()
+        calls: list[str] = []
+        sleeps: list[float] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            raise meta_review.NvidiaHTTPError(401, "invalid credentials")
+
+        result = meta_review.review_pull(
+            gh,
+            repo=REPO,
+            pr_number=7,
+            review_api_key="secret",
+            model=self.PRIMARY,
+            llm=llm,
+            sleep=sleeps.append,
+            retry_backoff_seconds=lambda: 7.0,
+        )
+
+        self.assertEqual(calls, [self.PRIMARY])
+        self.assertEqual(sleeps, [])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertEqual(result["model_attempts"][0]["error_status"], 401)
+        self.assertEqual(result["model_attempts"][0]["error_kind"], "http_auth")
+        self.assertIn("auth error (HTTP 401)", result["reasons"][0])
+        self.assertIn("failover", result["reasons"][0])
 
     def test_budget_exhaustion_blocks_retry_and_never_approves(self) -> None:
         # Первый 504 съел 30с из бюджета 100с: остаток 70с, backoff 15с
@@ -3598,6 +3633,41 @@ class DiffChunkingFlowTest(unittest.TestCase):
         self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
         self.assertIn("chunk 2/3: дубль", " ".join(result["reasons"]))
 
+    def test_401_stops_after_one_call_without_chunk_retry(self) -> None:
+        # 401 = невалидный общий ключ маршрута, а не проблема конкретной
+        # модели/потока: перебора моделей нет, и следующий чанк не начинается.
+        gh = self._gh(self._diff())
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            raise meta_review.NvidiaHTTPError(401, "unauthorized")
+
+        result = self._review(gh, llm)
+        self.assertEqual(calls, ["z-ai/glm-5.3-flash"])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertEqual(gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("HTTP 401", " ".join(result["reasons"]))
+
+    def test_non_stream_response_stops_after_one_call(self) -> None:
+        # non-SSE контент при контракте SSE: явная ошибка без тихого
+        # переключения на non-stream и без повтора на следующем чанке.
+        gh = self._gh(self._diff())
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            raise meta_review.NvidiaNonStreamResponseError("non-SSE")
+
+        result = self._review(gh, llm)
+        self.assertEqual(calls, ["z-ai/glm-5.3-flash"])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(len(gh.check_runs), 1)
+        self.assertIn("non-stream response", " ".join(result["reasons"]))
+
     def test_one_unavailable_blocks_approve(self) -> None:
         gh = self._gh(self._diff())
         calls: list[str] = []
@@ -3815,6 +3885,398 @@ class DiffChunkingFlowTest(unittest.TestCase):
         self.assertNotIn(marker, summary)
         self.assertNotIn("diff --git", summary)
         self.assertNotIn("secret", summary.lower())
+
+
+
+class MetaReviewStreamsTest(unittest.TestCase):
+    """Параллельные потоки ревью (схема владельца 2026-12-17).
+
+    Поток 1: minimax → glm; поток 2: inkling → mistral; поток 3: kimi.
+    Цепочка = модели выбранного потока, затем разрешённые fallback-потоки;
+    failover ordered; распарсенный вердикт финален; 401 и гарды не
+    перебирают модели/потоки; audit trail без секретов.
+    """
+
+    S1A = "minimaxai/minimax-m3.1-flash"
+    S1B = "z-ai/glm-5.3-flash"
+    S2A = "thinkingmachines/inkling-2-small"
+    S2B = "mistralai/mistral-large-4-1t-a52b"
+    S3 = "moonshotai/kimi-k3.1-pro"
+    APPROVE = json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+    def _llm(self, answers: dict[str, object]) -> tuple[Any, list[str]]:
+        """LLM-фейк: answers[model] — ответ или Exception; пишет calls."""
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            outcome = answers[model]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return str(outcome)
+
+        return llm, calls
+
+    def _review(
+        self,
+        llm: Any,
+        *,
+        gh: FakeGH | None = None,
+        env: dict[str, str] | None = None,
+        **overrides: object,
+    ) -> dict[str, Any]:
+        fake_gh = gh if gh is not None else FakeGH()
+        self.last_gh = fake_gh
+        sleeps: list[float] = []
+        params: dict[str, Any] = {
+            "repo": REPO,
+            "pr_number": 7,
+            "review_api_key": "secret",
+            "model": "z-ai/glm-5.3-flash",
+            "llm": llm,
+            "sleep": sleeps.append,
+            "retry_backoff_seconds": lambda: 7.0,
+        }
+        params.update(overrides)
+        # Нейтральный env: конфиги цепочки из окружения хоста не протекают,
+        # явные env-override'ы теста передаются параметром ``env``.
+        merged = {
+            key: value
+            for key, value in os.environ.items()
+            if key
+            not in (
+                "REVIEW_STREAMS",
+                "REVIEW_MAX_STREAMS",
+                "REVIEW_FALLBACK_MODELS",
+                "REVIEW_MODEL",
+            )
+        }
+        merged.update(env or {})
+        with mock.patch.dict(os.environ, merged, clear=True):
+            return meta_review.review_pull(fake_gh, **params)
+
+    def test_stream1_chain_is_minimax_then_glm(self) -> None:
+        # Выбор потока 1: цепочка = minimax, затем glm (порядок владельца).
+        llm, calls = self._llm(
+            {self.S1A: meta_review.NvidiaHTTPError(504, "t"), self.S1B: self.APPROVE}
+        )
+        result = self._review(llm, stream=1)
+        # 504 получает один повтор ТОЙ ЖЕ модели: S1A дважды, затем S1B.
+        self.assertEqual(calls, [self.S1A, self.S1A, self.S1B])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["stream"], 1)
+        self.assertEqual(result["stream_chain"], [1, 2, 3])
+        self.assertEqual(result["verdict_stream"], 1)
+        self.assertEqual(
+            [(a["stream"], a["model"], a["ok"]) for a in result["model_attempts"]],
+            [(1, self.S1A, False), (1, self.S1A, False), (1, self.S1B, True)],
+        )
+        self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "success")
+
+    def test_parallel_stream2_selected(self) -> None:
+        # Параллельный запрос берёт поток 2: цепочка = inkling, затем mistral.
+        llm, calls = self._llm(
+            {self.S2A: meta_review.NvidiaHTTPError(504, "t"), self.S2B: self.APPROVE}
+        )
+        result = self._review(llm, stream=2)
+        self.assertEqual(calls, [self.S2A, self.S2A, self.S2B])
+        self.assertEqual(result["stream"], 2)
+        self.assertEqual(result["stream_chain"], [2, 1, 3])
+
+    def test_failover_between_streams_is_ordered(self) -> None:
+        # Исчерпан поток 1 → поток 2 (inkling, mistral), затем поток 3.
+        llm, calls = self._llm(
+            {
+                self.S1A: meta_review.NvidiaHTTPError(504, "t"),
+                self.S1B: meta_review.NvidiaHTTPError(504, "t"),
+                self.S2A: meta_review.NvidiaHTTPError(504, "t"),
+                self.S2B: meta_review.NvidiaHTTPError(504, "t"),
+                self.S3: self.APPROVE,
+            }
+        )
+        result = self._review(llm, stream=1)
+        self.assertEqual(
+            calls,
+            [self.S1A, self.S1A, self.S1B, self.S1B, self.S2A, self.S2A,
+             self.S2B, self.S2B, self.S3],
+        )
+        self.assertEqual(result["stream"], 1)
+        self.assertEqual(result["stream_chain"], [1, 2, 3])
+        self.assertEqual(result["verdict_stream"], 3)
+        self.assertEqual(
+            [a["stream"] for a in result["model_attempts"]],
+            [1, 1, 1, 1, 2, 2, 2, 2, 3],
+        )
+
+    def test_stream3_primary_single_model_then_fallback_streams(self) -> None:
+        # Поток 3 — одна модель kimi; после её сбоя fallback-потоки
+        # по возрастанию: 1 (minimax, glm), затем 2.
+        llm, calls = self._llm(
+            {self.S3: meta_review.NvidiaHTTPError(504, "t"), self.S1A: self.APPROVE}
+        )
+        result = self._review(llm, stream=3)
+        self.assertEqual(calls, [self.S3, self.S3, self.S1A])
+        self.assertEqual(result["stream"], 3)
+        self.assertEqual(result["stream_chain"], [3, 1, 2])
+
+    def test_explicit_fallback_streams_override(self) -> None:
+        # Явный fallback-список сохраняет порядок: 1 → 3 → 2.
+        llm, calls = self._llm(
+            {
+                self.S1A: meta_review.NvidiaHTTPError(504, "t"),
+                self.S1B: meta_review.NvidiaHTTPError(504, "t"),
+                self.S3: self.APPROVE,
+            }
+        )
+        result = self._review(llm, stream=1, fallback_streams="3,2")
+        self.assertEqual(calls, [self.S1A, self.S1A, self.S1B, self.S1B, self.S3])
+        self.assertEqual(result["stream_chain"], [1, 3, 2])
+
+    def test_parsed_reject_is_final_across_streams(self) -> None:
+        # Распарсенный reject первого же потока финален: другие модели и
+        # потоки не переспрашиваются (reject нельзя обойти approve'ом
+        # другой модели) — существующий fail-closed контракт.
+        reject = json.dumps({"verdict": "reject", "reasons": ["плохой diff"]})
+        llm, calls = self._llm({self.S1A: reject})
+        result = self._review(llm, stream=1)
+        self.assertEqual(calls, [self.S1A])
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(result["stream"], 1)
+        self.assertEqual(result["reasons"], ["плохой diff"])
+        self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "failure")
+
+    def test_non_provider_guard_error_skips_llm_entirely(self) -> None:
+        # Guard-провал (нет lesson id) — не provider-проблема: ни одного
+        # вызова LLM и никакого failover, точная причина, fail-closed.
+        gh = FakeGH(pr=make_pr(body="без lesson id"))
+        llm, calls = self._llm({})
+        result = self._review(llm, gh=gh, stream=1)
+        self.assertEqual(calls, [])
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("lesson id", result["reasons"][0])
+
+    def test_unknown_stream_fails_closed_without_llm(self) -> None:
+        # Неизвестный номер потока — fail-closed конфигурация: ни одного
+        # вызова LLM, verdict unavailable (не reject, не approve).
+        llm, calls = self._llm({})
+        result = self._review(llm, stream=7)
+        self.assertEqual(calls, [])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("unknown primary review stream 7", result["reasons"][0])
+        self.assertEqual(result["model_attempts"], [])
+
+    def test_garbage_streams_env_fails_closed_without_llm(self) -> None:
+        # Мусор в декларативном списке потоков — ReviewError до вызова LLM.
+        llm, calls = self._llm({})
+        result = self._review(llm, stream=1, env={"REVIEW_STREAMS": "not-json"})
+        self.assertEqual(calls, [])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertIn("invalid review streams configuration", result["reasons"][0])
+
+    def test_max_streams_cap_stops_cross_stream_failover(self) -> None:
+        # REVIEW_MAX_STREAMS=1: только primary-поток; после его исчерпания
+        # цепочка не переходит к другим потокам — unavailable.
+        llm, calls = self._llm(
+            {
+                self.S1A: meta_review.NvidiaHTTPError(504, "t"),
+                self.S1B: meta_review.NvidiaHTTPError(504, "t"),
+            }
+        )
+        result = self._review(llm, stream=1, env={"REVIEW_MAX_STREAMS": "1"})
+        self.assertEqual(calls, [self.S1A, self.S1A, self.S1B, self.S1B])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["stream_chain"], [1])
+        self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "failure")
+
+    def test_max_attempts_limits_models_per_stream(self) -> None:
+        # max_attempts=1: по одной модели на поток — поток 2 начинается с
+        # inkling, поток 3 с kimi.
+        llm, calls = self._llm(
+            {
+                self.S1A: meta_review.NvidiaHTTPError(504, "t"),
+                self.S2A: meta_review.NvidiaHTTPError(504, "t"),
+                self.S3: self.APPROVE,
+            }
+        )
+        result = self._review(llm, stream=1, max_attempts=1)
+        self.assertEqual(calls, [self.S1A, self.S1A, self.S2A, self.S2A, self.S3])
+        self.assertEqual(
+            [a["stream"] for a in result["model_attempts"]], [1, 1, 2, 2, 3]
+        )
+
+    def test_401_shared_key_fails_closed_without_stream_failover(self) -> None:
+        # 401 при общем ключе — не проблема потока: fail-closed немедленно,
+        # без перебора моделей и fallback-потоков.
+        llm, calls = self._llm(
+            {self.S1A: meta_review.NvidiaHTTPError(401, "invalid credentials")}
+        )
+        result = self._review(llm, stream=1)
+        self.assertEqual(calls, [self.S1A])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("auth error (HTTP 401)", result["reasons"][0])
+        self.assertIn("REVIEW_API_KEY", result["reasons"][0])
+
+    def test_attempts_summary_includes_stream_audit(self) -> None:
+        # Audit trail в check-run summary: stream= у каждой попытки, без
+        # prompt/ответов/секретов.
+        llm, _calls = self._llm(
+            {self.S1A: meta_review.NvidiaHTTPError(504, "t"), self.S1B: self.APPROVE}
+        )
+        result = self._review(llm, stream=1)
+        summary_lines = meta_review._format_attempts_summary(result)
+        self.assertIn("model=minimaxai/minimax-m3.1-flash stream=1", summary_lines)
+        self.assertIn("model=z-ai/glm-5.3-flash stream=1", summary_lines)
+        self.assertNotIn("secret", summary_lines)
+
+    def test_no_stream_keeps_legacy_chain(self) -> None:
+        # Без --stream прежняя цепочка: model + REVIEW_FALLBACK_MODELS,
+        # stream у попыток None.
+        llm, calls = self._llm({"z-ai/glm-5.3-flash": self.APPROVE})
+        result = self._review(llm)
+        self.assertEqual(calls, ["z-ai/glm-5.3-flash"])
+        self.assertIsNone(result["stream"])
+        self.assertEqual(result["stream_chain"], [])
+        self.assertIsNone(result["verdict_stream"])
+        self.assertIsNone(result["model_attempts"][0]["stream"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class MetaReviewFailoverMatrixTest(unittest.TestCase):
+    """UVA-13 матрица исходов: failover только provider/stream.
+
+    - 429/5xx/обрыв стрима → failover внутри потока / другой поток;
+    - non-stream ответ → ЯВНАЯ fail-closed ошибка с reason, без
+      переключения на non-stream контент и без перебора;
+    - содержательный отказ (parsed reject) → failover НЕ происходит.
+    """
+
+    S1A = "minimaxai/minimax-m3.1-flash"
+    S1B = "z-ai/glm-5.3-flash"
+    S2A = "thinkingmachines/inkling-2-small"
+    APPROVE = json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+    def _llm(self, answers: dict[str, object]) -> tuple[Any, list[str]]:
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(model)
+            outcome = answers[model]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return str(outcome)
+
+        return llm, calls
+
+    def _review(self, llm: Any, **overrides: object) -> dict[str, Any]:
+        gh = overrides.pop("gh", None) or FakeGH()
+        self.last_gh = gh
+        sleeps: list[float] = []
+        params: dict[str, Any] = {
+            "repo": REPO,
+            "pr_number": 7,
+            "review_api_key": "secret",
+            "model": "z-ai/glm-5.3-flash",
+            "llm": llm,
+            "sleep": sleeps.append,
+            "retry_backoff_seconds": lambda: 7.0,
+            "stream": 1,
+        }
+        params.update(overrides)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            return meta_review.review_pull(gh, **params)
+
+    def test_429_is_explicit_kind_and_fails_over(self) -> None:
+        # 429 — provider-проблема (канон T43): явный kind, failover на
+        # следующую модель потока; без слепого повтора той же модели.
+        llm, calls = self._llm(
+            {self.S1A: meta_review.NvidiaHTTPError(429, "rate limited"), self.S1B: self.APPROVE}
+        )
+        result = self._review(llm)
+        self.assertEqual(calls, [self.S1A, self.S1B])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["model_attempts"][0]["error_status"], 429)
+        self.assertEqual(result["model_attempts"][0]["error_kind"], "http_429")
+
+    def test_5xx_fails_over_within_stream(self) -> None:
+        llm, calls = self._llm(
+            {self.S1A: meta_review.NvidiaHTTPError(504, "gateway"), self.S1B: self.APPROVE}
+        )
+        result = self._review(llm)
+        self.assertEqual(calls, [self.S1A, self.S1A, self.S1B])
+        self.assertEqual(result["model_attempts"][0]["error_kind"], "http_5xx")
+        self.assertEqual(result["verdict"], "approve")
+
+    def test_stream_interrupted_fails_over(self) -> None:
+        # Обрыв стрима — provider/stream-проблема: failover разрешён.
+        llm, calls = self._llm(
+            {
+                self.S1A: meta_review.ReviewError(
+                    "NVIDIA API stream interrupted: IncompleteRead(0 bytes read)"
+                ),
+                self.S1B: self.APPROVE,
+            }
+        )
+        result = self._review(llm)
+        self.assertEqual(calls, [self.S1A, self.S1A, self.S1B])
+        self.assertEqual(
+            result["model_attempts"][0]["error_kind"], "stream_interrupted"
+        )
+        self.assertEqual(result["verdict"], "approve")
+
+    def test_non_stream_response_fails_closed_without_failover(self) -> None:
+        # Non-stream ответ маршрута — ЯВНАЯ fail-closed ошибка (канон
+        # T43/UVA-13): verdict unavailable, точная причина, БЕЗ тихого
+        # переключения на non-stream контент и БЕЗ перебора моделей/потоков.
+        llm, calls = self._llm(
+            {
+                self.S1A: meta_review.NvidiaNonStreamResponseError(
+                    "non-SSE response: expected text/event-stream, got JSON"
+                )
+            }
+        )
+        result = self._review(llm)
+        self.assertEqual(calls, [self.S1A])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "failure")
+        self.assertEqual(
+            result["model_attempts"][0]["error_kind"], "non_stream_response"
+        )
+        self.assertIn("non-stream response", result["reasons"][0])
+        self.assertIn("text/event-stream", result["reasons"][0])
+        self.assertIn("не выполняется", result["reasons"][0])
+
+    def test_content_reject_never_triggers_failover(self) -> None:
+        # Содержательный отказ (parsed reject) — failover НЕ происходит:
+        # reject нельзя обойти approve'ом другой модели.
+        reject = json.dumps({"verdict": "reject", "reasons": ["плохой diff"]})
+        llm, calls = self._llm({self.S1A: reject})
+        result = self._review(llm)
+        self.assertEqual(calls, [self.S1A])
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(result["reasons"], ["плохой diff"])
+
+    def test_unparsable_content_is_explicit_parse_error_kind(self) -> None:
+        # Непарсимый ответ — недоступность модели с ЯВНЫМ machine-readable
+        # error_kind ("parse_error"); допустимый failover на следующую
+        # модель, причина видна в audit trail.
+        llm, calls = self._llm({self.S1A: "мусор без JSON", self.S1B: self.APPROVE})
+        result = self._review(llm)
+        self.assertEqual(calls, [self.S1A, self.S1B])
+        self.assertEqual(
+            result["model_attempts"][0]["error_kind"], "parse_error"
+        )
+        self.assertEqual(result["verdict"], "approve")
 
 
 if __name__ == "__main__":

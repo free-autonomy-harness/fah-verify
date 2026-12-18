@@ -65,9 +65,26 @@ on:
         required: false
         type: string
         default: ""
+      stream:
+        description: "номер потока ревью (декларативный список review_streams); пусто — выбрать по live active runs"
+        required: false
+        type: string
+        default: ""
+      fallback_streams:
+        description: "comma-list разрешённых fallback-потоков; пусто — все остальные по возрастанию"
+        required: false
+        type: string
+        default: ""
 
+# checks: write — lease-резервирование потока ревью (check run на
+# закреплённом anchor-коммите этого же репозитория); lease-код читает и
+# пишет только check-runs API, поэтому actions: read не нужен.
+# Токен reviewer App эти права не получает: он по-прежнему ограничен
+# PR-репозиторием (contents read, checks write, issues read,
+# pull-requests write).
 permissions:
   contents: read
+  checks: write
 
 concurrency:
   group: meta-review-${{ github.event.pull_request.number || github.event.client_payload.pr || inputs.pr || github.run_id }}
@@ -132,6 +149,8 @@ jobs:
           DISPATCH_CHANNEL_ID: ${{ github.event.client_payload.channel_id }}
           DISPATCH_ISSUE_REPO: ${{ github.event.client_payload.issue_repo }}
           DISPATCH_ISSUE_NUMBER: ${{ github.event.client_payload.issue_number }}
+          DISPATCH_STREAM: ${{ github.event.client_payload.stream }}
+          DISPATCH_FALLBACK_STREAMS: ${{ github.event.client_payload.fallback_streams }}
           MANUAL_REPO: ${{ inputs.repo }}
           MANUAL_PR: ${{ inputs.pr }}
           MANUAL_SHA: ${{ inputs.head_sha }}
@@ -139,6 +158,8 @@ jobs:
           MANUAL_CHANNEL_ID: ${{ inputs.channel_id }}
           MANUAL_ISSUE_REPO: ${{ inputs.issue_repo }}
           MANUAL_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          MANUAL_STREAM: ${{ inputs.stream }}
+          MANUAL_FALLBACK_STREAMS: ${{ inputs.fallback_streams }}
           PR_REPO: ${{ github.event.pull_request.base.repo.full_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_SHA: ${{ github.event.pull_request.head.sha }}
@@ -152,6 +173,8 @@ jobs:
               channel_id="$DISPATCH_CHANNEL_ID"
               issue_repo="$DISPATCH_ISSUE_REPO"
               issue_number="$DISPATCH_ISSUE_NUMBER"
+              stream="$DISPATCH_STREAM"
+              fallback_streams="$DISPATCH_FALLBACK_STREAMS"
               ;;
             workflow_dispatch)
               repo="$MANUAL_REPO"
@@ -161,6 +184,8 @@ jobs:
               channel_id="$MANUAL_CHANNEL_ID"
               issue_repo="$MANUAL_ISSUE_REPO"
               issue_number="$MANUAL_ISSUE_NUMBER"
+              stream="$MANUAL_STREAM"
+              fallback_streams="$MANUAL_FALLBACK_STREAMS"
               ;;
             *)
               # Репозиторий самого PR (не текущий checkout): ревьюер читает
@@ -172,6 +197,8 @@ jobs:
               channel_id=""
               issue_repo=""
               issue_number=""
+              stream=""
+              fallback_streams=""
               ;;
           esac
           if [ -z "$repo" ]; then
@@ -231,6 +258,8 @@ jobs:
           echo "channel_id=$channel_id" >> "$GITHUB_OUTPUT"
           echo "issue_repo=$issue_repo" >> "$GITHUB_OUTPUT"
           echo "issue_number=$issue_number" >> "$GITHUB_OUTPUT"
+          echo "stream=$stream" >> "$GITHUB_OUTPUT"
+          echo "fallback_streams=$fallback_streams" >> "$GITHUB_OUTPUT"
           echo "repositories=$scope" >> "$GITHUB_OUTPUT"
 
       # Токен независимого reviewer App: только PR-репозиторий и, для
@@ -273,6 +302,23 @@ jobs:
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
         run: python scripts/reviewer_app_identity.py
 
+      # Резервирование потока ревью (канон T43/UVA-12): lowest-numbered
+      # СВОБОДНЫЙ поток по ФАКТИЧЕСКИ занятым id из lease-check-runs на
+      # закреплённом anchor-коммите fah-verify (без аппроксимаций по
+      # счётчику прогонов). Гонка двух прогонов разрешается
+      # детерминированно по id lease (меньший id побеждает), проигравший
+      # берёт следующий свободный. Payload-поток от dispatcher'а —
+      # предпочтение. Исчерпание всех потоков — ЯВНАЯ fail-closed ошибка
+      # (exit 2 → fallback failure check run → verdict unavailable), без
+      # shared-потоков. Список потоков/моделей — только в
+      # scripts/review_streams.py (единый источник правды ревьюера).
+      #
+      # Шаг стоит ПОСЛЕ выпуска App-токена: при исчерпании потоков или
+      # сбое lease API Fallback failure check run должен опубликовать
+      # unavailable check run на exact SHA уже имеющимся токеном, иначе
+      # merger ждёт таймаут вместо быстрого unavailable. always() на
+      # шаге токена не используется: при сбое preflight токен не
+      # выпускается.
       # Декларативный mini-config fah.config.yml: секрет можно переименовать
       # без правки workflow. В шаг попадают ТОЛЬКО NVIDIA-переменные и явный
       # repo-алиас, не весь секретный JSON. Если алиас недоступен, скрипт
@@ -308,11 +354,29 @@ jobs:
           echo "::add-mask::${!NAME}"
           echo "REVIEW_API_KEY=${!NAME}" >> "$GITHUB_ENV"
 
+      - name: Select review stream
+        id: stream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNS_REPO: ${{ github.repository }}
+          PAYLOAD_STREAM: ${{ steps.pr.outputs.stream }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python scripts/stream_lease.py acquire \
+            --repo "$RUNS_REPO" \
+            --payload-stream "$PAYLOAD_STREAM" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT"
+
       - name: Review PR
         id: review
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
           # REVIEW_API_KEY уже установлен шагом nvidia-key через masked GITHUB_ENV.
+          # Один и тот же REVIEW_API_KEY работает для всех потоков/моделей.
+          # Legacy-цепочка на случай пустого --stream (сбой выбора потока):
+          # совпадает с потоком 1 из scripts/review_streams.py.
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
           REVIEW_FALLBACK_MODELS: z-ai/glm-5.3-flash
           REVIEW_MAX_ATTEMPTS: '2'
@@ -326,6 +390,10 @@ jobs:
           CHANNEL_ID: ${{ steps.pr.outputs.channel_id }}
           ISSUE_REPO: ${{ steps.pr.outputs.issue_repo }}
           ISSUE_NUMBER: ${{ steps.pr.outputs.issue_number }}
+          # Выбранный поток ревью (см. шаг Select review stream): primary
+          # для цепочки моделей; fallback-потоки — ordered failover.
+          STREAM: ${{ steps.stream.outputs.stream }}
+          FALLBACK_STREAMS: ${{ steps.stream.outputs.fallback_streams }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           args=(
@@ -337,6 +405,12 @@ jobs:
           )
           if [ -n "$HEAD_SHA" ]; then
             args+=(--head-sha "$HEAD_SHA")
+          fi
+          if [ -n "$STREAM" ]; then
+            args+=(--stream "$STREAM")
+          fi
+          if [ -n "$FALLBACK_STREAMS" ]; then
+            args+=(--fallback-streams "$FALLBACK_STREAMS")
           fi
           if [ -n "$CHANNEL_ID" ]; then
             args+=(--channel-id "$CHANNEL_ID")
@@ -402,6 +476,8 @@ jobs:
           HEAD_SHA: ${{ steps.pr.outputs.sha }}
           MODE: ${{ steps.pr.outputs.mode }}
           CHANNEL_ID: ${{ steps.pr.outputs.channel_id }}
+          STREAM: ${{ steps.stream.outputs.stream }}
+          STREAM_SOURCE: ${{ steps.stream.outputs.stream_source }}
         run: |
           {
             echo "## verify / meta-review"
@@ -410,6 +486,9 @@ jobs:
             echo "- head SHA: \`$HEAD_SHA\`"
             if [ -n "$CHANNEL_ID" ]; then
               echo "- channel: \`$CHANNEL_ID\`"
+            fi
+            if [ -n "$STREAM" ]; then
+              echo "- stream: \`$STREAM\` (\`$STREAM_SOURCE\`)"
             fi
             for report in meta-review-result.json meta-review-fallback.json; do
               if [ -f "$report" ]; then
@@ -436,3 +515,18 @@ jobs:
             meta-review-fallback.json
           if-no-files-found: ignore
           retention-days: 30
+
+      # Освобождение lease ПОСЛЕ всего ревью (в т.ч. при падении): lease
+      # держится на время работы, а не до неё, иначе взаимного исключения
+      # потоков нет. always() — release и при падении/отмене job; сбой
+      # release не фатален (lease стареет по TTL).
+      - name: Release review stream lease
+        if: always() && steps.stream.outputs.lease_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNS_REPO: ${{ github.repository }}
+          LEASE_ID: ${{ steps.stream.outputs.lease_id }}
+        run: |
+          python scripts/stream_lease.py release \
+            --repo "$RUNS_REPO" \
+            --lease-id "$LEASE_ID"
