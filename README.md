@@ -154,12 +154,14 @@ SubQ-потока 4. Fallback срабатывает при ошибке выз�
 | резерв публикации, `REVIEW_PUBLISH_RESERVE_SECONDS` | `60` с | `60` с |
 | job timeout | `25` мин | — |
 
-Бюджеты workflow сейчас 1500/600/60 (job timeout 25 мин); PR #21 поднимает
-их до 2100/900/40. Script defaults (`meta_review.py`) остаются 1500/600/60.
+Бюджеты workflow сейчас 1500/600/60 при job timeout 25 мин; PR #21 поднимает
+их до 2100/900/40 (2100 с бюджет, 900 с timeout попытки, 40 мин job).
+Script defaults (`meta_review.py`) остаются 1500/600/60.
 Цепочка deadline-aware: timeout попытки не выходит за остаток бюджета минус
 резерв на публикацию, при остатке <60 с цепочка останавливается с failure.
 
-Fail-closed: нет `REVIEW_API_KEY` → failure («reviewer unavailable»);
+Fail-closed: нет `REVIEW_API_KEY` → failure («reviewer unavailable») (SubQ-поток
+без `SUBQ_API_KEY`: попытка SubQ падает, цепочка уходит на failover-потоки);
 непарсимый ответ всех моделей цепочки → failure; недоступность всех моделей
 цепочки → failure (не approve); любой сбой → failure с причиной; fallback-шаг
 в workflow ставит failure, если скрипт не успел опубликовать check run.
@@ -179,8 +181,9 @@ approve модели до reject. Если при усечении files API н�
 Триггеры: `repository_dispatch` (`meta-review`), `pull_request` с label
 `harness:meta-edit`, `workflow_dispatch`.
 
-Настройка: секрет `REVIEW_API_KEY` (отдельный ключ ревьюера, не ключ агента);
-отдельный reviewer App установлен на репо с meta-edit PR. Новый секрет
+Настройка: секрет `REVIEW_API_KEY` (отдельный ключ ревьюера, не ключ агента;
+для SubQ-потока 4 — отдельный секрет `SUBQ_API_KEY`); отдельный reviewer App
+установлен на репо с meta-edit PR. Новый секрет для токена
 задавать не нужно: токен выпускается по `REVIEWER_APP_ID` (repo-секрет
 `fah-verify`, уже задан) + существующему организационному `APP_PRIVATE_KEY`
 — это ключ именно reviewer App, им meta-review работает и прежде. Fallback
