@@ -13,7 +13,6 @@ Q2 (service): чётные NVIDIA_API_KEY_2/4/6…
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 from pathlib import Path
@@ -59,16 +58,20 @@ def select_secret_name(
     raise ValueError(f"no available NVIDIA secret for queue {queue}; expected {expected}")
 
 
+def bounded_secret_values(env: Mapping[str, str]) -> dict[str, str]:
+    """Только разрешённые NVIDIA-переменные, не весь секретный JSON."""
+    allowed = {"NVIDIA_API_KEY", "VERIFY_NVIDIA_API_KEY"}
+    allowed.update(f"NVIDIA_API_KEY_{index}" for index in range(1, 17))
+    return {name: env[name] for name in allowed if str(env.get(name) or "").strip()}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="fah.config.yml")
     parser.add_argument("--queue", choices=("issue", "service"), required=True)
     parser.add_argument("--discriminator", type=int, default=0)
     args = parser.parse_args()
-    raw = os.environ.get("ALL_SECRETS_JSON", "{}")
-    secrets = json.loads(raw)
-    if not isinstance(secrets, dict):
-        raise ValueError("ALL_SECRETS_JSON must be a JSON object")
+    secrets = bounded_secret_values(os.environ)
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
     print(select_secret_name(config, secrets, args.queue, args.discriminator))
     return 0

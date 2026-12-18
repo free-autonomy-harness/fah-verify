@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import io
+import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from scripts.nvidia_key import select_secret_name
+from scripts.nvidia_key import main, select_secret_name
 
 
 class NvidiaKeyConfigTest(unittest.TestCase):
@@ -53,6 +57,27 @@ class NvidiaKeyConfigTest(unittest.TestCase):
         config = {"providers": {"nvidia": {"secret": "VERIFY_NVIDIA_API_KEY", "queue": "issue"}}}
         with self.assertRaises(ValueError):
             select_secret_name(config, {"VERIFY_NVIDIA_API_KEY": "q2"}, "service")
+
+    def test_main_reads_bounded_env_not_all_secrets_json(self) -> None:
+        env = {
+            "NVIDIA_API_KEY_2": "two",
+            "NVIDIA_API_KEY_4": "four",
+            "UNRELATED_SECRET": "must-not-be-read",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+            "sys.argv", ["nvidia_key.py", "--queue", "service", "--discriminator", "1"]
+        ), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main(), 0)
+        self.assertEqual(stdout.getvalue().strip(), "NVIDIA_API_KEY_4")
+        self.assertNotIn("must-not-be-read", stdout.getvalue())
+
+    def test_main_uses_explicit_alias_from_config(self) -> None:
+        env = {"VERIFY_NVIDIA_API_KEY": "q2", "NVIDIA_API_KEY_2": "two"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+            "sys.argv", ["nvidia_key.py", "--queue", "service"]
+        ), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main(), 0)
+        self.assertEqual(stdout.getvalue().strip(), "VERIFY_NVIDIA_API_KEY")
 
 
 class WorkflowKeyContractTest(unittest.TestCase):
