@@ -74,13 +74,24 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   из allow-list + урок из `memory/published.json`.
 - **kernel** (CV152): PR в `fah-core` с ветки `harness/issue-*`; immune-пути
   `manage-settings/` и `verify/` → reject до LLM.
-- Модель по умолчанию: `minimaxai/minimax-m3.1-flash` (дефолт workflow;
-  переопределяется переменной `REVIEW_MODEL`).
-- Модель-цепочка: `REVIEW_MODEL`, затем fallback-модели (по умолчанию
-  `z-ai/glm-5.3-flash`; env `REVIEW_FALLBACK_MODELS` — comma-list,
-  `REVIEW_MAX_ATTEMPTS` — максимум попыток, default 2). Fallback — при
-  ошибке вызова и при непарсимом ответе; уже распарсенный вердикт
-  (approve/reject) не переспрашивается. Бюджет deadline-aware: env
+- Маршрут LLM: обычные модели — NVIDIA; модель с префиксом `subq/` — прямой
+  провайдер SubQ (`https://api.subq.ai/v1`, ключ `SUBQ_API_KEY`), не NVIDIA.
+- Потоки ревью (`scripts/review_streams.py`, `DEFAULT_STREAMS`): 1:
+  `minimaxai/minimax-m3.1-flash` → `z-ai/glm-5.3-flash`; 2:
+  `thinkingmachines/inkling-2-small` → `mistralai/mistral-large-4-1t-a52b`;
+  3: `moonshotai/kimi-k3.1-pro`; 4: `subq/subq-savant-1.4` (SubQ).
+  `select_stream` предпочитает свободный SubQ-поток, иначе lowest-numbered
+  free; все заняты — fail-closed ошибка. Workflow выбирает поток и передаёт
+  `--stream` (`meta-review.yml`, шаг «Select review stream»).
+- Дефолты различаются: workflow `meta-review.yml` — `REVIEW_MODEL`
+  `minimaxai/minimax-m3.1-flash` (если `vars.REVIEW_MODEL` пуст),
+  `REVIEW_FALLBACK_MODELS=z-ai/glm-5.3-flash`, `REVIEW_MAX_ATTEMPTS=2`,
+  бюджеты 1500/600/60 с; скрипт `scripts/meta_review.py` — `DEFAULT_MODEL`
+  `z-ai/glm-5.3-flash`, `FALLBACK_MODELS=(minimaxai/minimax-m3.1-flash,)`.
+  `REVIEW_MODEL`-цепочка — legacy fallback (поток 1) только при пустом
+  `--stream` (`_resolve_attempt_chain`).
+- Fallback — при ошибке вызова и при непарсимом ответе; уже распарсенный
+  вердикт (approve/reject) не переспрашивается. Бюджет deadline-aware: env
   `REVIEW_BUDGET_SECONDS` (default 1500 с от начала review),
   `REVIEW_LLM_TIMEOUT` (default 600 с),
   `REVIEW_PUBLISH_RESERVE_SECONDS` (default 60 с); остаток <60 с — остановка
