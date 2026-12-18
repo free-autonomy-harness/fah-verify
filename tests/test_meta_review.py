@@ -4338,6 +4338,97 @@ class DecodeBlobTextTest(unittest.TestCase):
             meta_review._decode_blob_text("docs/x.md", "!!!not-base64!!!")
 
 
+class GitHubBlobFetchTest(unittest.TestCase):
+    """get_blob_text/get_blob_text_by_sha: пустой файл, размеры, fail-closed."""
+
+    @staticmethod
+    def _response(payload: dict) -> object:
+        class Response:
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return json.dumps(payload).encode("utf-8")
+
+        return Response()
+
+    def _urlopen(self, payload: dict, urls: list[str] | None = None):
+        def fake(req: object, timeout: int = 0) -> object:
+            if urls is not None:
+                urls.append(req.full_url)  # type: ignore[attr-defined]
+            return self._response(payload)
+
+        return fake
+
+    def test_empty_file_content_is_valid_empty_blob(self) -> None:
+        # content == "" при encoding base64 — пустой файл, а не «too large»:
+        # blobs API по sha не запрашивается.
+        urls: list[str] = []
+        payload = {
+            "sha": "a" * 40,
+            "size": 0,
+            "encoding": "base64",
+            "content": "",
+        }
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload, urls)):
+            text = meta_review.GitHub("token").get_blob_text(
+                REPO, "docs/empty.md", BASE_SHA
+            )
+        self.assertEqual(text, "")
+        self.assertEqual(len(urls), 1)
+        self.assertIn("/contents/docs/empty.md", urls[0])
+
+    def test_absent_content_without_sha_still_fails_closed(self) -> None:
+        payload = {"size": 10, "encoding": "none"}
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload)):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.GitHub("token").get_blob_text(
+                    REPO, "docs/big.md", BASE_SHA
+                )
+        self.assertIn("docs/big.md", str(ctx.exception))
+
+    def test_empty_sha_blob_is_valid_empty_blob(self) -> None:
+        payload = {"size": 0, "encoding": "base64", "content": ""}
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload)):
+            text = meta_review.GitHub("token").get_blob_text_by_sha(
+                REPO, "docs/empty.md", "a" * 40
+            )
+        self.assertEqual(text, "")
+
+    def test_oversized_sha_blob_fails_closed_before_decode(self) -> None:
+        # size из API больше капа: ошибка до decode (контент заведомо не base64).
+        payload = {
+            "size": meta_review.BLOB_FETCH_MAX_BYTES + 1,
+            "encoding": "base64",
+            "content": "!!!not-base64!!!",
+        }
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload)):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.GitHub("token").get_blob_text_by_sha(
+                    REPO, "docs/big.md", "a" * 40
+                )
+        self.assertIn("docs/big.md", str(ctx.exception))
+        self.assertIn("too large", str(ctx.exception))
+
+    def test_oversized_sha_blob_without_size_fails_closed_after_decode(self) -> None:
+        # size отсутствует: гард по фактической длине декодированных байт.
+        raw = b"x" * (meta_review.BLOB_FETCH_MAX_BYTES + 1)
+        payload = {
+            "encoding": "base64",
+            "content": base64.b64encode(raw).decode(),
+        }
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload)):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.GitHub("token").get_blob_text_by_sha(
+                    REPO, "docs/big.md", "a" * 40
+                )
+        self.assertIn("docs/big.md", str(ctx.exception))
+        self.assertIn("too large", str(ctx.exception))
+
+
 class RemovedFileSectionsTest(unittest.TestCase):
     """_removed_file_sections: батчи строк с честными номерами hunk'ов."""
 
@@ -4638,6 +4729,8 @@ class BlobFallbackFlowTest(unittest.TestCase):
         joined = "\n".join(prompts)
         self.assertIn("file too large for patch", joined)
         self.assertIn("head blob unavailable", joined)
+        # Причина недоступности head сохранена в info-секции.
+        self.assertIn("no head blob for docs/guide.md", joined)
         self.assertIn(" base line 000", joined)
         self.assertIn(" base line 199", joined)
 
@@ -4746,6 +4839,75 @@ class BlobFallbackFlowTest(unittest.TestCase):
         # Содержимое тянется из base (BASE_SHA), не из head.
         self.assertIn(
             (KERNEL_REPO, self.REMOVED_PATH, BASE_SHA), gh.blob_calls
+        )
+
+    def test_modified_404_does_not_use_sha_fallback(self) -> None:
+        # files API sha у modified — blob HEAD, не base: sha-подстановка дала
+        # бы пустой difflib и тихую потерю содержимого. 404 → fail-closed.
+        sha = "c" * 40
+        raw = self._big_raw_diff(
+            tail=(
+                "diff --git a/docs/guide.md b/docs/guide.md\n"
+                "--- a/docs/guide.md\n"
+                "+++ b/docs/guide.md\n"
+            )
+        )
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py", "docs/guide.md"],
+            diff=raw,
+            file_statuses={"docs/guide.md": "modified"},
+            file_shas={"docs/guide.md": sha},
+            missing_patch_files={"docs/guide.md"},
+            # Если бы sha-fallback вызвался, он бы «успешно» вернул этот текст.
+            blob_texts={"docs/guide.md": "guide v2 line\n" * 10},
+            blob_errors={
+                "docs/guide.md": meta_review.GitHubError(404, "not found")
+            },
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertEqual(prompts, [])  # LLM не вызывался
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("diff truncated", result["reasons"][0])
+        self.assertIn("docs/guide.md", result["reasons"][0])
+        # sha-fallback не вызывался: sha — blob HEAD, а не base.
+        self.assertNotIn(f"sha:{sha}", [call[2] for call in gh.blob_calls])
+
+    def test_removed_404_uses_sha_fallback(self) -> None:
+        sha = "d" * 40
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=[f"publish/f{i}.py" for i in range(6)] + [self.REMOVED_PATH],
+            diff=self._big_raw_diff(tail=self._removed_stub()),
+            file_statuses={self.REMOVED_PATH: "removed"},
+            file_shas={self.REMOVED_PATH: sha},
+            missing_patch_files={self.REMOVED_PATH},
+            blob_texts={self.REMOVED_PATH: self._removed_content()},
+            blob_errors={
+                self.REMOVED_PATH: meta_review.GitHubError(404, "not found")
+            },
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        # Removed-путь (#282) не изменён: 404 contents API → blobs API по sha.
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["blob_fallback_files"], [self.REMOVED_PATH])
+        self.assertIn(
+            (KERNEL_REPO, self.REMOVED_PATH, f"sha:{sha}"), gh.blob_calls
         )
 
 

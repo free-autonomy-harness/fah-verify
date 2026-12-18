@@ -378,7 +378,10 @@ class GitHub:
             )
         content = data.get("content")
         encoding = str(data.get("encoding") or "")
-        if isinstance(content, str) and content and encoding == "base64":
+        if isinstance(content, str) and encoding == "base64":
+            # content == "" при encoding base64 — валидный пустой файл:
+            # это значение поля, а не его отсутствие (encoding none у
+            # слишком больших файлов сюда не попадает).
             return _decode_blob_text(path, content)
         sha = data.get("sha")
         if isinstance(sha, str) and sha.strip():
@@ -386,18 +389,33 @@ class GitHub:
         raise ReviewError(f"file {path} has no inline content (too large?)")
 
     def get_blob_text_by_sha(self, repo: str, path: str, sha: str) -> str:
-        """Содержимое blob'а по точному git sha (blobs API)."""
+        """Содержимое blob'а по точному git sha (blobs API).
+
+        Размер ограничен BLOB_FETCH_MAX_BYTES дважды: по ``size`` из ответа
+        API до decode и по фактической длине декодированных байт. Больший
+        blob не покрывается чанками ревьюера — ReviewError с именем файла
+        (fail-closed), а не тихая потеря содержимого.
+        """
         if not re.fullmatch(r"[0-9a-f]{40}", sha):
             raise ReviewError(f"invalid blob sha for {path}")
         data = self.get(f"/repos/{repo}/git/blobs/{sha}")
         if not isinstance(data, dict):
             raise ReviewError(f"unexpected blob payload for {path}")
+        size = data.get("size")
+        if (
+            isinstance(size, int)
+            and not isinstance(size, bool)
+            and size > BLOB_FETCH_MAX_BYTES
+        ):
+            raise ReviewError(
+                f"blob for {path} is too large to review: {size} bytes"
+            )
         content = data.get("content")
         if str(data.get("encoding") or "") != "base64" or not isinstance(
             content, str
-        ) or not content:
+        ):
             raise ReviewError(f"blob for {path} has no base64 content")
-        return _decode_blob_text(path, content)
+        return _decode_blob_text(path, content, max_bytes=BLOB_FETCH_MAX_BYTES)
 
     def create_check_run(
         self,
@@ -1031,12 +1049,23 @@ def files_without_patch(files_raw: list[dict[str, Any]]) -> list[str]:
 # прежний код бросал ReviewError до LLM (prompt_chars=0): ревьюер реджектил
 # вслепую. Fallback тянет содержимое blob-ами из base и синтезирует
 # обычные diff-секции, которые чанкуются на общих основаниях.
-def _decode_blob_text(path: str, content_b64: str) -> str:
-    """Декодировать base64 blob'а; NUL-байт — бинарный файл (fail-closed)."""
+def _decode_blob_text(
+    path: str, content_b64: str, *, max_bytes: int | None = None
+) -> str:
+    """Декодировать base64 blob'а; NUL-байт — бинарный файл (fail-closed).
+
+    ``max_bytes`` (если задан) ограничивает размер декодированного blob'а:
+    больший blob не покрывается чанками ревьюера — ReviewError с именем
+    файла.
+    """
     try:
         raw = base64.b64decode(content_b64)
     except (ValueError, TypeError) as exc:
         raise ReviewError(f"cannot decode blob for {path}: {exc}") from exc
+    if max_bytes is not None and len(raw) > max_bytes:
+        raise ReviewError(
+            f"blob for {path} is too large to review: {len(raw)} bytes"
+        )
     if b"\x00" in raw:
         raise ReviewError(
             f"file {path} appears to be binary; its patch is not available"
@@ -1102,23 +1131,27 @@ def _removed_file_sections(path: str, text: str) -> list[str]:
 
 
 def _oversized_file_info_section(
-    path: str, base_text: str, head_text: str | None
+    path: str, base_text: str, head_text: str | None, *, head_error: str = ""
 ) -> str:
     """Явная секция «файл слишком велик для patch»: размеры + крайние строки.
 
     Ревьюер не остаётся слепым: он видит размеры blob'ов обеих сторон и
     крайние строки контента; полная построчная сверка для такого файла
-    невозможна, что честно указано в тексте секции.
+    невозможна, что честно указано в тексте секции. ``head_error`` сохраняет
+    причину недоступности head-blob'а (404/too large/network).
     """
     base_lines = _split_content_lines(base_text)
     head_lines = (
         _split_content_lines(head_text) if head_text is not None else None
     )
-    head_info = (
-        f"head blob {len(head_text)} bytes, {len(head_lines)} lines"
-        if head_lines is not None
-        else "head blob unavailable"
-    )
+    if head_lines is not None:
+        head_info = (
+            f"head blob {len(head_text)} bytes, {len(head_lines)} lines"
+        )
+    else:
+        head_info = "head blob unavailable" + (
+            f" ({head_error})" if head_error else ""
+        )
     out = [
         f"diff --git a/{path} b/{path}",
         f"--- a/{path}",
@@ -1153,17 +1186,26 @@ def _oversized_file_info_section(
 
 
 def _modified_file_sections(
-    path: str, base_text: str, head_text: str | None
+    path: str,
+    base_text: str,
+    head_text: str | None,
+    *,
+    head_error: str = "",
 ) -> list[str]:
     """Diff-секции изменённого файла: base-vs-head, иначе секция-информация.
 
     Если head-blob доступен и полный unified diff помещается в
     MAX_DIFF_CHARS — честный diff base vs head (одна секция; чанковая
     группировка сделает её oversized-чанком при необходимости). Иначе —
-    секция-информация с размерами и крайними строками.
+    секция-информация с размерами, причиной недоступности head
+    (``head_error``) и крайними строками.
     """
     if head_text is None:
-        return [_oversized_file_info_section(path, base_text, None)]
+        return [
+            _oversized_file_info_section(
+                path, base_text, None, head_error=head_error
+            )
+        ]
     base_lines = _split_content_lines(base_text)
     head_lines = _split_content_lines(head_text)
     unified = list(
@@ -1184,10 +1226,15 @@ def _modified_file_sections(
 def _fetch_base_blob_text(
     gh: GitHub, *, repo: str, path: str, ref: str, item: dict[str, Any]
 ) -> str:
-    """Контент blob'а из base: contents API, при 404 — blobs API по sha файла.
+    """Контент blob'а из base: contents API, при 404 removed-файла — blobs API.
 
-    Любой сбой — ReviewError с именем файла (fail-closed, как прежний
-    reject «no patch»), а не тихий пропуск.
+    Files API ``sha`` — blob HEAD-версии файла, а не base: для modified
+    подстановка дала бы пустой difflib и тихую потерю содержимого. Поэтому
+    sha-fallback разрешён только для ``removed`` (файла нет в head, sha
+    указывает на base blob). Для не-removed 404 contents API ReviewError с
+    именем файла всплывает в прежнюю формулировку «diff truncated …»
+    (fail-closed, как reject «no patch»), sha-fallback не вызывается.
+    Любой сбой — ReviewError с именем файла, а не тихий пропуск.
     """
     try:
         return gh.get_blob_text(repo, path, ref)
@@ -1202,7 +1249,13 @@ def _fetch_base_blob_text(
         raise ReviewError(
             f"blob fallback failed for {path}: {type(exc).__name__}: {exc}"
         ) from exc
-    # 404 по ref: пробуем точный blob sha из files API (позиция в base).
+    status = str(item.get("status") or "").strip()
+    if status != "removed":
+        raise ReviewError(
+            f"no base blob for {path} (contents API 404; sha fallback is "
+            f"only valid for removed files, this is {status or 'unknown'})"
+        )
+    # 404 по ref у removed: пробуем точный blob sha из files API (позиция в base).
     sha = item.get("sha")
     if isinstance(sha, str) and sha.strip():
         try:
@@ -1222,12 +1275,26 @@ def _fetch_base_blob_text(
 
 def _fetch_optional_head_blob_text(
     gh: GitHub, *, repo: str, path: str, ref: str
-) -> str | None:
-    """Контент head-blob'а для modified файла; None — если недоступен."""
+) -> tuple[str | None, str]:
+    """Контент head-blob'а для modified файла и причина недоступности.
+
+    Возвращает ``(text, "")`` при успехе и ``(None, reason)`` при сбое:
+    reason (404 / too large / network / binary) одной строкой попадает в
+    info-секцию, чтобы ревьюер видел, почему head-сторона не показана.
+    """
     try:
-        return gh.get_blob_text(repo, path, ref)
-    except Exception:  # noqa: BLE001 — head недоступен → секция-информация
-        return None
+        return gh.get_blob_text(repo, path, ref), ""
+    except GitHubError as exc:
+        return None, f"GitHub API {exc.status}"
+    except ReviewError as exc:
+        return None, _one_line_reason(str(exc))
+    except Exception as exc:  # noqa: BLE001 — head недоступен → info-секция
+        return None, _one_line_reason(f"{type(exc).__name__}: {exc}")
+
+
+def _one_line_reason(text: str, limit: int = 160) -> str:
+    """Причина недоступности blob'а одной строкой (для info-секции prompt'а)."""
+    return " ".join(str(text).split())[:limit]
 
 
 def synthesize_missing_patch_sections(
@@ -1265,10 +1332,14 @@ def synthesize_missing_patch_sections(
             base_text = _fetch_base_blob_text(
                 gh, repo=repo, path=path, ref=base_ref, item=item
             )
-            head_text = _fetch_optional_head_blob_text(
+            head_text, head_error = _fetch_optional_head_blob_text(
                 gh, repo=repo, path=path, ref=head_ref
             )
-            sections.extend(_modified_file_sections(path, base_text, head_text))
+            sections.extend(
+                _modified_file_sections(
+                    path, base_text, head_text, head_error=head_error
+                )
+            )
             resolved.append(path)
     return "\n".join(section for section in sections if section), resolved
 
@@ -2808,8 +2879,10 @@ def review_pull(
             blob-ами из base и синтезировать в diff-секции; если fallback
             не удался (404, бинарный, слишком большой blob) — reject здесь,
             независимо от модели (fail-closed, имя файла в причине). Малый
-            diff без усечения ведёт себя как раньше: секция «Binary files
-            differ» и манифест видны модели без blob-запросов.
+            diff без усечения: blob-fallback тоже пробуется, но его ошибка
+            не становится reject'ом (legacy: секция «Binary files differ» и
+            манифест видны модели, причина пишется в blob_fallback_error);
+            успешный fallback добавляет синтезированные секции к diff'у.
             """
             nonlocal diff_truncated
             nonlocal blob_fallback_applied
