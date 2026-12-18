@@ -371,6 +371,59 @@ class NvidiaCallTest(unittest.TestCase):
         self.assertEqual(captured["content_type"], "application/json")
         self.assertEqual(captured["timeout"], meta_review.LLM_TIMEOUT)
 
+    def test_subq_model_routes_to_subq_url_with_env_key(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            captured["payload"] = json.loads(req.data)  # type: ignore[attr-defined]
+            captured["url"] = req.full_url  # type: ignore[attr-defined]
+            captured["auth"] = req.get_header("Authorization")  # type: ignore[attr-defined]
+            return self._sse_response(self._sse(
+                {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}
+            ))
+
+        with mock.patch.dict(os.environ, {"SUBQ_API_KEY": "subq-key"}):
+            with mock.patch("urllib.request.urlopen", fake_urlopen):
+                meta_review.call_nvidia(
+                    "nvidia-key", prompt="p", model="subq/subq-savant-1.4"
+                )
+        self.assertEqual(captured["url"], meta_review.SUBQ_URL)
+        self.assertEqual(captured["auth"], "Bearer subq-key")
+        self.assertEqual(captured["payload"]["model"], "subq-savant-1.4")
+        # SubQ: temperature 0 → 400 unsupported_value; max_tokens опущен
+        # (reasoning делит бюджет с ответом) — вендорская рекомендация.
+        self.assertNotIn("temperature", captured["payload"])
+        self.assertNotIn("max_tokens", captured["payload"])
+        self.assertEqual(captured["payload"]["reasoning_effort"], "max")
+        self.assertIs(captured["payload"]["stream"], True)
+
+    def test_subq_model_without_env_key_fails_before_call(self) -> None:
+        called = []
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            called.append(req)
+            raise AssertionError("urlopen must not be called without SUBQ_API_KEY")
+
+        with mock.patch.dict(os.environ, {"SUBQ_API_KEY": ""}):
+            with mock.patch("urllib.request.urlopen", fake_urlopen):
+                with self.assertRaises(meta_review.ReviewError) as ctx:
+                    meta_review.call_nvidia(
+                        "nvidia-key", prompt="p", model="subq/subq-savant-1.4"
+                    )
+        self.assertIn("SUBQ_API_KEY", str(ctx.exception))
+        self.assertEqual(called, [])
+
+    def test_stream_completion_sees_subq_reasoning_delta(self) -> None:
+        response = self._sse_response(self._sse(
+            {"choices": [{"delta": {"reasoning": "think", "content": ""}}]},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "length"}]},
+        ))
+        content, finish, reasoning_seen = meta_review._stream_completion(
+            response, deadline=1005.0, clock=lambda: 1000.0
+        )
+        self.assertEqual((content, finish), ("ok", "length"))
+        self.assertTrue(reasoning_seen)
+
     def test_stream_concatenates_delta_content(self) -> None:
         def fake_urlopen(req: object, timeout: int = 0) -> object:
             return self._sse_response(self._sse(
@@ -3902,6 +3955,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
     S2A = "thinkingmachines/inkling-2-small"
     S2B = "mistralai/mistral-large-4-1t-a52b"
     S3 = "moonshotai/kimi-k3.1-pro"
+    S4 = "subq/subq-savant-1.4"
     APPROVE = json.dumps({"verdict": "approve", "reasons": ["ок"]})
 
     def _llm(self, answers: dict[str, object]) -> tuple[Any, list[str]]:
@@ -3955,6 +4009,17 @@ class MetaReviewStreamsTest(unittest.TestCase):
         with mock.patch.dict(os.environ, merged, clear=True):
             return meta_review.review_pull(fake_gh, **params)
 
+    def test_subq_401_is_not_fatal_fails_over_to_nvidia(self) -> None:
+        # SubQ 401 — невалиден только SUBQ_API_KEY; NVIDIA-потоки с ним не
+        # связаны и НЕНОВНО fail-closed, как при общем NVIDIA 401.
+        llm, calls = self._llm(
+            {self.S4: meta_review.NvidiaHTTPError(401, "invalid_api_key"), self.S1A: self.APPROVE}
+        )
+        result = self._review(llm, stream=4)
+        self.assertEqual(calls, [self.S4, self.S1A])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["stream_chain"], [4, 1, 2, 3])
+
     def test_stream1_chain_is_minimax_then_glm(self) -> None:
         # Выбор потока 1: цепочка = minimax, затем glm (порядок владельца).
         llm, calls = self._llm(
@@ -3966,7 +4031,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["conclusion"], "success")
         self.assertEqual(result["stream"], 1)
-        self.assertEqual(result["stream_chain"], [1, 2, 3])
+        self.assertEqual(result["stream_chain"], [1, 2, 3, 4])
         self.assertEqual(result["verdict_stream"], 1)
         self.assertEqual(
             [(a["stream"], a["model"], a["ok"]) for a in result["model_attempts"]],
@@ -3982,7 +4047,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         result = self._review(llm, stream=2)
         self.assertEqual(calls, [self.S2A, self.S2A, self.S2B])
         self.assertEqual(result["stream"], 2)
-        self.assertEqual(result["stream_chain"], [2, 1, 3])
+        self.assertEqual(result["stream_chain"], [2, 1, 3, 4])
 
     def test_failover_between_streams_is_ordered(self) -> None:
         # Исчерпан поток 1 → поток 2 (inkling, mistral), затем поток 3.
@@ -4002,7 +4067,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
              self.S2B, self.S2B, self.S3],
         )
         self.assertEqual(result["stream"], 1)
-        self.assertEqual(result["stream_chain"], [1, 2, 3])
+        self.assertEqual(result["stream_chain"], [1, 2, 3, 4])
         self.assertEqual(result["verdict_stream"], 3)
         self.assertEqual(
             [a["stream"] for a in result["model_attempts"]],
@@ -4018,7 +4083,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         result = self._review(llm, stream=3)
         self.assertEqual(calls, [self.S3, self.S3, self.S1A])
         self.assertEqual(result["stream"], 3)
-        self.assertEqual(result["stream_chain"], [3, 1, 2])
+        self.assertEqual(result["stream_chain"], [3, 1, 2, 4])
 
     def test_explicit_fallback_streams_override(self) -> None:
         # Явный fallback-список сохраняет порядок: 1 → 3 → 2.
