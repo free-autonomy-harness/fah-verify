@@ -38,6 +38,52 @@ def playwright_workdir() -> Path | None:
     return None
 
 
+def chromium_executable(workdir: Path) -> Path | None:
+    """Chromium, которым запустится smoke, или None если браузер не установлен.
+
+    Одного пакета @playwright/test мало: без скачанного браузера
+    chromium.launch() падает. Спрашиваем у Playwright его собственный путь
+    (учитывает PLAYWRIGHT_BROWSERS_PATH) и проверяем, что бинарь существует.
+    """
+    code = (
+        "const fs = require('fs');"
+        f"const {{ chromium }} = require({json.dumps(str(workdir / 'node_modules' / '@playwright' / 'test'))});"
+        "let executable = '';"
+        "try { executable = chromium.executablePath(); } catch (err) {}"
+        "process.stdout.write(executable && fs.existsSync(executable) ? executable : '');"
+    )
+    try:
+        proc = subprocess.run(
+            ["node", "-e", code],
+            cwd=str(workdir),
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    executable = proc.stdout.strip()
+    return Path(executable) if executable else None
+
+
+def browser_smoke_skip_reason(workdir: Path | None) -> str | None:
+    """Причина явного пропуска browser smoke или None, если он может идти."""
+    if workdir is None:
+        return (
+            "Playwright не найден: задайте HARNESS_PLAYWRIGHT_DIR или "
+            "установите @playwright/test в verify/node_modules"
+        )
+    if chromium_executable(workdir) is None:
+        return (
+            "Playwright браузер не установлен: выполните "
+            "`npx playwright install chromium` в каталоге Playwright "
+            f"({workdir}) или задайте PLAYWRIGHT_BROWSERS_PATH"
+        )
+    return None
+
+
 class LoadingPlaceholderTest(unittest.TestCase):
     def test_predicate(self) -> None:
         cases = [
@@ -336,6 +382,43 @@ class _RemoteHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args: object) -> None:
         pass
+class BrowserSmokeSkipReasonTest(unittest.TestCase):
+    """Пропуск browser smoke обязан быть явным и объяснять причину."""
+
+    def fake_playwright(self, root: Path, executable: Path) -> None:
+        package = root / "node_modules" / "@playwright" / "test"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text(
+            json.dumps({"name": "@playwright/test", "main": "index.js"})
+        )
+        (package / "index.js").write_text(
+            "module.exports = { chromium: { executablePath: () => "
+            + json.dumps(str(executable))
+            + " } };\n"
+        )
+
+    def test_missing_playwright_explains_how_to_provide_it(self) -> None:
+        reason = browser_smoke_skip_reason(None)
+        self.assertIsNotNone(reason)
+        self.assertIn("HARNESS_PLAYWRIGHT_DIR", reason or "")
+
+    def test_missing_browser_explains_install_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_playwright(root, root / "missing" / "chrome")
+            reason = browser_smoke_skip_reason(root)
+        self.assertIsNotNone(reason)
+        self.assertIn("браузер не установлен", reason or "")
+        self.assertIn("playwright install chromium", reason or "")
+
+    def test_no_reason_when_browser_executable_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "chromium" / "chrome"
+            executable.parent.mkdir()
+            executable.write_text("")
+            self.fake_playwright(root, executable)
+            self.assertIsNone(browser_smoke_skip_reason(root))
 
 
 class BrowserSmokeFixtureTest(unittest.TestCase):
@@ -344,11 +427,9 @@ class BrowserSmokeFixtureTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.workdir = playwright_workdir()
-        if cls.workdir is None:
-            raise unittest.SkipTest(
-                "Playwright не найден: задайте HARNESS_PLAYWRIGHT_DIR или "
-                "установите @playwright/test в verify/node_modules"
-            )
+        reason = browser_smoke_skip_reason(cls.workdir)
+        if reason is not None:
+            raise unittest.SkipTest(reason)
         cls.tmp = tempfile.TemporaryDirectory()
         cls.root = Path(cls.tmp.name) / "site"
         cls.root.mkdir()
