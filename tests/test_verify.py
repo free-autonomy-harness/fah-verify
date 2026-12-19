@@ -1,0 +1,689 @@
+"""Контракт scripts/verify.py: prepare / run-checks / post-status (H2).
+
+Код target'а исполняется только в run-checks, где нет TARGET_TOKEN; head SHA
+передаётся файлом (metadata.json), а не argv/env процесса проверок.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from scripts import verify  # noqa: E402
+
+OWNER = "free-autonomy-harness"
+REPO = f"{OWNER}/fah-target"
+HEAD_SHA = "a" * 40
+
+
+def git(args: list[str], cwd: Path) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
+        cwd=str(cwd),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def git_diff(cwd: Path) -> str:
+    # Полный stdout без strip: у патча важен завершающий перевод строки.
+    proc = subprocess.run(
+        ["git", "diff"], cwd=str(cwd), text=True, capture_output=True, check=True
+    )
+    return proc.stdout
+
+
+class TargetOrigin:
+    """Локальный bare-репозиторий вместо https://github.com/<repo>.git."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.seed = root / "seed"
+        self.origin = root / "origin.git"
+        self.seed.mkdir()
+        git(["init", "-q"], self.seed)
+        (self.seed / "README.md").write_text("target\n")
+        (self.seed / "app.py").write_text("VALUE = 1\n")
+        (self.seed / "harness-state.json").write_text('{"n": 1}\n')
+        git(["add", "-A"], self.seed)
+        git(["commit", "-qm", "one"], self.seed)
+        (self.seed / "app.py").write_text("VALUE = 2\n")
+        git(["commit", "-qam", "two"], self.seed)
+        (self.seed / "app.py").write_text("VALUE = 3\n")
+        git(["commit", "-qam", "three"], self.seed)
+        self.base = git(["rev-parse", "HEAD"], self.seed)
+        git(["clone", "-q", "--bare", str(self.seed), str(self.origin)], root)
+        self.config = root / "gitconfig"
+        self.config.write_text(
+            "[url \"file://%s\"]\n    insteadOf = https://github.com/%s.git\n"
+            % (self.origin, REPO)
+        )
+        # Патч, который реально меняет app.py.
+        (self.seed / "app.py").write_text("VALUE = 4\n")
+        self.patch = git_diff(self.seed)
+        git(["checkout", "--", "app.py"], self.seed)
+
+    def env(self) -> dict[str, str]:
+        return {
+            "GIT_CONFIG_GLOBAL": str(self.config),
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+
+
+class VerifyPrepareTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.origin = TargetOrigin(self.root)
+        self.artifact = self.root / "artifact"
+        self.artifact.mkdir()
+        (self.artifact / "meta.json").write_text(
+            json.dumps({"base_sha": self.origin.base})
+        )
+        (self.artifact / "patch.diff").write_text(self.origin.patch)
+        self.prepared = self.root / "prepared"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def prepare(self, **overrides) -> dict:
+        kwargs = dict(
+            artifact_dir=self.artifact,
+            target="core",
+            target_repo=REPO,
+            prepared_dir=self.prepared,
+            head_sha=HEAD_SHA,
+            token="test-token",
+        )
+        kwargs.update(overrides)
+        with mock.patch.dict(os.environ, self.origin.env(), clear=False):
+            return verify.prepare_target(**kwargs)
+
+    def test_prepare_shallow_checkout_patch_and_private_metadata(self) -> None:
+        metadata = self.prepare()
+        self.assertEqual(metadata["base_sha"], self.origin.base)
+        self.assertEqual(metadata["head_sha"], HEAD_SHA)
+        self.assertEqual(metadata["target_repo"], REPO)
+        work = self.prepared / metadata["work_dir"]
+        self.assertTrue(work.is_dir())
+        # L8: workdir создан mkdtemp внутри prepared, а не предсказуемым путём.
+        self.assertTrue(work.name.startswith("fah-verify-target-"))
+        self.assertEqual(work.parent, self.prepared.resolve())
+        # L9: shallow init+fetch, не полный clone.
+        self.assertEqual(
+            git(["rev-parse", "--is-shallow-repository"], work), "true"
+        )
+        self.assertEqual(git(["rev-list", "--count", "HEAD"], work), "1")
+        # Патч применён в индекс и worktree.
+        self.assertEqual((work / "app.py").read_text(), "VALUE = 4\n")
+        staged = git(["diff", "--cached", "--name-only"], work)
+        self.assertIn("app.py", staged)
+        # metadata с правами 0600.
+        meta_path = self.prepared / verify.METADATA_FILE
+        self.assertEqual(meta_path.stat().st_mode & 0o777, 0o600)
+
+    def test_prepare_rejects_patch_that_changes_nothing(self) -> None:
+        # L12: единственное изменение — исключённый harness-state.json.
+        (self.artifact / "patch.diff").write_text(
+            "diff --git a/harness-state.json b/harness-state.json\n"
+            "--- a/harness-state.json\n"
+            "+++ b/harness-state.json\n"
+            "@@ -1 +1 @@\n"
+            '-{"n": 1}\n'
+            '+{"n": 2}\n'
+        )
+        with self.assertRaisesRegex(RuntimeError, "changed nothing"):
+            self.prepare()
+
+    def test_prepare_requires_token(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "TARGET_TOKEN"):
+            self.prepare(token="")
+
+    def test_prepare_requires_exact_head_sha(self) -> None:
+        for bad in ("", "abc", "A" * 40, HEAD_SHA + "b"):
+            with self.subTest(sha=bad):
+                with self.assertRaisesRegex(RuntimeError, "head_sha"):
+                    self.prepare(head_sha=bad)
+
+    def test_prepare_ref_mode_skips_patch(self) -> None:
+        # Ref-режим проверяет уже запушенный head: берём реальный SHA origin'а.
+        metadata = self.prepare(skip_patch=True, head_sha=self.origin.base)
+        self.assertEqual(metadata["run_mode"], "ref")
+        self.assertEqual(metadata["base_sha"], self.origin.base)
+        work = self.prepared / metadata["work_dir"]
+        self.assertEqual((work / "app.py").read_text(), "VALUE = 3\n")
+
+
+class TargetRepoNormalizationTest(unittest.TestCase):
+    def test_bare_name_is_normalized_with_owner(self) -> None:
+        self.assertEqual(
+            verify.normalize_target_repo("fah-target", default_owner=OWNER),
+            REPO,
+        )
+        self.assertEqual(verify.normalize_target_repo(REPO), REPO)
+
+    def test_bare_name_without_owner_is_rejected(self) -> None:
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY_OWNER": ""}):
+            with self.assertRaisesRegex(RuntimeError, "owner is unknown"):
+                verify.normalize_target_repo("fah-target")
+
+    def test_invalid_names_are_rejected(self) -> None:
+        for bad in ("", "a/b/c", "owner/../x", "a b/c", "o/n\nx", "o//n"):
+            with self.subTest(repo=bad):
+                with self.assertRaises(RuntimeError):
+                    verify.normalize_target_repo(bad, default_owner=OWNER)
+
+
+class ProcessGroupTimeoutTest(unittest.TestCase):
+    def test_timeout_kills_whole_process_group(self) -> None:
+        # M6: timeout убивает не только bash, но и потомков (npm/node и т.п.).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": tmp,
+                "LANG": "C.UTF-8",
+                "CI": "1",
+            }
+            started = time.monotonic()
+            ok, detail = verify.run_check(
+                "sleep 60 & echo $! > child.pid; wait",
+                cwd=root,
+                env=env,
+                timeout=1,
+            )
+            elapsed = time.monotonic() - started
+            self.assertFalse(ok)
+            self.assertIn("timeout", detail)
+            self.assertIn("process group killed", detail)
+            self.assertLess(elapsed, 20, "timeout не должен ждать потомков")
+            child = int((root / "child.pid").read_text().strip())
+            for _ in range(50):
+                if not Path(f"/proc/{child}").exists():
+                    break
+                time.sleep(0.1)
+            self.assertFalse(
+                Path(f"/proc/{child}").exists(),
+                "потомок пережил timeout: process group не убит",
+            )
+
+    def test_success_and_failure_details(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp}
+            ok, detail = verify.run_check("true", cwd=Path(tmp), env=env, timeout=30)
+            self.assertTrue(ok)
+            self.assertEqual(detail, "")
+            ok, detail = verify.run_check(
+                "echo boom >&2; exit 7", cwd=Path(tmp), env=env, timeout=30
+            )
+            self.assertFalse(ok)
+            self.assertIn("boom", detail)
+
+
+class RunChecksTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.origin = TargetOrigin(self.root)
+        self.artifact = self.root / "artifact"
+        self.artifact.mkdir()
+        (self.artifact / "meta.json").write_text(
+            json.dumps({"base_sha": self.origin.base})
+        )
+        (self.artifact / "patch.diff").write_text(self.origin.patch)
+        self.prepared = self.root / "prepared"
+        with mock.patch.dict(os.environ, self.origin.env(), clear=False):
+            verify.prepare_target(
+                artifact_dir=self.artifact,
+                target="t",
+                target_repo=REPO,
+                prepared_dir=self.prepared,
+                head_sha=HEAD_SHA,
+                token="test-token",
+            )
+        self.checks = self.root / "checks.yml"
+        self.checks.write_text(
+            "targets:\n"
+            "  t:\n"
+            "    - name: first\n"
+            "      run: 'true'\n"
+            "      timeout_seconds: 30\n"
+            "    - name: second\n"
+            "      run: 'test -f app.py'\n"
+            "      timeout_seconds: 30\n"
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_checks_run_without_token_and_report_head_sha(self) -> None:
+        # H2: в окружении проверок нет токена/head SHA/output-файлов.
+        env = verify._check_env("t")
+        for forbidden in ("TARGET_TOKEN", "HEAD_SHA", "GITHUB_OUTPUT",
+                          "GITHUB_STEP_SUMMARY", "GH_TOKEN"):
+            self.assertNotIn(forbidden, env)
+        report = verify.run_target_checks(
+            prepared_dir=self.prepared, checks_path=self.checks
+        )
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["head_sha"], HEAD_SHA)
+        self.assertEqual(report["target_repo"], REPO)
+        self.assertEqual([c["name"] for c in report["checks"]], ["first", "second"])
+        # Отчёт записан в prepared и содержит только результат, не токен.
+        saved = json.loads((self.prepared / verify.REPORT_FILE).read_text())
+        self.assertNotIn("test-token", json.dumps(saved))
+
+    def test_failed_check_makes_report_not_ok(self) -> None:
+        self.checks.write_text(
+            "targets:\n  t:\n    - name: boom\n      run: 'exit 3'\n"
+        )
+        report = verify.run_target_checks(
+            prepared_dir=self.prepared, checks_path=self.checks
+        )
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["checks"][0]["name"], "boom")
+
+    def test_global_budget_stops_chain(self) -> None:
+        # M2: общий deadline ограничивает сумму проверок, а не только каждую.
+        self.checks.write_text(
+            "targets:\n"
+            "  t:\n"
+            "    - name: slow\n"
+            "      run: 'sleep 30'\n"
+            "      timeout_seconds: 600\n"
+            "    - name: never\n"
+            "      run: 'true'\n"
+        )
+        started = time.monotonic()
+        report = verify.run_target_checks(
+            prepared_dir=self.prepared,
+            checks_path=self.checks,
+            budget_seconds=2,
+        )
+        elapsed = time.monotonic() - started
+        self.assertFalse(report["ok"])
+        self.assertLess(elapsed, 20)
+        names = [c["name"] for c in report["checks"]]
+        self.assertIn("verify-deadline", names)
+        self.assertNotIn("never", names)
+
+    def test_missing_metadata_is_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "metadata"):
+                verify.run_target_checks(
+                    prepared_dir=Path(tmp), checks_path=self.checks
+                )
+
+
+class PostStatusTest(unittest.TestCase):
+    def _capture(self):
+        captured: dict = {}
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def read(self) -> bytes:
+                return b"{}"
+
+        def fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["payload"] = json.loads(req.data)
+            return Response()
+
+        return captured, fake_urlopen
+
+    def _report(self, tmp: str, **overrides) -> Path:
+        payload = {
+            "ok": True,
+            "head_sha": HEAD_SHA,
+            "target_repo": REPO,
+            "checks": [{"name": "x", "ok": True}],
+        }
+        payload.update(overrides)
+        path = Path(tmp) / "report.json"
+        path.write_text(json.dumps(payload))
+        return path
+
+    def test_report_drives_success_status(self) -> None:
+        captured, fake = self._capture()
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._report(tmp)
+            with mock.patch("urllib.request.urlopen", fake):
+                self.assertTrue(
+                    verify.post_verify_status(
+                        report_path=report,
+                        token="tok",
+                        fallback_head_sha=HEAD_SHA,
+                        fallback_target_repo=REPO,
+                        checks_result="success",
+                    )
+                )
+        self.assertEqual(
+            captured["url"], f"https://api.github.com/repos/{REPO}/statuses/{HEAD_SHA}"
+        )
+        self.assertEqual(captured["payload"]["state"], "success")
+        self.assertEqual(captured["payload"]["context"], "external/verify")
+
+    def test_checks_job_failed_with_forged_success_report_is_failure(self) -> None:
+        # БЛОКЕР H2: отчёт создан в недоверенном checks job. Job упал ->
+        # success запрещён, даже если отчёт говорит ok=true и координаты верные.
+        captured, fake = self._capture()
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._report(tmp)
+            with mock.patch("urllib.request.urlopen", fake):
+                verify.post_verify_status(
+                    report_path=report,
+                    token="tok",
+                    fallback_head_sha=HEAD_SHA,
+                    fallback_target_repo=REPO,
+                    checks_result="failure",
+                )
+        self.assertEqual(captured["payload"]["state"], "failure")
+        self.assertIn("checks job result", captured["payload"]["description"])
+
+    def test_report_head_or_target_mismatch_is_failure(self) -> None:
+        for overrides in (
+            {"head_sha": "c" * 40},
+            {"target_repo": "free-autonomy-harness/other-repo"},
+            {"target_repo": ""},
+        ):
+            with self.subTest(**{k: str(v)[:20] for k, v in overrides.items()}):
+                captured, fake = self._capture()
+                with tempfile.TemporaryDirectory() as tmp:
+                    report = self._report(tmp, **overrides)
+                    with mock.patch("urllib.request.urlopen", fake):
+                        verify.post_verify_status(
+                            report_path=report,
+                            token="tok",
+                            fallback_head_sha=HEAD_SHA,
+                            fallback_target_repo=REPO,
+                            checks_result="success",
+                        )
+                self.assertEqual(captured["payload"]["state"], "failure")
+                # Публикуем на координаты события, а не отчёта.
+                self.assertIn(HEAD_SHA, captured["url"])
+
+    def test_report_directory_instead_of_file_is_failure(self) -> None:
+        # Воспроизведение обхода: checks-код создаёт КАТАЛОГ с именем
+        # verify-report.json. Настоящая запись падает, upload загружает
+        # каталог, status job обязан поставить failure.
+        captured, fake = self._capture()
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "verify-report.json"
+            report.mkdir()
+            (report / "fake.json").write_text(
+                json.dumps({"ok": True, "head_sha": HEAD_SHA, "target_repo": REPO})
+            )
+            with mock.patch("urllib.request.urlopen", fake):
+                verify.post_verify_status(
+                    report_path=report,
+                    token="tok",
+                    fallback_head_sha=HEAD_SHA,
+                    fallback_target_repo=REPO,
+                    checks_result="success",
+                )
+        self.assertEqual(captured["payload"]["state"], "failure")
+        self.assertIn("did not run", captured["payload"]["description"])
+
+    def test_missing_report_posts_failure_from_fallback_file(self) -> None:
+        captured, fake = self._capture()
+        with tempfile.TemporaryDirectory() as tmp:
+            sha_file = Path(tmp) / "head-sha"
+            sha_file.write_text(HEAD_SHA)
+            with mock.patch("urllib.request.urlopen", fake):
+                verify.post_verify_status(
+                    report_path=Path(tmp) / "absent.json",
+                    token="tok",
+                    fallback_head_sha=verify._read_sha_file(sha_file),
+                    fallback_target_repo=REPO,
+                    checks_result="success",
+                )
+        self.assertEqual(captured["payload"]["state"], "failure")
+        self.assertIn("did not run", captured["payload"]["description"])
+
+    def test_no_head_sha_is_an_error(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "head SHA"):
+            verify.post_verify_status(
+                report_path=None, token="tok", fallback_target_repo=REPO
+            )
+
+    def test_report_coordinates_cannot_address_status(self) -> None:
+        # Report создан недоверенным кодом target'а: без координат события он
+        # не должен ни адресовать статус, ни вообще приводить к публикации.
+        captured, fake = self._capture()
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._report(tmp)
+            with mock.patch("urllib.request.urlopen", fake):
+                with self.assertRaisesRegex(RuntimeError, "not trusted"):
+                    verify.post_verify_status(
+                        report_path=report, token="tok", checks_result="success"
+                    )
+        self.assertEqual(captured, {})
+
+    def test_forged_report_cannot_redirect_status(self) -> None:
+        # Подделка: отчёт указывает на чужой SHA/репозиторий и ok=true.
+        # Статус обязан уйти на доверенные координаты события и быть failure.
+        captured, fake = self._capture()
+        other_sha = "d" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._report(
+                tmp, head_sha=other_sha, target_repo=f"{OWNER}/other-repo"
+            )
+            with mock.patch("urllib.request.urlopen", fake):
+                verify.post_verify_status(
+                    report_path=report,
+                    token="tok",
+                    fallback_head_sha=HEAD_SHA,
+                    fallback_target_repo=REPO,
+                    checks_result="success",
+                )
+        self.assertEqual(
+            captured["url"],
+            f"https://api.github.com/repos/{REPO}/statuses/{HEAD_SHA}",
+        )
+        self.assertEqual(captured["payload"]["state"], "failure")
+        self.assertNotIn(other_sha, captured["url"])
+
+    def test_sha_file_with_garbage_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sha"
+            path.write_text("not-a-sha\n")
+            with self.assertRaisesRegex(RuntimeError, "exact SHA"):
+                verify._read_sha_file(path)
+
+
+class FallbackStatusScriptTest(unittest.TestCase):
+    """post_verify_status.py: last-resort failure, никогда не success."""
+
+    def test_posts_failure_from_sha_file(self) -> None:
+        from scripts import post_verify_status as fallback
+
+        captured: dict = {}
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def read(self) -> bytes:
+                return b"{}"
+
+        def fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["payload"] = json.loads(req.data)
+            return Response()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sha_file = Path(tmp) / "head-sha"
+            sha_file.write_text(HEAD_SHA)
+            with mock.patch.dict(os.environ, {"TARGET_TOKEN": "tok"}), mock.patch(
+                "urllib.request.urlopen", fake_urlopen
+            ):
+                rc = fallback.main(
+                    ["--target-repo", REPO, "--head-sha-file", str(sha_file)]
+                )
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["payload"]["state"], "failure")
+        self.assertEqual(captured["payload"]["context"], "external/verify")
+        self.assertEqual(
+            captured["url"], f"https://api.github.com/repos/{REPO}/statuses/{HEAD_SHA}"
+        )
+
+    def test_posts_failure_from_head_sha_argument(self) -> None:
+        from scripts import post_verify_status as fallback
+
+        captured: dict = {}
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def read(self) -> bytes:
+                return b"{}"
+
+        def fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["payload"] = json.loads(req.data)
+            return Response()
+
+        with mock.patch.dict(os.environ, {"TARGET_TOKEN": "tok"}), mock.patch(
+            "urllib.request.urlopen", fake_urlopen
+        ):
+            rc = fallback.main(["--target-repo", REPO, "--head-sha", HEAD_SHA])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["payload"]["state"], "failure")
+        self.assertEqual(
+            captured["url"], f"https://api.github.com/repos/{REPO}/statuses/{HEAD_SHA}"
+        )
+
+    def test_rejects_bad_sha_and_repo(self) -> None:
+        from scripts import post_verify_status as fallback
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sha_file = Path(tmp) / "head-sha"
+            sha_file.write_text("not-a-sha")
+            with mock.patch.dict(os.environ, {"TARGET_TOKEN": "tok"}):
+                self.assertEqual(
+                    fallback.main(
+                        ["--target-repo", REPO, "--head-sha-file", str(sha_file)]
+                    ),
+                    1,
+                )
+            sha_file.write_text(HEAD_SHA)
+            for bad in ("owner", "owner/../repo", "o/r\nx"):
+                with self.subTest(repo=bad):
+                    with mock.patch.dict(os.environ, {"TARGET_TOKEN": "tok"}):
+                        self.assertEqual(
+                            fallback.main(
+                                ["--target-repo", bad, "--head-sha-file", str(sha_file)]
+                            ),
+                            1,
+                        )
+
+
+class CliSurfaceTest(unittest.TestCase):
+    def test_head_sha_is_not_a_cli_argument_of_untrusted_phase(self) -> None:
+        # H2: head SHA нельзя передать argv'ом в фазу, исполняющую код
+        # target'а. prepare/post-status - доверенные фазы: им --head-sha
+        # разрешён (bootstrap-совместимость с base workflow).
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            verify.main(["run-checks", "--head-sha", HEAD_SHA])
+
+    def test_profile_help_lists_aliases_and_modes(self) -> None:
+        # L4: --profile help объясняет алиасы и fail-closed, а не молчит.
+        import contextlib
+        import io
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer), self.assertRaises(SystemExit):
+            verify.main(["prepare", "--help"])
+        text = buffer.getvalue()
+        self.assertIn("static-site", text)
+        self.assertIn("node-app", text)
+        self.assertIn("site", text)
+        self.assertIn("fail-closed", text)
+
+
+class HeadShaCliTest(unittest.TestCase):
+    """--head-sha: argv для доверенных фаз, никогда для run-checks."""
+
+    def _prepare_args(self, head_sha: str) -> list[str]:
+        return [
+            "prepare",
+            "--artifact-dir", "artifact",
+            "--target", "core",
+            "--target-repo", REPO,
+            "--prepared-dir", "prepared",
+            "--head-sha", head_sha,
+        ]
+
+    def test_prepare_cli_passes_head_sha(self) -> None:
+        with mock.patch.object(verify, "prepare_target", return_value={}) as prepare:
+            with mock.patch.dict(os.environ, {"TARGET_TOKEN": "tok"}):
+                rc = verify.main(self._prepare_args(HEAD_SHA))
+        self.assertEqual(rc, 0)
+        self.assertEqual(prepare.call_args.kwargs["head_sha"], HEAD_SHA)
+
+    def test_prepare_cli_rejects_mismatched_env_head_sha(self) -> None:
+        with mock.patch.dict(os.environ, {"HEAD_SHA": "b" * 40}):
+            rc = verify.main(self._prepare_args(HEAD_SHA))
+        self.assertEqual(rc, 1)
+
+    def test_post_status_cli_accepts_head_sha(self) -> None:
+        captured: dict = {}
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def read(self) -> bytes:
+                return b"{}"
+
+        def fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            return Response()
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with mock.patch.dict(os.environ, {"TARGET_TOKEN": "tok"}):
+                rc = verify.main(
+                    [
+                        "post-status",
+                        "--head-sha", HEAD_SHA,
+                        "--fallback-target-repo", REPO,
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            captured["url"], f"https://api.github.com/repos/{REPO}/statuses/{HEAD_SHA}"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
