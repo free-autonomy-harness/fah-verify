@@ -6,7 +6,9 @@ name: external / verify
 # `status` (публикация external/verify). Head SHA не передаётся в argv
 # процессов, исполняющих код target'а: `prepare` принимает его --head-sha
 # (или env) и пишет metadata.json, `run-checks` берёт из файла, `status`
-# получает fallback через файл.
+# получает fallback через файл. Для pull_request `status` адресует статус
+# только head'ом из живого API PR по номеру (событие сверяется и может
+# оказаться устаревшим), никогда не координатами verify-report.json.
 #
 # Bootstrap: workflow-файл приходит из head PR, а скрипты — из BASE
 # checkout'а. Пока split CLI не влит в main, base ещё на legacy
@@ -408,11 +410,13 @@ jobs:
       && needs.prepare.outputs.legacy != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Минимум прав: только чтение кода для checkout. Артефакт скачивается
+    # Минимум прав: чтение кода для checkout и чтение PR для API-резолва
+    # head по номеру (событие может быть устаревшим). Артефакт скачивается
     # runtime-токеном Actions, а статус ставит App-токен
     # (permission-statuses: write), поэтому actions: read не нужен.
     permissions:
       contents: read
+      pull-requests: read
     outputs:
       # true только если external/verify реально опубликован как success;
       # агрегирующий job `verify` не может стать зелёным без этого.
@@ -420,6 +424,13 @@ jobs:
     env:
       TARGET_REPO: ${{ github.event_name == 'pull_request' && github.repository || github.event.client_payload.target_repo || inputs.target_repo }}
       HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha || inputs.head_sha }}
+      # Номер PR только для pull_request: head адресуется API-ответом, а
+      # событие сверяется с ним (устаревшее событие = failure). Dispatch уже
+      # передаёт точный head_sha в подписанном payload, номер ему не нужен.
+      PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || '' }}
+      # Read-only токен для GET /pulls/{number}; App-токен статуса сюда не
+      # попадает, а сам GITHUB_TOKEN живёт только в доверенном job'е.
+      GITHUB_TOKEN: ${{ github.token }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -466,8 +477,10 @@ jobs:
           esac
           name="${repo##*/}"
           [ -n "$name" ] || { echo "error: empty target repository name" >&2; exit 1; }
-          # Head SHA для fallback (report отсутствует) пишем в файл 0600:
-          # post-status получает его файлом, а не argv.
+          # Head SHA события для сверки с API и fallback (report
+          # отсутствует) пишем в файл 0600: post-status получает его файлом,
+          # а не argv. Для PR адресация статуса идёт по API-head, это лишь
+          # сравниваемая координата.
           umask 077
           printf '%s' "$HEAD_SHA" > "$RUNNER_TEMP/head-sha"
           {
@@ -497,6 +510,7 @@ jobs:
         run: |
           python scripts/verify.py post-status \
             --report report/verify-report.json \
+            --pull-request-number "${PR_NUMBER:-}" \
             --fallback-head-sha-file "$RUNNER_TEMP/head-sha" \
             --fallback-target-repo "$TARGET_REPO_FULL" \
             --run-url "$RUN_URL"

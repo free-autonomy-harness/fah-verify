@@ -290,12 +290,18 @@ class VerifyWorkflowTest(unittest.TestCase):
         for name, job in _jobs(doc).items():
             permissions = job.get("permissions") or {}
             self.assertNotIn("actions", permissions, f"{name}: actions не нужен")
-        # Явный минимум для доверенных фаз: только contents read. В checks
-        # (код target'а) write-прав нет вовсе.
-        for name in ("prepare", "checks", "status"):
+        # Явный минимум для доверенных фаз: contents read (+ pull-requests
+        # read в status для API-резолва head PR). В checks (код target'а)
+        # write-прав нет вовсе.
+        for name in ("prepare", "checks"):
             permissions = _job(doc, name).get("permissions") or {}
             self.assertEqual(set(permissions), {"contents"}, name)
             self.assertEqual(permissions["contents"], "read", name)
+        status_permissions = _job(doc, "status").get("permissions") or {}
+        self.assertEqual(
+            status_permissions,
+            {"contents": "read", "pull-requests": "read"},
+        )
 
     def test_status_job_always_posts_and_owns_token(self) -> None:
         # V4/M2: failure ставится в любом терминальном исходе, токен создаётся
@@ -317,6 +323,8 @@ class VerifyWorkflowTest(unittest.TestCase):
         self.assertIn('--fallback-head-sha-file "$RUNNER_TEMP/head-sha"', post["run"])
         # Координаты статуса идут только из доверенного env job'а.
         self.assertIn('--fallback-target-repo "$TARGET_REPO_FULL"', post["run"])
+        # PR-номер передаётся, чтобы head брался из API, а событие сверялось.
+        self.assertIn('--pull-request-number "${PR_NUMBER:-}"', post["run"])
         # Только файл fallback: обычного --head-sha argv нет.
         self.assertNotIn("--head-sha", post["run"])
         self.assertEqual(
@@ -335,6 +343,26 @@ class VerifyWorkflowTest(unittest.TestCase):
         self.assertEqual(fallback["if"], "failure()")
         self.assertIn("--head-sha-file", fallback["run"])
         self.assertNotIn("--head-sha ", fallback["run"])
+
+    def test_status_job_resolves_pr_head_from_api(self) -> None:
+        # Событие PR может устареть, а verify-report.json пишет недоверенный
+        # checks job: head для статуса резолвится через API по номеру PR
+        # read-only GITHUB_TOKEN'ом, App-токен в запрос не попадает.
+        doc = _workflow()
+        status = _job(doc, "status")
+        env = status["env"]
+        self.assertIn(
+            "github.event.pull_request.number", env["PR_NUMBER"]
+        )
+        self.assertIn("github.event_name == 'pull_request'", env["PR_NUMBER"])
+        self.assertEqual(env["GITHUB_TOKEN"], "${{ github.token }}")
+        self.assertIn("pull-requests", status["permissions"])
+        self.assertEqual(status["permissions"]["pull-requests"], "read")
+        # App-токен статуса и GITHUB_TOKEN остаются разными вещами.
+        post = _step(status, "Post external/verify status")
+        self.assertEqual(
+            post["env"]["TARGET_TOKEN"], "${{ steps.target.outputs.token }}"
+        )
 
     def test_checks_budget_fits_job_timeout_with_reserve(self) -> None:
         # V7/M2: бюджет проверок ниже job timeout с резервом.

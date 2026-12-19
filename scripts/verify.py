@@ -565,6 +565,59 @@ def _read_sha_file(path: Path | None) -> str:
     return text
 
 
+def pull_request_head(repo: str, number: str | int, token: str = "") -> str:
+    """Head SHA PR из GitHub API — единственный доверенный источник для PR.
+
+    ``repo`` и ``number`` приходят из доверенных координат события, а не из
+    ``verify-report.json``. Ответ API валидируется ``_EXACT_SHA_RE``: всё,
+    что не exact 40-символьный lowercase SHA, — ошибка (fail-closed), и
+    статус не публикуется.
+    """
+    try:
+        pr_number = int(str(number))
+    except (TypeError, ValueError):
+        raise RuntimeError(f"invalid pull request number {number!r}") from None
+    if pr_number <= 0:
+        raise RuntimeError(f"invalid pull request number {number!r}")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "fah-verify",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/pulls/{pr_number}",
+        headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read() or b"{}"
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"cannot resolve pull request {pr_number} head: HTTP {exc.code}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"cannot resolve pull request {pr_number} head: {exc.reason}"
+        ) from exc
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"pull request {pr_number} API returned invalid JSON"
+        ) from exc
+    head_block = payload.get("head") if isinstance(payload, dict) else None
+    head = ""
+    if isinstance(head_block, dict):
+        head = str(head_block.get("sha") or "")
+    if not _EXACT_SHA_RE.fullmatch(head):
+        raise RuntimeError(
+            f"pull request {pr_number} head is not an exact 40-character SHA"
+        )
+    return head
+
+
 def post_verify_status(
     *,
     report_path: Path | None,
@@ -574,23 +627,29 @@ def post_verify_status(
     run_url: str = "",
     default_owner: str = "",
     checks_result: str = "",
+    pull_request_number: str | int = "",
+    pull_request_token: str = "",
 ) -> bool:
     """Фаза 3: поставить external/verify.
 
     ``verify-report.json`` создан в НЕДОВЕРЕННОМ checks job (там исполняется
     код target'а), поэтому он не участвует в адресации статуса: repo и head
-    SHA берутся ТОЛЬКО из доверенных координат события (env job'а / файл,
-    записанный доверенным шагом). Отчёт даёт максимум вердикт и детали
-    failure. Success дополнительно требует:
+    SHA берутся ТОЛЬКО из доверенных координат. Для pull request это head из
+    живого GitHub API по номеру PR (``pull_request_head``), потому что
+    событие может быть устаревшим; для dispatch — head из подписанного
+    payload события. Отчёт даёт максимум вердикт и детали failure. Success
+    дополнительно требует:
 
     - ``checks_result == "success"`` — результат job'а от GitHub, а не
       содержимое файла (упавший job не может стать success подделкой отчёта);
-    - ``report.head_sha`` равен head SHA события;
-    - ``report.target_repo`` равен координатам события.
+    - head события не устарел относительно API head PR;
+    - ``report.head_sha`` равен доверенному head;
+    - ``report.target_repo`` равен доверенным координатам.
 
-    Отсутствие доверенных координат, битый/несовпадающий отчёт, любой чужой
-    SHA или репозиторий в отчёте — только failure (fail-closed); без
-    доверенных координат статус не публикуется вовсе.
+    Отсутствие доверенных координат или ошибка API, битый/несовпадающий
+    отчёт, любой чужой SHA или репозиторий в отчёте, устаревшее событие —
+    только failure (fail-closed); без доверенных координат статус не
+    публикуется вовсе.
     """
     if not token:
         raise RuntimeError("TARGET_TOKEN is required for post-status")
@@ -603,8 +662,8 @@ def post_verify_status(
             print(f"verify: cannot read report: {exc}", file=sys.stderr)
             report = {}
 
-    expected_head = str(fallback_head_sha or "")
-    expected_repo = (
+    event_head = str(fallback_head_sha or "")
+    trusted_repo = (
         normalize_target_repo(fallback_target_repo, default_owner=default_owner)
         if str(fallback_target_repo or "").strip()
         else ""
@@ -612,54 +671,83 @@ def post_verify_status(
     report_head = str(report.get("head_sha") or "")
     report_repo = str(report.get("target_repo") or "")
 
-    # Адресация статуса — только доверенные координаты события. Report из
-    # checks job недоверенный: подделка не должна переадресовать статус на
-    # чужой SHA/репозиторий.
-    if not _EXACT_SHA_RE.fullmatch(expected_head):
+    # Адресация статуса — только доверенные координаты. Report из checks job
+    # недоверенный и не выбирает ни head, ни repo ни в одной ветке.
+    stale_event = False
+    if str(pull_request_number or "").strip():
+        if not trusted_repo:
+            raise RuntimeError(
+                "cannot set status: no trusted target repo for the pull request"
+            )
+        trusted_head = pull_request_head(
+            trusted_repo, pull_request_number, pull_request_token
+        )
+        # Событие-старение: GitHub мог прислать событие со старым head.
+        stale_event = event_head != trusted_head
+    else:
+        trusted_head = event_head
+    if not _EXACT_SHA_RE.fullmatch(trusted_head):
         raise RuntimeError(
             "cannot set status: no trusted exact head SHA "
             "(report coordinates are not trusted)"
         )
-    if not expected_repo:
+    if not trusted_repo:
         raise RuntimeError(
             "cannot set status: no trusted target repo "
             "(report coordinates are not trusted)"
         )
-    head_sha = expected_head
-    repo = expected_repo
 
+    problems: list[str] = []
+    if stale_event:
+        problems.append(
+            f"stale event head {event_head or '<missing>'} "
+            f"(API head {trusted_head})"
+        )
     ok = bool(report) and bool(report.get("ok"))
-    problem = ""
     if ok:
         if checks_result != "success":
-            problem = f"checks job result is {checks_result or 'unknown'}"
-        elif not expected_head:
-            problem = "event head SHA is unknown"
-        elif report_head != expected_head:
-            problem = "report head SHA does not match the event"
-        elif not expected_repo:
-            problem = "event target repo is unknown"
-        elif report_repo != expected_repo:
-            problem = "report target repo does not match the event"
-        if problem:
-            ok = False
+            problems.append(f"checks job result is {checks_result or 'unknown'}")
+        if report_head != trusted_head:
+            # Явно называем подделанный SHA: причина должна быть видна в
+            # статусе, а не только «mismatch».
+            problems.append(
+                f"report head SHA {report_head or '<missing>'} "
+                f"!= trusted head {trusted_head}"
+            )
+        if report_repo != trusted_repo:
+            problems.append(
+                f"report target repo {report_repo or '<missing>'} "
+                f"!= trusted repo {trusted_repo}"
+            )
+    if problems:
+        ok = False
 
     if ok:
         description = "external verify passed"
     elif report:
+        # checks в report тоже недоверенный: не-list/не-dict элементы не
+        # должны ронять публикацию статуса исключением.
         failed = [
             str(item.get("name") or "?")
-            for item in (report.get("checks") or [])
-            if not item.get("ok")
+            for item in (
+                report.get("checks") if isinstance(report.get("checks"), list) else []
+            )
+            if isinstance(item, dict) and not item.get("ok")
         ]
-        detail = problem or ", ".join(failed) or "checks failed"
+        details = list(problems)
+        if failed:
+            details.append(", ".join(failed))
+        detail = "; ".join(details) or "checks failed"
         description = f"external verify failed: {detail}"
     else:
+        detail = "; ".join(problems)
         description = "external verify did not run"
+        if detail:
+            description = f"{description}: {detail}"
     set_status(
         token,
-        repo,
-        head_sha,
+        trusted_repo,
+        trusted_head,
         "success" if ok else "failure",
         description[:140],
         run_url or None,
@@ -736,8 +824,10 @@ def _add_status_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore
         description=(
             "Публикует commit status external/verify. Координаты (repo/head "
             "SHA) берутся только из доверенных --fallback-target-repo и "
-            "--fallback-head-sha-file (не из report и не из argv); report из "
-            "checks job даёт лишь вердикт и детали failure."
+            "--fallback-head-sha-file (не из report и не из argv); для PR "
+            "--pull-request-number делает head из API авторитетным, а "
+            "координаты события лишь сверяются. Report из checks job даёт "
+            "лишь вердикт и детали failure."
         ),
     )
     parser.add_argument("--report", default="")
@@ -748,6 +838,15 @@ def _add_status_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore
         help=(
             "head SHA вместо файла (только для доверенных bootstrap-путей); "
             "файл --fallback-head-sha-file имеет приоритет"
+        ),
+    )
+    parser.add_argument(
+        "--pull-request-number",
+        default="",
+        help=(
+            "номер PR: head для адресации статуса берётся из GitHub API, "
+            "а координаты события только сверяются (устаревшее событие = "
+            "failure на актуальный head)"
         ),
     )
     parser.add_argument("--fallback-target-repo", default="")
@@ -815,6 +914,10 @@ def main(argv: list[str] | None = None) -> int:
             default_owner=args.target_owner,
             # Результат checks job от GitHub: доверенный гейт success.
             checks_result=os.environ.get("CHECKS_RESULT", ""),
+            # Для PR head резолвится через API read-only GITHUB_TOKEN'ом;
+            # TARGET_TOKEN (App) в этот запрос не попадает.
+            pull_request_number=args.pull_request_number,
+            pull_request_token=os.environ.get("GITHUB_TOKEN", ""),
         )
         return 0
     except Exception as exc:  # noqa: BLE001

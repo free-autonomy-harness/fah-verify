@@ -479,7 +479,7 @@ class PostStatusTest(unittest.TestCase):
                     )
         self.assertEqual(captured, {})
 
-    def test_forged_report_cannot_redirect_status(self) -> None:
+    def test_forged_report_cannot_choose_status_target(self) -> None:
         # Подделка: отчёт указывает на чужой SHA/репозиторий и ok=true.
         # Статус обязан уйти на доверенные координаты события и быть failure.
         captured, fake = self._capture()
@@ -503,12 +503,156 @@ class PostStatusTest(unittest.TestCase):
         self.assertEqual(captured["payload"]["state"], "failure")
         self.assertNotIn(other_sha, captured["url"])
 
+    def test_forged_report_head_is_named_in_failure(self) -> None:
+        # Причина failure должна называть подделанный SHA явно, а не только
+        # «mismatch»: иначе по статусу не понять, что отчёт подменён.
+        captured, fake = self._capture()
+        forged_head = "d" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._report(tmp, head_sha=forged_head)
+            with mock.patch("urllib.request.urlopen", fake):
+                verify.post_verify_status(
+                    report_path=report,
+                    token="tok",
+                    fallback_head_sha=HEAD_SHA,
+                    fallback_target_repo=REPO,
+                    checks_result="success",
+                )
+        description = captured["payload"]["description"]
+        self.assertEqual(captured["payload"]["state"], "failure")
+        self.assertIn(forged_head, description)
+        self.assertIn(HEAD_SHA, description)
+
+    def test_malformed_checks_in_report_still_posts_failure(self) -> None:
+        # checks в report тоже недоверенный: мусорная форма не должна
+        # мешать публикации failure исключением.
+        for checks in ("not-a-list", {"x": 1}, [None, 5, {"name": "x", "ok": False}]):
+            with self.subTest(checks=str(checks)[:20]):
+                captured, fake = self._capture()
+                with tempfile.TemporaryDirectory() as tmp:
+                    report = self._report(tmp, checks=checks)
+                    with mock.patch("urllib.request.urlopen", fake):
+                        verify.post_verify_status(
+                            report_path=report,
+                            token="tok",
+                            fallback_head_sha=HEAD_SHA,
+                            fallback_target_repo=REPO,
+                            checks_result="failure",
+                        )
+                self.assertEqual(captured["payload"]["state"], "failure")
+                self.assertIn(
+                    "checks job result", captured["payload"]["description"]
+                )
+
+    def test_pull_request_api_head_is_authoritative(self) -> None:
+        # Head события мог устареть: для PR статус адресуется только head'ом
+        # из API по номеру, а расхождение с событием даёт failure.
+        event_head = "e" * 40
+        api_head = HEAD_SHA
+        calls: list[str] = []
+        statuses: list[tuple[str, dict]] = []
+
+        class Response:
+            def __init__(self, body: dict) -> None:
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def read(self) -> bytes:
+                return json.dumps(self._body).encode()
+
+        def fake_urlopen(req, timeout=0):
+            calls.append(req.full_url)
+            if "/pulls/" in req.full_url:
+                return Response({"head": {"sha": api_head}})
+            statuses.append((req.full_url, json.loads(req.data)))
+            return Response({})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._report(tmp, head_sha=event_head)
+            with mock.patch("urllib.request.urlopen", fake_urlopen):
+                verify.post_verify_status(
+                    report_path=report,
+                    token="tok",
+                    fallback_head_sha=event_head,
+                    fallback_target_repo=REPO,
+                    checks_result="success",
+                    pull_request_number="12",
+                    pull_request_token="gh",
+                )
+        self.assertEqual(
+            calls[:1], [f"https://api.github.com/repos/{REPO}/pulls/12"]
+        )
+        self.assertEqual(
+            statuses[0][0],
+            f"https://api.github.com/repos/{REPO}/statuses/{api_head}",
+        )
+        self.assertEqual(statuses[0][1]["state"], "failure")
+        self.assertIn("stale event head", statuses[0][1]["description"])
+        self.assertNotIn(event_head, statuses[0][0])
+
     def test_sha_file_with_garbage_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sha"
             path.write_text("not-a-sha\n")
             with self.assertRaisesRegex(RuntimeError, "exact SHA"):
                 verify._read_sha_file(path)
+
+
+class PullRequestHeadTest(unittest.TestCase):
+    """pull_request_head: единственный доверенный источник head для PR."""
+
+    class Response:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self) -> bytes:
+            return self._body
+
+    def _resolve(self, body: bytes, number: str = "12") -> tuple[str, str]:
+        seen: dict[str, str] = {}
+
+        def fake_urlopen(req, timeout=0):
+            seen["url"] = req.full_url
+            return self.Response(body)
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            head = verify.pull_request_head(REPO, number, "tok")
+        return head, seen["url"]
+
+    def test_reads_head_sha_from_api(self) -> None:
+        head, url = self._resolve(json.dumps({"head": {"sha": HEAD_SHA}}).encode())
+        self.assertEqual(head, HEAD_SHA)
+        self.assertEqual(url, f"https://api.github.com/repos/{REPO}/pulls/12")
+
+    def test_non_exact_sha_is_rejected(self) -> None:
+        for body in (
+            {"head": {"sha": "A" * 40}},
+            {"head": {"sha": "a" * 39}},
+            {"head": {}},
+            {},
+        ):
+            with self.subTest(body=body):
+                with self.assertRaisesRegex(RuntimeError, "exact"):
+                    self._resolve(json.dumps(body).encode())
+
+    def test_invalid_json_and_number_are_rejected(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "invalid JSON"):
+            self._resolve(b"not json")
+        for number in ("", "0", "-1", "abc"):
+            with self.subTest(number=number):
+                with self.assertRaisesRegex(RuntimeError, "pull request number"):
+                    verify.pull_request_head(REPO, number, "tok")
 
 
 class FallbackStatusScriptTest(unittest.TestCase):
