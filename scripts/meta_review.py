@@ -766,19 +766,63 @@ def _join_segments(segments: Iterable[str]) -> str:
     return text
 
 
+_C_ESCAPES = {
+    "a": 7,
+    "b": 8,
+    "t": 9,
+    "n": 10,
+    "v": 11,
+    "f": 12,
+    "r": 13,
+    '"': 34,
+    "\\": 92,
+}
+
+
+def _unescape_git_path(raw: str) -> str:
+    """Раскрыть git-кавычки пути: ``"b/\\320\\260.md"`` → ``b/а.md``.
+
+    git (core.quotePath=true) квотирует не-ASCII байты octal-escape'ами и
+    экранирует спецсимволы. Без раскрытия путь секции не совпал бы с путём
+    files API, и проверка манифеста ложно блокировала бы approve.
+    Нераспознанные escape'ы остаются как есть (fail-closed, не теряем байты).
+    """
+    text = str(raw)
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        text = text[1:-1]
+    out = bytearray()
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text):
+            nxt = text[index + 1]
+            if nxt in _C_ESCAPES:
+                out.append(_C_ESCAPES[nxt])
+                index += 2
+                continue
+            octal = text[index + 1: index + 4]
+            if len(octal) == 3 and all(c in "01234567" for c in octal):
+                out.append(int(octal, 8) & 0xFF)
+                index += 4
+                continue
+        out.extend(char.encode("utf-8"))
+        index += 1
+    return out.decode("utf-8", "replace")
+
+
 def _section_path(header: str, segment: str) -> str:
     """Имя файла секции: ``+++ b/...`` → ``rename to`` → заголовок ``diff --git``."""
     for line in segment.splitlines():
         if line.startswith("@@"):
             break
         if line.startswith("+++ "):
-            target = line[4:].strip()
+            target = _unescape_git_path(line[4:].strip())
             if target.startswith("b/"):
                 return target[2:]
             if target == "/dev/null":
                 break
         if line.startswith("rename to "):
-            return line[len("rename to "):].strip()
+            return _unescape_git_path(line[len("rename to "):].strip())
     content = header.strip()
     if content.startswith("diff --git "):
         content = content[len("diff --git "):]
@@ -787,7 +831,7 @@ def _section_path(header: str, segment: str) -> str:
         parts = content.split('" "')
         if len(parts) == 2:
             content = parts[1]
-        content = content.strip('"')
+        content = _unescape_git_path(content.strip('"'))
     if content.startswith("b/"):
         return content[2:]
     marker = content.rfind(" b/")
@@ -822,6 +866,27 @@ def split_diff_files(diff: str) -> list[tuple[str, str]]:
         header = segment.splitlines()[0] if segment.splitlines() else ""
         sections.append((_section_path(header, segment), segment))
     return sections
+
+
+def manifest_files_outside_source(
+    manifest: Iterable[str], diff: str
+) -> list[str]:
+    """Файлы манифеста, которых нет ни одной секции в diff-источнике.
+
+    Манифест — полный список файлов PR из files API; diff-источник — текст,
+    который реально уйдёт ревьюеру (после blob-fallback). Файл манифеста без
+    секции не ревьюится вообще, поэтому approve при непустом результате
+    запрещён (fail-closed). Имена сопоставляются literal: ``_section_path``
+    уже приводит ``+++ b/<path>``/rename к пути files API.
+    """
+    present = {path for path, _segment in split_diff_files(diff)}
+    if not present or present == {"<diff>"}:
+        # Не git-формат (нет ни одной ``diff --git`` секции): сопоставить
+        # имена манифеста с текстом нельзя. GitHub PR diff всегда git-
+        # формата, поэтому legacy-текст без заголовков не превращаем в
+        # ложный reject.
+        return []
+    return [str(name) for name in manifest if str(name) not in present]
 
 
 def group_diff_chunks(
@@ -3081,10 +3146,16 @@ def review_pull(
                         "diff truncated: files API returned no patch "
                         "(binary/too large) for: " + ", ".join(unresolved)
                     )
-            # info-секция modified-файла (incomplete) покрытием не
-            # считается: approve при ней запрещён (fail-closed), даже если
-            # модель его выдала.
-            content_complete = not blob_fallback_incomplete
+            # Манифест против источника: файл files API без секции в
+            # diff'е не ревьюится вообще. info-секция modified-файла
+            # (incomplete) покрытием не считается. Оба случая запрещают
+            # approve (fail-closed), даже если модель его выдала.
+            outside_source = manifest_files_outside_source(file_names, raw_diff)
+            if outside_source:
+                result["manifest_files_outside_source"] = outside_source
+            content_complete = (
+                not blob_fallback_incomplete and not outside_source
+            )
             result["content_complete"] = content_complete
             return prepared, truncated
 
@@ -3506,7 +3577,14 @@ def review_pull(
                             # файла или файл манифеста вне источника не
                             # покрыты ревью. Removed-кейс (полный base
                             # контент) content_complete не ломает.
-                            blocked = sorted(blob_fallback_incomplete)
+                            blocked = sorted(
+                                set(blob_fallback_incomplete)
+                                | set(
+                                    result.get(
+                                        "manifest_files_outside_source"
+                                    ) or []
+                                )
+                            )
                             result["verdict"] = "reject"
                             result["conclusion"] = "failure"
                             result["reasons"] = [

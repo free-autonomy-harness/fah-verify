@@ -3924,6 +3924,84 @@ class FinalizeCoverageVerdictTest(unittest.TestCase):
                 )
 
 
+class ManifestFilesOutsideSourceTest(unittest.TestCase):
+    """manifest_files_outside_source: файл манифеста без секции в diff'е."""
+
+    def _diff(self, *paths: str) -> str:
+        return "".join(make_diff_section(path, 400) for path in paths)
+
+    def test_all_manifest_files_present(self) -> None:
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(
+                ["a.py", "b.py"], self._diff("a.py", "b.py")
+            ),
+            [],
+        )
+
+    def test_missing_manifest_file_is_named(self) -> None:
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(
+                ["a.py", "b.py"], self._diff("a.py")
+            ),
+            ["b.py"],
+        )
+
+    def test_non_git_legacy_text_is_not_a_false_reject(self) -> None:
+        # GitHub PR diff всегда git-формата; legacy-текст без заголовков
+        # нельзя сопоставить с манифестом — не отвергаем наугад.
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(
+                ["a.py"], "--- a/a.py\n+++ b/a.py\n@@\n+x\n"
+            ),
+            [],
+        )
+
+    def test_rename_section_matches_new_manifest_name(self) -> None:
+        section = (
+            "diff --git a/old.py b/new.py\n"
+            "rename from old.py\n"
+            "rename to new.py\n"
+        )
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(["new.py"], section), []
+        )
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(["old.py"], section),
+            ["old.py"],
+        )
+
+    def test_removed_section_matches_header_path(self) -> None:
+        section = (
+            "diff --git a/docs/gone.md b/docs/gone.md\n"
+            "deleted file mode 100644\n"
+            "--- a/docs/gone.md\n"
+            "+++ /dev/null\n"
+        )
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(
+                ["docs/gone.md"], section
+            ),
+            [],
+        )
+
+    def test_quoted_non_ascii_section_matches_manifest(self) -> None:
+        # git (core.quotePath=true) квотирует не-ASCII пути octal-escape'ами:
+        # без раскрытия манифест-проверка ложно блокировала бы approve.
+        name = "docs/файл.md"
+        escaped = "".join(
+            f"\\{byte:03o}" for byte in name.encode("utf-8")
+        )
+        section = (
+            f'diff --git "a/{escaped}" "b/{escaped}"\n'
+            f"--- a/{name}\n"
+            f'+++ "b/{escaped}"\n'
+            "@@ -1 +1 @@\n-x\n+y\n"
+        )
+        self.assertEqual(
+            meta_review.manifest_files_outside_source([name], section), []
+        )
+
+
 class DiffChunkingFlowTest(unittest.TestCase):
     """review_pull: чанкинг, агрегация, бюджет и один check-run."""
 
@@ -5417,6 +5495,51 @@ class BlobFallbackFlowTest(unittest.TestCase):
         self.assertEqual(result["conclusion"], "failure")
         self.assertIs(result["content_complete"], False)
         self.assertIn("content incomplete", result["reasons"][0])
+
+    def test_manifest_file_outside_source_blocks_approve(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py", "docs/ghost.md"],
+            diff=make_diff_section("publish/a.py", 10_000),
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertEqual(result["verdict"], "reject")
+        self.assertIs(result["content_complete"], False)
+        self.assertEqual(
+            result["manifest_files_outside_source"], ["docs/ghost.md"]
+        )
+        self.assertIn("content incomplete", result["reasons"][0])
+
+    def test_chunk_manifest_file_outside_source_blocks_approve(self) -> None:
+        # Чанк-путь: манифест обещает файл, которого нет в источнике, а все
+        # чанки approve — approve всё равно запрещён (не голый aggregate).
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=[f"publish/f{i}.py" for i in range(3)] + ["docs/ghost.md"],
+            diff="".join(
+                make_diff_section(f"publish/f{i}.py", 25_000) for i in range(3)
+            ),
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertGreater(len(prompts), 1)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("approve blocked", " ".join(result["reasons"]))
+        self.assertIn("docs/ghost.md", " ".join(result["reasons"]))
 
 if __name__ == "__main__":
     unittest.main()
