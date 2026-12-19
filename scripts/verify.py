@@ -1,13 +1,35 @@
 #!/usr/bin/env python3
-"""Внешняя проверка патча: независима от core, ставит status external/verify."""
+"""Внешняя проверка патча: независима от core, ставит status external/verify.
+
+Три фазы (hardening H2/H3) — код target'а никогда не исполняется в одном
+процессе или job'е с ``TARGET_TOKEN``:
+
+1. ``prepare`` (доверенный job, есть ``TARGET_TOKEN``): клонирует target на
+   base SHA, применяет патч агента в отдельный workdir и пишет
+   ``metadata.json``. Код target'а здесь только раскладывается по файлам,
+   но не исполняется.
+2. ``run-checks`` (job без секретов): читает metadata и workdir, гоняет
+   проверки. Head SHA и токен сюда не передаются: head SHA живёт в
+   metadata-файле, а не в argv/env процесса, который запускает проверки.
+3. ``post-status`` (доверенный job, есть ``TARGET_TOKEN``): читает report
+   (или fallback-координаты) и ставит ``external/verify``.
+
+Одношаговый режим удалён: workflow не должен иметь процесс, который
+одновременно исполняет недоверенные проверки и держит токен.
+"""
 from __future__ import annotations
 
 import argparse
 import base64
 import json
 import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -27,15 +49,42 @@ from scripts.profiles import (  # noqa: E402
     static_live_check,
 )
 
+METADATA_FILE = "metadata.json"
+REPORT_FILE = "verify-report.json"
+WORK_DIR = "work"
+STATUS_CONTEXT = "external/verify"
+METADATA_VERSION = 1
 
-def run(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+_EXACT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_REPO_FULL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_OUTPUT_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+
+DEFAULT_CHECK_TIMEOUT = 600
+DEFAULT_BUDGET_SECONDS = 0  # 0 = без общего deadline (только per-check timeout)
+DEFAULT_BUDGET_RESERVE_SECONDS = 0
+MAX_DETAIL_CHARS = 1000
+
+
+def run(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
+        env=env,
         text=True,
         capture_output=True,
-        check=check,
     )
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({proc.returncode}): {' '.join(cmd[:3])} ...: "
+            f"{(proc.stderr or proc.stdout or '')[-MAX_DETAIL_CHARS:]}"
+        )
+    return proc
 
 
 def load_checks(path: Path, target: str) -> list[dict[str, Any]]:
@@ -89,14 +138,398 @@ def load_mode(path: Path, target: str) -> str:
     return str(value).strip()
 
 
-def git_with_token(repo: Path, token: str, *args: str) -> subprocess.CompletedProcess[str]:
+# --------------------------------------------------------------- coordinates
+def normalize_target_repo(raw: str, *, default_owner: str = "") -> str:
+    """``owner/name`` из полного или bare-имени; иначе fail-closed.
+
+    Bare-имя (``target-name``) нормализуется владельцем текущего репозитория
+    (``--target-owner`` или ``GITHUB_REPOSITORY_OWNER``). Без известного
+    владельца bare-имя отклоняется, а не угадывается.
+    """
+    original = str(raw or "")
+    text = original.strip()
+    if not text or text != original or "\n" in text or "\r" in text:
+        raise RuntimeError(f"invalid target_repo {raw!r}")
+    if "/" not in text:
+        owner = str(
+            default_owner or os.environ.get("GITHUB_REPOSITORY_OWNER", "")
+        ).strip()
+        if not owner:
+            raise RuntimeError(
+                f"cannot normalize bare target_repo {text!r}: repository owner is unknown"
+            )
+        text = f"{owner}/{text}"
+    if not _REPO_FULL_NAME_RE.fullmatch(text):
+        raise RuntimeError(f"target_repo must be owner/name, got {raw!r}")
+    owner, name = text.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise RuntimeError(f"invalid target_repo {raw!r}")
+    if len(owner) > 39 or len(name) > 100:
+        raise RuntimeError(f"target_repo is too long: {raw!r}")
+    return text
+
+
+def git_auth_args(token: str) -> list[str]:
     auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    cmd = ["git", "-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}", "-C", str(repo), *args]
-    return subprocess.run(cmd, text=True, capture_output=True)
+    return [
+        "-c",
+        f"http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}",
+    ]
 
 
-def set_status(token: str, repo: str, sha: str, state: str, description: str, url: str | None) -> None:
-    payload = {"state": state, "context": "external/verify", "description": description}
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+# -------------------------------------------------------------------- prepare
+def _write_json_private(path: Path, payload: dict[str, Any]) -> None:
+    """JSON-файл с правами 0600 (координаты не читаются чужими процессами)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.chmod(path, 0o600)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        # Каталог вместо файла (подмена отчёта) и прочие IO-ошибки: это
+        # отсутствие валидного отчёта, а не падение всего шага.
+        raise RuntimeError(f"cannot read {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid JSON in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{path} must contain a JSON object")
+    return data
+
+
+def prepare_target(
+    *,
+    artifact_dir: Path,
+    target: str,
+    target_repo: str,
+    prepared_dir: Path,
+    head_sha: str,
+    token: str,
+    skip_patch: bool = False,
+    profile: str = "",
+    mode: str = "",
+    live_url: str = "",
+    target_owner: str = "",
+) -> dict[str, Any]:
+    """Фаза 1: checkout target на base SHA + патч. Код target'а не исполняется."""
+    if not token:
+        raise RuntimeError("TARGET_TOKEN is required for prepare")
+    repo = normalize_target_repo(target_repo, default_owner=target_owner)
+    if not _EXACT_SHA_RE.fullmatch(str(head_sha or "")):
+        raise RuntimeError(
+            f"head_sha must be an exact 40-character lowercase SHA, got {head_sha!r}"
+        )
+    if not str(target or "").strip():
+        raise RuntimeError("target is required")
+
+    artifact = Path(artifact_dir).resolve()
+    prepared = Path(prepared_dir).resolve()
+    if prepared.exists():
+        shutil.rmtree(prepared)
+    prepared.mkdir(parents=True)
+
+    base_sha = head_sha
+    patch = artifact / "patch.diff"
+    if not skip_patch:
+        meta = _read_json(artifact / "meta.json")
+        if not meta.get("base_sha"):
+            raise RuntimeError("meta.json has no base_sha")
+        base_sha = str(meta["base_sha"])
+        if not _EXACT_SHA_RE.fullmatch(base_sha):
+            raise RuntimeError(f"meta.json base_sha is not an exact SHA: {base_sha!r}")
+        if not patch.is_file() or patch.stat().st_size == 0:
+            raise RuntimeError("patch.diff is missing or empty")
+
+    # mkdtemp: предсказуемый путь в общем RUNNER_TEMP был бы symlink/collision
+    # вектором (L8). Права каталога проверяются ниже.
+    work = Path(tempfile.mkdtemp(prefix="fah-verify-target-", dir=prepared))
+    env = _git_env()
+    run(["git", "init", "-q", str(work)], env=env)
+    run(
+        ["git", "-C", str(work), "remote", "add", "origin",
+         f"https://github.com/{repo}.git"],
+        env=env,
+    )
+
+    # Shallow init+fetch вместо полного clone (L9): тянем только base SHA.
+    auth = git_auth_args(token)
+    fetched = run(
+        ["git", *auth, "-C", str(work), "fetch", "--depth=1", "origin", base_sha],
+        env=env,
+        check=False,
+    )
+    if fetched.returncode == 0:
+        checkout = run(
+            ["git", "-C", str(work), "checkout", "--detach", "FETCH_HEAD"],
+            env=env,
+            check=False,
+        )
+    else:
+        # Старый base может быть недостижим для shallow-запроса: честный
+        # fallback на полный fetch, затем checkout точного SHA.
+        full = run(
+            ["git", *auth, "-C", str(work), "fetch", "origin"],
+            env=env,
+            check=False,
+        )
+        checkout = run(
+            ["git", "-C", str(work), "checkout", "--detach", base_sha],
+            env=env,
+            check=False,
+        )
+        if full.returncode != 0 or checkout.returncode != 0:
+            raise RuntimeError(
+                "cannot checkout target base SHA "
+                f"{base_sha}: {(fetched.stderr or fetched.stdout or '')[-MAX_DETAIL_CHARS:]}"
+            )
+    if checkout.returncode != 0:
+        raise RuntimeError(
+            f"cannot checkout target base SHA {base_sha}: "
+            f"{(checkout.stderr or checkout.stdout or '')[-MAX_DETAIL_CHARS:]}"
+        )
+
+    if not skip_patch:
+        base_tree = run(
+            ["git", "-C", str(work), "rev-parse", "HEAD^{tree}"], env=env
+        ).stdout.strip()
+        applied = run(
+            ["git", *auth, "-C", str(work), "apply", "--index", "--binary",
+             "--exclude=harness-state.json", str(patch)],
+            env=env,
+            check=False,
+        )
+        if applied.returncode != 0:
+            raise RuntimeError(
+                f"patch does not apply: {(applied.stderr or applied.stdout or '')[-MAX_DETAIL_CHARS * 2:]}"
+            )
+        # Патч мог примениться «успешно», не изменив ни одного байта индекса
+        # (например, только исключённый harness-state.json). Это не проверка:
+        # (L12) fail-closed, а не зелёный статус на пустом изменении.
+        index_tree = run(["git", "-C", str(work), "write-tree"], env=env).stdout.strip()
+        if not index_tree or index_tree == base_tree:
+            raise RuntimeError(
+                "patch applied but changed nothing: index tree equals base tree"
+            )
+
+    metadata = {
+        "version": METADATA_VERSION,
+        "target": str(target),
+        "target_repo": repo,
+        "head_sha": head_sha,
+        "base_sha": base_sha,
+        "run_mode": "ref" if skip_patch else "patch",
+        "skip_patch": bool(skip_patch),
+        "profile": str(profile or ""),
+        "mode": str(mode or ""),
+        "live_url": str(live_url or ""),
+        "work_dir": work.name,
+    }
+    _write_json_private(prepared / METADATA_FILE, metadata)
+    return metadata
+
+
+# ---------------------------------------------------------------- run-checks
+def _budget_seconds(explicit: int | None) -> int:
+    if explicit is not None:
+        return max(0, int(explicit))
+    raw = os.environ.get("VERIFY_BUDGET_SECONDS", "")
+    if not raw.strip():
+        return DEFAULT_BUDGET_SECONDS
+    if not re.fullmatch(r"[0-9]+", raw.strip()):
+        raise RuntimeError(f"invalid VERIFY_BUDGET_SECONDS {raw!r}: expected integer")
+    return int(raw.strip())
+
+
+def run_check(
+    command: str,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int,
+) -> tuple[bool, str]:
+    """Запустить проверку в отдельной process group и убить её целиком.
+
+    ``subprocess.run(timeout=)`` убивает только bash, оставляя npm/node/
+    playwright-потомков жить (M6). Отдельная сессия + killpg гарантирует, что
+    по таймауту умирает вся группа.
+    """
+    proc = subprocess.Popen(
+        ["bash", "-lc", command],
+        cwd=str(cwd),
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=max(1, int(timeout)))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        return False, f"timeout after {timeout}s (process group killed)"
+    if proc.returncode == 0:
+        return True, ""
+    detail = (stderr or stdout or "").strip()
+    return False, detail[-MAX_DETAIL_CHARS:]
+
+
+def _check_env(target: str) -> dict[str, str]:
+    """Минимальное окружение проверок: без токенов, head SHA и output-файлов."""
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "CI": "1",
+        "HARNESS_TARGET": target,
+        "RUNNER_TEMP": os.environ.get("RUNNER_TEMP", "/tmp"),
+    }
+
+
+def run_target_checks(
+    *,
+    prepared_dir: Path,
+    checks_path: Path,
+    report_path: Path | None = None,
+    budget_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Фаза 2: проверки без токена. Head SHA читается из metadata-файла."""
+    prepared = Path(prepared_dir).resolve()
+    metadata = _read_json(prepared / METADATA_FILE)
+    if not metadata:
+        raise RuntimeError(f"{METADATA_FILE} is missing from prepared checkout")
+    head_sha = str(metadata.get("head_sha") or "")
+    target = str(metadata.get("target") or "")
+    target_repo = str(metadata.get("target_repo") or "")
+    if not _EXACT_SHA_RE.fullmatch(head_sha):
+        raise RuntimeError("metadata has no exact head_sha")
+    if not target or not target_repo:
+        raise RuntimeError("metadata has no target/target_repo")
+    work = prepared / str(metadata.get("work_dir") or WORK_DIR)
+    if not work.is_dir():
+        raise RuntimeError(f"prepared workdir is missing: {work}")
+
+    checks_path = Path(checks_path)
+    checks = load_checks(checks_path, target)
+    declared_mode = str(metadata.get("mode") or "") or load_mode(checks_path, target)
+    declared_profile = str(metadata.get("profile") or "") or load_profile(
+        checks_path, target
+    )
+    mode = resolve_mode(declared_mode, declared_profile, work)
+    explicit = bool(declared_mode or declared_profile)
+    checks.extend(mode_checks(work, target_repo, mode, strict=explicit))
+
+    live_url = str(metadata.get("live_url") or "")
+    if live_url:
+        if not metadata.get("skip_patch"):
+            raise RuntimeError("--live-url requires --skip-patch")
+        if mode == SITE:
+            checks.append(static_live_check(live_url))
+        elif mode == APP:
+            checks.append(live_browser_check(work, target_repo, live_url))
+        else:
+            raise RuntimeError(f"--live-url is not supported for mode {mode!r}")
+    if not checks:
+        raise RuntimeError(f"no verification checks discovered for {target_repo}")
+
+    budget = _budget_seconds(budget_seconds)
+    reserve = DEFAULT_BUDGET_RESERVE_SECONDS
+    deadline = time.monotonic() + budget if budget > 0 else None
+    env = _check_env(target)
+    results: list[dict[str, Any]] = []
+    for check in checks:
+        name = str(check["name"])
+        timeout = int(check.get("timeout_seconds") or DEFAULT_CHECK_TIMEOUT)
+        if deadline is not None:
+            remaining = int(deadline - time.monotonic() - reserve)
+            if remaining <= 0:
+                # Общий deadline: не начинаем новые проверки, фиксируем отказ.
+                results.append(
+                    {
+                        "name": "verify-deadline",
+                        "ok": False,
+                        "error": f"verification deadline exceeded ({budget}s)",
+                    }
+                )
+                break
+            timeout = min(timeout, remaining)
+        passed, detail = run_check(
+            str(check["run"]), cwd=work, env=env, timeout=timeout
+        )
+        results.append(
+            {"name": name, "ok": passed, "error": None if passed else detail}
+        )
+
+    ok = bool(results) and all(item["ok"] for item in results)
+    report = {
+        "ok": ok,
+        "target": target,
+        "target_repo": target_repo,
+        "base_sha": str(metadata.get("base_sha") or ""),
+        "head_sha": head_sha,
+        "run_mode": str(metadata.get("run_mode") or ""),
+        "mode": mode,
+        "profile": MODE_TO_PROFILE.get(mode, ""),
+        "budget_seconds": budget,
+        "checks": results,
+    }
+    destination = Path(report_path) if report_path else prepared / REPORT_FILE
+    _write_json_private(destination, report)
+    return report
+
+
+# ---------------------------------------------------------------- post-status
+def _write_output(name: str, value: str) -> None:
+    """Безопасная запись $GITHUB_OUTPUT (без переводов строк)."""
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if not output_path:
+        return
+    text = str(value)
+    if not _OUTPUT_NAME_RE.fullmatch(name) or "\n" in text or "\r" in text:
+        print(
+            f"verify: refusing unsafe GITHUB_OUTPUT {name}={text!r}",
+            file=sys.stderr,
+        )
+        return
+    try:
+        with open(output_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{name}={text}\n")
+    except OSError as exc:
+        print(f"verify: cannot write GITHUB_OUTPUT: {exc}", file=sys.stderr)
+
+
+def set_status(
+    token: str,
+    repo: str,
+    sha: str,
+    state: str,
+    description: str,
+    url: str | None,
+) -> None:
+    payload: dict[str, str] = {
+        "state": state,
+        "context": STATUS_CONTEXT,
+        "description": description[:140],
+    }
     if url:
         payload["target_url"] = url
     req = urllib.request.Request(
@@ -115,228 +548,268 @@ def set_status(token: str, repo: str, sha: str, state: str, description: str, ur
         with urllib.request.urlopen(req, timeout=30) as resp:
             resp.read()
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"cannot set status: {exc.code} {exc.read()[:300]!r}") from exc
+        raise RuntimeError(
+            f"cannot set status: {exc.code} {exc.read()[:300]!r}"
+        ) from exc
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+def _read_sha_file(path: Path | None) -> str:
+    if not path:
+        return ""
+    try:
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+    if text and not _EXACT_SHA_RE.fullmatch(text):
+        raise RuntimeError(f"head SHA file {path} does not contain an exact SHA")
+    return text
+
+
+def post_verify_status(
+    *,
+    report_path: Path | None,
+    token: str,
+    fallback_head_sha: str = "",
+    fallback_target_repo: str = "",
+    run_url: str = "",
+    default_owner: str = "",
+    checks_result: str = "",
+) -> bool:
+    """Фаза 3: поставить external/verify.
+
+    ``verify-report.json`` создан в НЕДОВЕРЕННОМ checks job (там исполняется
+    код target'а), поэтому success разрешён только при совпадении трёх
+    независимых условий:
+
+    - ``checks_result == "success"`` — результат job'а от GitHub, а не
+      содержимое файла (упавший job не может стать success подделкой отчёта);
+    - ``report.head_sha`` равен head SHA события (файл, не argv);
+    - ``report.target_repo`` равен координатам job'а.
+
+    Отсутствие/битый/несовпадающий отчёт, любой чужой SHA или репозиторий —
+    только failure (fail-closed).
+    """
+    if not token:
+        raise RuntimeError("TARGET_TOKEN is required for post-status")
+    report: dict[str, Any] = {}
+    if report_path:
+        try:
+            report = _read_json(Path(report_path))
+        except RuntimeError as exc:
+            # Битый/подменённый report не должен лишать PR статуса: failure.
+            print(f"verify: cannot read report: {exc}", file=sys.stderr)
+            report = {}
+
+    expected_head = str(fallback_head_sha or "")
+    expected_repo = (
+        normalize_target_repo(fallback_target_repo, default_owner=default_owner)
+        if str(fallback_target_repo or "").strip()
+        else ""
+    )
+    report_head = str(report.get("head_sha") or "")
+    report_repo = str(report.get("target_repo") or "")
+
+    # Для публикации failure координаты события приоритетнее отчёта; success
+    # ниже потребует их точного совпадения.
+    head_sha = expected_head or report_head
+    if not _EXACT_SHA_RE.fullmatch(head_sha):
+        raise RuntimeError(
+            "cannot set status: no exact head SHA (report and fallback are empty)"
+        )
+    repo = expected_repo or normalize_target_repo(
+        report_repo, default_owner=default_owner
+    )
+
+    ok = bool(report) and bool(report.get("ok"))
+    problem = ""
+    if ok:
+        if checks_result != "success":
+            problem = f"checks job result is {checks_result or 'unknown'}"
+        elif not expected_head:
+            problem = "event head SHA is unknown"
+        elif report_head != expected_head:
+            problem = "report head SHA does not match the event"
+        elif not expected_repo:
+            problem = "event target repo is unknown"
+        elif report_repo != expected_repo:
+            problem = "report target repo does not match the event"
+        if problem:
+            ok = False
+
+    if ok:
+        description = "external verify passed"
+    elif report:
+        failed = [
+            str(item.get("name") or "?")
+            for item in (report.get("checks") or [])
+            if not item.get("ok")
+        ]
+        detail = problem or ", ".join(failed) or "checks failed"
+        description = f"external verify failed: {detail}"
+    else:
+        description = "external verify did not run"
+    set_status(
+        token,
+        repo,
+        head_sha,
+        "success" if ok else "failure",
+        description[:140],
+        run_url or None,
+    )
+    _write_output("status_posted", "true")
+    # Вердикт для агрегирующего job'а `verify` (required check): только
+    # success внешнего статуса даёт зелёный обязательный check.
+    _write_output("verify_ok", "true" if ok else "false")
+    return True
+
+
+# ----------------------------------------------------------------------- CLI
+def _add_prepare_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    parser = sub.add_parser(
+        "prepare",
+        help="checkout target на base SHA и применить патч (нужен TARGET_TOKEN)",
+        description=(
+            "Клонирует target на base SHA из meta.json, применяет patch.diff и "
+            "пишет metadata.json. Код target'а не исполняется. head SHA "
+            "принимается --head-sha (или env HEAD_SHA) и попадает только в "
+            "metadata.json, а не в окружение проверок."
+        ),
+    )
     parser.add_argument("--artifact-dir", required=True)
-    parser.add_argument("--checks", default=str(ROOT / "checks.yml"))
     parser.add_argument("--target", required=True)
     parser.add_argument("--target-repo", required=True)
-    parser.add_argument("--head-sha", required=True)
-    parser.add_argument("--token", default=os.environ.get("TARGET_TOKEN", ""))
-    parser.add_argument("--run-url", default="")
+    parser.add_argument("--prepared-dir", required=True)
+    parser.add_argument("--skip-patch", action="store_true")
+    parser.add_argument(
+        "--head-sha",
+        default="",
+        help=(
+            "head SHA события; если не задан, читается из env HEAD_SHA. "
+            "Пишется только в metadata.json (0600), не в окружение проверок"
+        ),
+    )
     parser.add_argument(
         "--profile",
         default="",
         help=(
             "исторический профиль target'а: static-site или node-app "
-            "(алиас режима; перекрывает checks.yml и auto-detect)"
+            "(алиас режима: static-site=site, node-app/node-vite=app); "
+            "неизвестное имя — fail-closed"
         ),
     )
     parser.add_argument(
         "--mode",
         default="",
-        help=(
-            "явный режим target'а: site, app, python или bot "
-            "(приоритетнее --profile/checks.yml/auto-detect)"
+        help="явный режим target'а: site, app, python или bot (приоритетнее профиля)",
+    )
+    parser.add_argument("--live-url", default="")
+    parser.add_argument("--target-owner", default="")
+
+
+def _add_checks_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    parser = sub.add_parser(
+        "run-checks",
+        help="прогнать проверки по подготовленному checkout (без токена)",
+        description=(
+            "Читает metadata.json из prepared checkout и исполняет проверки. "
+            "Ни TARGET_TOKEN, ни head SHA не принимаются: координаты уже в файле."
         ),
     )
-    parser.add_argument("--live-url", default="", help="дополнительный trusted browser smoke после deployment")
-    parser.add_argument(
-        "--skip-patch",
-        action="store_true",
-        help="проверить уже запушенный head без применения патча (реверты, verify-ref)",
+    parser.add_argument("--prepared-dir", required=True)
+    parser.add_argument("--checks", default=str(ROOT / "checks.yml"))
+    parser.add_argument("--report", default="")
+    parser.add_argument("--budget-seconds", type=int, default=None)
+
+
+def _add_status_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    parser = sub.add_parser(
+        "post-status",
+        help="поставить external/verify по report (нужен TARGET_TOKEN)",
+        description=(
+            "Публикует commit status external/verify. Head SHA берётся из "
+            "report или из файла --fallback-head-sha-file (не argv)."
+        ),
     )
+    parser.add_argument("--report", default="")
+    parser.add_argument("--fallback-head-sha-file", default="")
+    parser.add_argument(
+        "--head-sha",
+        default="",
+        help=(
+            "head SHA вместо файла (только для доверенных bootstrap-путей); "
+            "файл --fallback-head-sha-file имеет приоритет"
+        ),
+    )
+    parser.add_argument("--fallback-target-repo", default="")
+    parser.add_argument("--run-url", default="")
+    parser.add_argument("--target-owner", default="")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    _add_prepare_parser(sub)
+    _add_checks_parser(sub)
+    _add_status_parser(sub)
     args = parser.parse_args(argv)
 
-    ok = False
-    error = ""
-    results: list[dict[str, Any]] = []
-    mode = ""
-    # Report needs a base sha even when meta.json parsing fails early.
-    base_sha = args.head_sha
-
-    # Everything that can fail (token/args/checks/artifact) must be inside the
-    # try so the finally block still posts external/verify= failure. Otherwise
-    # core/publish hangs 600s waiting for a status that never arrives.
     try:
-        if not args.token:
-            raise RuntimeError("TARGET_TOKEN is required")
-
-        checks = load_checks(Path(args.checks), args.target)
-        artifact = Path(args.artifact_dir).resolve()
-        patch = artifact / "patch.diff"
-
-        if args.skip_patch:
-            # Verify-ref: проверяем уже запушенный коммит (например, revert PR).
-            base_sha = args.head_sha
-        else:
-            meta_path = artifact / "meta.json"
-            if not meta_path.exists():
-                raise RuntimeError("meta.json is missing from artifact")
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(f"invalid meta.json: {exc}") from exc
-            if not isinstance(meta, dict) or not meta.get("base_sha"):
-                raise RuntimeError("meta.json has no base_sha")
-            if not patch.exists() or patch.stat().st_size == 0:
-                raise RuntimeError("patch.diff is missing or empty")
-            base_sha = str(meta["base_sha"])
-
-        # Проверки не должны видеть токены раннера: env только самый минимум.
-        check_env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": os.environ.get("HOME", "/tmp"),
-            "LANG": os.environ.get("LANG", "C.UTF-8"),
-            "CI": "1",
-            "HARNESS_TARGET": args.target,
-            "RUNNER_TEMP": os.environ.get("RUNNER_TEMP", "/tmp"),
-        }
-
-        work = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "fah-verify-target"
-        import shutil
-
-        if work.exists():
-            shutil.rmtree(work)
-        work.mkdir(parents=True)
-        auth = base64.b64encode(f"x-access-token:{args.token}".encode()).decode()
-        clone_cmd = [
-            "git", "-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}",
-            "clone", "--no-checkout", f"https://github.com/{args.target_repo}.git", str(work),
-        ]
-        clone = run(clone_cmd, check=False)
-        if clone.returncode != 0:
-            raise RuntimeError(f"clone failed: {clone.stderr[-1000:]}")
-
-        for step in (
-            ["fetch", "--depth=1", "origin", base_sha],
-            ["checkout", "--detach", "FETCH_HEAD"],
-        ):
-            proc = git_with_token(work, args.token, *step)
-            if proc.returncode != 0:
-                raise RuntimeError(f"git {' '.join(step)} failed: {proc.stderr[-1000:]}")
-
-        if not args.skip_patch:
-            applied = git_with_token(
-                work, args.token, "apply", "--index", "--binary",
-                "--exclude=harness-state.json", str(patch),
+        if args.command == "prepare":
+            env_head = os.environ.get("HEAD_SHA", "")
+            if args.head_sha and env_head and args.head_sha != env_head:
+                raise RuntimeError(
+                    "--head-sha does not match HEAD_SHA from the environment"
+                )
+            metadata = prepare_target(
+                artifact_dir=Path(args.artifact_dir),
+                target=args.target,
+                target_repo=args.target_repo,
+                prepared_dir=Path(args.prepared_dir),
+                head_sha=args.head_sha or env_head,
+                token=os.environ.get("TARGET_TOKEN", ""),
+                skip_patch=bool(args.skip_patch),
+                profile=args.profile,
+                mode=args.mode,
+                live_url=args.live_url,
+                target_owner=args.target_owner,
             )
-            if applied.returncode != 0:
-                raise RuntimeError(f"patch does not apply: {applied.stderr[-2000:]}")
-
-        # Режим target'а: явный --mode > `modes:` в checks.yml > --profile >
-        # `profiles:` в checks.yml (алиасы) > auto-detect по checkout'у.
-        # Неизвестное имя — ошибка (fail-closed).
-        declared_mode = args.mode.strip() or load_mode(Path(args.checks), args.target)
-        declared_profile = args.profile.strip() or load_profile(Path(args.checks), args.target)
-        mode = resolve_mode(declared_mode, declared_profile, work)
-        explicit = bool(declared_mode or declared_profile)
-        checks.extend(
-            mode_checks(work, args.target_repo, mode, strict=explicit)
+            print(json.dumps(metadata, ensure_ascii=False))
+            return 0
+        if args.command == "run-checks":
+            report = run_target_checks(
+                prepared_dir=Path(args.prepared_dir),
+                checks_path=Path(args.checks),
+                report_path=Path(args.report) if args.report else None,
+                budget_seconds=args.budget_seconds,
+            )
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0 if report["ok"] else 1
+        fallback_head_sha = _read_sha_file(
+            Path(args.fallback_head_sha_file) if args.fallback_head_sha_file else None
         )
-        if args.live_url:
-            if not args.skip_patch:
-                raise RuntimeError("--live-url requires --skip-patch")
-            # Deployment проверяется только после полного build/install, чтобы
-            # browser использовал pinned target Playwright, а не глобальный пакет.
-            # У статического сайта node-зависимостей нет: проверяем опубликованную
-            # страницу по HTTP, без браузера.
-            if mode == SITE:
-                checks.append(static_live_check(args.live_url))
-            elif mode == APP:
-                checks.append(live_browser_check(work, args.target_repo, args.live_url))
-            else:
-                raise RuntimeError(f"--live-url is not supported for mode {mode!r}")
-        if not checks:
-            raise RuntimeError(f"no verification checks discovered for {args.target_repo}")
-
-        for check in checks:
-            name = str(check["name"])
-            command = str(check["run"])
-            timeout = int(check.get("timeout_seconds") or 600)
-            try:
-                proc = subprocess.run(
-                    ["bash", "-lc", command],
-                    cwd=str(work),
-                    env=check_env,
-                    text=True,
-                    capture_output=True,
-                    timeout=timeout,
+        if not fallback_head_sha and args.head_sha:
+            if not _EXACT_SHA_RE.fullmatch(args.head_sha):
+                raise RuntimeError(
+                    f"--head-sha must be an exact 40-character lowercase SHA, got {args.head_sha!r}"
                 )
-                passed = proc.returncode == 0
-                detail = (proc.stderr or proc.stdout or "")[-1000:]
-            except subprocess.TimeoutExpired:
-                passed, detail = False, f"timeout after {timeout}s"
-            results.append({"name": name, "ok": passed, "error": None if passed else detail})
-
-        ok = all(item["ok"] for item in results)
+            fallback_head_sha = args.head_sha
+        post_verify_status(
+            report_path=Path(args.report) if args.report else None,
+            token=os.environ.get("TARGET_TOKEN", ""),
+            fallback_head_sha=fallback_head_sha,
+            fallback_target_repo=args.fallback_target_repo,
+            run_url=args.run_url,
+            default_owner=args.target_owner,
+            # Результат checks job от GitHub: доверенный гейт success.
+            checks_result=os.environ.get("CHECKS_RESULT", ""),
+        )
+        return 0
     except Exception as exc:  # noqa: BLE001
-        error = f"{type(exc).__name__}: {exc}"
-        results.append({"name": "external-verify", "ok": False, "error": error})
-    finally:
-        # Статус выставляется первым делом: даже если печать отчёта или
-        # summary упадёт, publish должен получить external/verify.
-        description = "external verify passed" if ok else f"external verify failed: {error or 'checks failed'}"[:140]
-        status_posted = False
-        try:
-            if not args.token:
-                print("cannot set status: TARGET_TOKEN is missing", file=sys.stderr)
-            else:
-                set_status(
-                    args.token,
-                    args.target_repo,
-                    args.head_sha,
-                    "success" if ok else "failure",
-                    description,
-                    args.run_url or None,
-                )
-                status_posted = True
-        except Exception as exc:  # noqa: BLE001
-            print(f"cannot set status: {exc}", file=sys.stderr)
-
-        # Workflow fallback uses this marker to avoid posting a duplicate status.
-        output_path = os.environ.get("GITHUB_OUTPUT")
-        if status_posted and output_path:
-            try:
-                with open(output_path, "a", encoding="utf-8") as fh:
-                    fh.write("status_posted=true\n")
-            except OSError as exc:
-                print(f"cannot write step output: {exc}", file=sys.stderr)
-
-        report = {
-            "ok": ok,
-            "target": args.target,
-            "profile": MODE_TO_PROFILE.get(mode, ""),
-            "mode": mode,
-            "base_sha": base_sha,
-            "head_sha": args.head_sha,
-            "run_mode": "ref" if args.skip_patch else "patch",
-            "checks": results,
-        }
-        print(json.dumps(report, indent=2, ensure_ascii=False))
-        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-        if summary_path:
-            lines = [
-                "## external / verify",
-                f"- result: {'PASS' if ok else 'FAIL'}",
-                f"- run: {report['run_mode']}",
-                f"- mode: {report['mode'] or '—'}",
-                f"- profile: {report['profile'] or '—'}",
-                f"- base: `{base_sha[:12]}`",
-                f"- head: `{args.head_sha[:12]}`",
-            ]
-            for item in results:
-                lines.append(f"- {item['name']}: {'ok' if item['ok'] else 'fail'}")
-            try:
-                with open(summary_path, "a", encoding="utf-8") as fh:
-                    fh.write("\n".join(lines) + "\n")
-            except OSError as exc:
-                print(f"cannot write step summary: {exc}", file=sys.stderr)
-
-    return 0 if ok else 1
+        print(f"verify: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
