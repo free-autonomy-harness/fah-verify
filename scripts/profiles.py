@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.node_vite import discover_checks, live_browser_check, package_metadata
-from scripts.static_site import entry_pages
+from scripts.static_site import html_pages
 
 STATIC_SITE = "static-site"
 NODE_APP = "node-app"
@@ -125,7 +125,7 @@ def normalize_profile(name: str) -> str:
     key = ALIASES.get(key, key)
     if key not in KNOWN_PROFILES:
         raise RuntimeError(
-            f"unknown verification profile {name!r}; known: {list(KNOWN_PROFILES)}"
+            f"unknown verification profile {name!r}; known: {', '.join(KNOWN_PROFILES)}"
         )
     return key
 
@@ -141,7 +141,7 @@ def normalize_mode(name: str) -> str:
         return PROFILE_TO_MODE[key]
     if key not in KNOWN_MODES:
         raise RuntimeError(
-            f"unknown verification mode {name!r}; known: {list(KNOWN_MODES)}"
+            f"unknown verification mode {name!r}; known: {', '.join(KNOWN_MODES)}"
         )
     return key
 
@@ -198,13 +198,9 @@ def profile_conflict(workdir: Path, profile: str) -> str:
 
 
 def _has_html(workdir: Path) -> bool:
-    for path in workdir.rglob("*.html"):
-        if path.is_symlink():
-            continue
-        if any(part in SKIP_DIRS for part in path.parts):
-            continue
-        return True
-    return False
+    # Тот же обход, что у самих site-проверок (html_pages): детект и проверки
+    # не расходятся на вложенных HTML.
+    return bool(html_pages(Path(workdir)))
 
 
 def _has_node_vite(workdir: Path) -> bool:
@@ -300,7 +296,7 @@ def static_site_checks(workdir: Path, *, strict: bool = False) -> list[dict[str,
     сайт, проверки не добавляются; при явном режиме отсутствие входной
     страницы — ошибка.
     """
-    if not strict and not entry_pages(Path(workdir)):
+    if not strict and not html_pages(Path(workdir)):
         return []
     helper = shlex.quote(str(_helper()))
     root = shlex.quote(str(workdir))
@@ -353,19 +349,26 @@ _PYCACHE_PREFIX = "/tmp/fah-verify-pycache"
 
 
 def _secrets_run(ere: str) -> str:
-    """grep-команда с безопасным кавычением паттерна (shlex.quote)."""
+    """grep-команда с безопасным кавычением паттерна (shlex.quote).
+
+    Коды grep: 0 = найдено (нарушение), 1 = не найдено (ок), 2+ = ошибка
+    сканирования. Ошибку нельзя выдавать за «нарушений нет» — fail-closed.
+    """
     excludes = " ".join(SECRETS_EXCLUDES)
     return (
-        f"if grep -RInE {shlex.quote(ere)} {excludes} . ; then "
-        'echo "hardcoded secret found"; exit 1; fi'
+        "status=0; "
+        f"grep -RInE {shlex.quote(ere)} {excludes} . || status=$?; "
+        'if [ "$status" -eq 0 ]; then echo "hardcoded secret found"; exit 1; fi; '
+        'if [ "$status" -ne 1 ]; then '
+        'echo "secret scan failed: grep exit $status" >&2; exit 1; fi'
     )
 
 
 _TESTS_RUN = (
     "out=$(PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q 2>&1); "
     'status=$?; printf "%s\\n" "$out"; '
-    'if [ "$status" -eq 0 ] && printf "%s" "$out" | grep -q "Ran 0 tests"; then '
-    'echo "warning: unittest found no tests (pytest-only repo?)" >&2; exit 0; fi; '
+    'if printf "%s" "$out" | grep -q "Ran 0 tests"; then '
+    'echo "no tests discovered (Ran 0 tests) — fail-closed" >&2; exit 1; fi; '
     'exit "$status"'
 )
 
@@ -380,7 +383,8 @@ _ARTEFACTS_GREP = (
 )
 _ARTEFACTS_RUN = (
     "if [ -d .git ]; then "
-    f"if git ls-files | grep -qE {shlex.quote(_ARTEFACTS_GREP)}; then "
+    "tracked=$(git ls-files) || { echo \"git ls-files failed\" >&2; exit 1; }; "
+    f"if printf '%s\\n' \"$tracked\" | grep -qE {shlex.quote(_ARTEFACTS_GREP)}; then "
     'echo "generated artefacts are committed (dist/build/node_modules/'
     '__pycache__/.pytest_cache/*.pyc)"; exit 1; fi; '
     "else "
