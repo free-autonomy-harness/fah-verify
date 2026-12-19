@@ -33,7 +33,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
@@ -45,6 +45,7 @@ from review_streams import (  # noqa: E402
     LEASE_TTL_SECONDS,
     StreamCapacityError,
     StreamConfigError,
+    busy_key_counts,
     busy_stream_ids,
     parse_leases,
     parse_stream_ids,
@@ -121,8 +122,18 @@ class LeaseGitHub:
         return runs
 
     def create_lease(
-        self, repo: str, *, stream: int, run_id: str, run_attempt: str
+        self,
+        repo: str,
+        *,
+        stream: int,
+        key_env: str = "",
+        run_id: str,
+        run_attempt: str,
     ) -> int:
+        title = f"stream={stream}"
+        if key_env:
+            # Только ИМЯ ключа: значение сюда не попадает никогда.
+            title += f" key_env={key_env}"
         data = self._request(
             "POST",
             f"/repos/{repo}/check-runs",
@@ -132,7 +143,7 @@ class LeaseGitHub:
                 "status": "in_progress",
                 "external_id": str(run_id),
                 "output": {
-                    "title": f"stream={stream}",
+                    "title": title,
                     "summary": (
                         f"review run {run_id} attempt {run_attempt} "
                         f"holds stream {stream}"
@@ -164,11 +175,21 @@ def acquire(
     run_attempt: str,
     now: Any = time.time,
     attempts: int = LEASE_MAX_ATTEMPTS,
+    streams: Sequence[review_streams.ReviewStream] | None = None,
+    key_limits: Mapping[str, int] | None = None,
+    identity: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Захватить свободный поток; возвращает выбор с lease_id.
 
     Гонка разрешается детерминированно (меньший id lease побеждает);
     исчерпание попыток/потоков — StreamCapacityError (fail-closed).
+
+    ``key_limits`` (декларативные лимиты задач на ключ) включает
+    мульти-ключевую ёмкость: занятость ключей считается по активным
+    lease'ам, поток с исчерпанным ключом пропускается, чужой ключ не
+    подменяется. ``identity`` (см. review_streams.key_identity_map)
+    схлопывает alias-имена одного ключа, чтобы лимит не удваивался.
+    ``None`` (default) — прежняя lease только по потокам.
     """
     last_error: StreamConfigError | None = None
     for attempt in range(1, max(1, attempts) + 1):
@@ -179,6 +200,14 @@ def acquire(
             selection = select_review_stream(
                 payload_stream=payload_stream,
                 busy_stream_ids=busy_stream_ids(leases),
+                streams=streams,
+                key_limits=key_limits,
+                busy_key_counts=(
+                    busy_key_counts(leases, streams, identity=identity)
+                    if key_limits is not None
+                    else None
+                ),
+                identity=identity,
             )
         except StreamCapacityError:
             # Канон UVA-12: все потоки заняты — явная fail-closed ошибка,
@@ -192,6 +221,7 @@ def acquire(
         lease_id = gh.create_lease(
             repo,
             stream=selection["stream"],
+            key_env=str(selection.get("key_env") or ""),
             run_id=run_id,
             run_attempt=run_attempt,
         )
@@ -238,17 +268,40 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
         parsed = parse_stream_ids(str(payload_stream))
         if parsed is not None and len(parsed) == 1:
             payload_stream = parsed[0]
+    config: dict[str, Any] = {}
+    streams = None
+    key_limits = None
+    identity = None
+    if args.enforce_capacity:
+        config = review_streams.load_config(args.config or None)
+        # Тот же приоритет, что и без флага: REVIEW_STREAMS (JSON) —
+        # явный override, иначе review.streams из fah.config.yml.
+        streams = review_streams.parse_streams(
+            os.environ.get("REVIEW_STREAMS"), config=config
+        )
+        # Alias-имена одного ключа (одно ЗНАЧЕНИЕ под разными именами)
+        # схлопываются по identity, иначе лимит ключа учитывался бы 2×.
+        identity = review_streams.key_identity_map(
+            os.environ, [review_streams.stream_key_env(s) for s in streams]
+        )
+        key_limits = review_streams.stream_key_limits(
+            streams, config, identity=identity
+        )
     selection = acquire(
         gh,
         args.repo,
         payload_stream=payload_stream,
         run_id=str(args.run_id or ""),
         run_attempt=str(args.run_attempt or ""),
+        streams=streams,
+        key_limits=key_limits,
+        identity=identity,
     )
     lines = {
         "stream": str(selection["stream"]),
         "lease_id": str(selection["lease_id"]),
         "stream_source": str(selection["stream_source"]),
+        "key_env": str(selection.get("key_env") or ""),
         "busy_stream_ids": ",".join(
             str(sid) for sid in selection["busy_stream_ids"]
         ),
@@ -292,6 +345,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_acquire.add_argument("--run-id", default="", help="github.run_id для audit")
     p_acquire.add_argument("--run-attempt", default="", help="github.run_attempt")
+    p_acquire.add_argument(
+        "--enforce-capacity",
+        action="store_true",
+        help=(
+            "учитывать декларативные лимиты задач на ключ "
+            "(providers.<provider>.limit в fah.config.yml, "
+            "env-override HARNESS_KEY_LIMIT_<PROVIDER>)"
+        ),
+    )
+    p_acquire.add_argument(
+        "--config",
+        default="",
+        help="путь к fah.config.yml (default: корень репозитория)",
+    )
     p_acquire.set_defaults(func=_cmd_acquire)
 
     p_release = sub.add_parser("release", help="завершить свою lease")
