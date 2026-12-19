@@ -22,7 +22,10 @@ SubQ-поток добавлен по предложению владельца 
 НИКОГДА не подменяется чужим (``KeyUnavailableError``, fail-closed); при
 401 одного ключа цепочка переходит на следующий живой ключ
 (``next_live_key``). Значения ключей не возвращаются и не логируются:
-наружу отдаются только имена.
+наружу отдаются только имена. Явный ``key_env`` обязан принадлежать
+провайдеру моделей потока: смешанный поток (NVIDIA+SubQ модели) и
+``SUBQ_API_KEY`` у NVIDIA-модели отклоняются fail-closed
+(``StreamConfigError``), чтобы чужой секрет не ушёл на другой endpoint.
 
 Список потоков декларативен: ``review.streams`` в ``fah.config.yml``
 (env ``REVIEW_STREAMS`` — явный JSON-override). Число потоков не
@@ -208,15 +211,31 @@ def _validate_key_env(name: object, *, field: str) -> str:
     return text
 
 
-def stream_provider(stream: ReviewStream) -> str:
-    """Провайдер потока по маршруту его моделей: ``subq`` или ``nvidia``.
+def model_provider(model: str) -> str:
+    """Провайдер одной модели по маршруту meta_review: ``subq`` или ``nvidia``.
 
-    Поток с хотя бы одной SubQ-моделью считается SubQ-потоком: префикс
-    ``subq/`` в meta_review означает прямой маршрут на api.subq.ai.
+    Та же маршрутизация, что в meta_review.call_nvidia: префикс ``subq/``
+    означает прямой маршрут на api.subq.ai, всё остальное идёт на NVIDIA.
     """
-    if any(model.startswith(_SUBQ_MODEL_PREFIX) for model in stream.models):
-        return "subq"
-    return "nvidia"
+    return "subq" if str(model).startswith(_SUBQ_MODEL_PREFIX) else "nvidia"
+
+
+def stream_provider(stream: ReviewStream) -> str:
+    """Провайдер потока: единственный провайдер всех его моделей.
+
+    Смешанный поток (NVIDIA + SubQ модели) невалиден: у потока один
+    ``key_env`` и одна lease, поэтому общий ключ ушёл бы на чужой endpoint.
+    Такой поток отклоняется fail-closed, а не считается SubQ-потоком по
+    одной модели.
+    """
+    providers = {model_provider(model) for model in stream.models}
+    if len(providers) > 1:
+        raise StreamConfigError(
+            f"stream {stream.stream_id}: models mix providers "
+            f"({', '.join(sorted(providers))}); a stream must route to one "
+            "provider"
+        )
+    return providers.pop() if providers else "nvidia"
 
 
 def stream_key_env(stream: ReviewStream) -> str:
@@ -225,10 +244,43 @@ def stream_key_env(stream: ReviewStream) -> str:
     Default маршрута не является подстановкой «чужого» ключа: это
     объявленный маршрут провайдера (SubQ → ``SUBQ_API_KEY``, NVIDIA →
     ``REVIEW_API_KEY``). Отсутствие ключа проверяет ``resolve_stream_key``.
+
+    Явный ``key_env`` чужого провайдера (``SUBQ_API_KEY`` у NVIDIA-модели)
+    отклоняется до выбора ключа: секрет одного провайдера не уходит на
+    endpoint другого.
     """
+    validate_stream_key_provider(stream)
     if stream.key_env is not None:
         return stream.key_env
     return _ROUTE_KEY_ENV[stream_provider(stream)]
+
+
+def validate_stream_key_provider(
+    stream: ReviewStream, *, config: Mapping[str, Any] | None = None
+) -> str:
+    """Сверить провайдера явного ``key_env`` с провайдером моделей потока.
+
+    Провайдер потока однороден (``stream_provider``: смешанный поток
+    отклоняется). Семейство ключа резолвится декларативно
+    (``providers.*.key_family``/``secret``) или по маршрутным default'ам;
+    если провайдер семейства известен и не совпадает с провайдером моделей
+    (``SUBQ_API_KEY`` у NVIDIA-модели или ``NVIDIA_API_KEY`` у SubQ), это
+    fail-closed ``StreamConfigError``: чужой секрет не отправляется на
+    другой endpoint. Поток без явного ``key_env`` берёт ключ из своего
+    маршрута (прежнее поведение) и не проверяется. Возвращается провайдер
+    потока; значения ключей не читаются.
+    """
+    provider = stream_provider(stream)
+    if stream.key_env is None:
+        return provider
+    key_provider = _key_provider(stream.key_env, config)
+    if key_provider is not None and key_provider != provider:
+        raise StreamConfigError(
+            f"stream {stream.stream_id}: key env {stream.key_env} belongs "
+            f"to provider {key_provider!r} but models route to {provider!r}; "
+            "a stream may not use another provider's key"
+        )
+    return provider
 
 
 def resolve_stream_key(
@@ -439,6 +491,26 @@ def _provider_of_key(
     return None
 
 
+def _key_provider(
+    name: str, config: Mapping[str, Any] | None = None
+) -> str | None:
+    """Провайдер env-имени ключа по семейству (или None, если неизвестен).
+
+    Сначала маршрутные default'ы (``SUBQ_API_KEY`` → subq,
+    ``REVIEW_API_KEY`` → nvidia): это объявленный маршрут в коде, и
+    декларация конфига не может «перевесить» его. Затем декларативные
+    семейства ``providers.*.key_family``/``secret`` (``NVIDIA_API_KEY`` →
+    nvidia и т.п.). Только имя, без значения.
+    """
+    family = _key_family(name)
+    for provider, base in _ROUTE_KEY_ENV.items():
+        if family == base:
+            return provider
+    if config is not None:
+        return _provider_of_key(name, config)
+    return None
+
+
 def _family_start_index(
     family: str, config: Mapping[str, Any] | None = None
 ) -> int:
@@ -556,13 +628,13 @@ def stream_key_limits(
     """
     limits = provider_limits(config, env)
     result: dict[str, int] = {}
-    for stream in validate_streams(streams):
+    for stream in validate_streams(streams, config=config):
         name = canonical_key_name(
             stream_key_env(stream),
             config=config,
             field=f"stream {stream.stream_id} key env",
         )
-        provider = _provider_of_key(name, config) or stream_provider(stream)
+        provider = _key_provider(name, config) or stream_provider(stream)
         if provider not in limits:
             raise StreamConfigError(
                 f"stream {stream.stream_id}: key {name} has no declarative "
@@ -717,7 +789,10 @@ def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
 
 
 def _streams_from_payload(
-    payload: object, *, source: str
+    payload: object,
+    *,
+    source: str,
+    config: Mapping[str, Any] | None = None,
 ) -> tuple[ReviewStream, ...]:
     """Строгий разбор списка потоков из JSON/YAML (общий для env и config)."""
     if not isinstance(payload, list) or not payload:
@@ -753,7 +828,7 @@ def _streams_from_payload(
                 stream_id=sid, models=tuple(models), key_env=key_env
             )
         )
-    return validate_streams(streams)
+    return validate_streams(streams, config=config)
 
 
 def config_streams(config: Mapping[str, Any]) -> tuple[ReviewStream, ...]:
@@ -768,7 +843,9 @@ def config_streams(config: Mapping[str, Any]) -> tuple[ReviewStream, ...]:
             "config has no review section; streams must be declared in "
             "fah.config.yml (review.streams)"
         )
-    return _streams_from_payload(review.get("streams"), source="review.streams")
+    return _streams_from_payload(
+        review.get("streams"), source="review.streams", config=config
+    )
 
 
 def default_streams(
@@ -778,13 +855,20 @@ def default_streams(
     return config_streams(load_config() if config is None else config)
 
 
-def validate_streams(streams: Sequence[ReviewStream]) -> tuple[ReviewStream, ...]:
+def validate_streams(
+    streams: Sequence[ReviewStream],
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[ReviewStream, ...]:
     """Строгая валидация списка потоков; любое нарушение — StreamConfigError.
 
     Требования: список непустой; stream_id — уникальные положительные int
     (bool не считается int); у каждого потока непустой список валидных
-    model id и валидный ``key_env`` (если задан). Верхней границы числа
-    потоков нет: оно декларативно и не должно терять потоки срезом.
+    model id и валидный ``key_env`` (если задан). Провайдер моделей потока
+    обязан быть однородным, а явный ``key_env`` — принадлежать тому же
+    провайдеру (``validate_stream_key_provider``; ``config`` уточняет
+    семейства ключей). Верхней границы числа потоков нет: оно декларативно
+    и не должно терять потоки срезом.
 
     Одна модель МОЖЕТ входить в разные потоки: поток — это слот
     одновременности (lease), а модель с ключом может выдерживать несколько
@@ -831,6 +915,9 @@ def validate_streams(streams: Sequence[ReviewStream]) -> tuple[ReviewStream, ...
             )
         for model in stream.models:
             _validate_model_name(model, field=f"stream {sid} model")
+        # Смешанный поток и чужой key_env отклоняются здесь же: до выбора
+        # ключа/lease, а не в момент отправки секрета на endpoint.
+        validate_stream_key_provider(stream, config=config)
     return tuple(streams)
 
 
@@ -859,7 +946,9 @@ def parse_streams(
         raise StreamConfigError(
             f"invalid {_STREAMS_ENV} {text[:200]!r}: not valid JSON: {exc}"
         ) from exc
-    return _streams_from_payload(payload, source=_STREAMS_ENV)
+    return _streams_from_payload(
+        payload, source=_STREAMS_ENV, config=config
+    )
 
 
 def load_streams(env: dict[str, str] | None = None) -> tuple[ReviewStream, ...]:

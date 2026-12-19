@@ -120,7 +120,11 @@ class DefaultStreamsTest(unittest.TestCase):
             "review": {
                 "streams": [
                     {"stream_id": 7, "models": ["a/b"]},
-                    {"stream_id": 3, "models": ["c/d"], "key_env": "SUBQ_API_KEY_2"},
+                    {
+                        "stream_id": 3,
+                        "models": ["subq/subq-savant-1.4"],
+                        "key_env": "SUBQ_API_KEY_2",
+                    },
                 ]
             }
         }
@@ -223,11 +227,17 @@ class ParseStreamsTest(unittest.TestCase):
         config = {
             "review": {
                 "streams": [
-                    {"stream_id": 2, "models": ["x/y"], "key_env": "SUBQ_API_KEY_2"}
+                    {
+                        "stream_id": 2,
+                        "models": ["subq/subq-savant-1.4"],
+                        "key_env": "SUBQ_API_KEY_2",
+                    }
                 ]
             }
         }
-        expected = (ReviewStream(2, ("x/y",), "SUBQ_API_KEY_2"),)
+        expected = (
+            ReviewStream(2, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_2"),
+        )
         self.assertEqual(parse_streams(None, config=config), expected)
         self.assertEqual(parse_streams("", config=config), expected)
         self.assertEqual(parse_streams("   ", config=config), expected)
@@ -237,7 +247,8 @@ class ParseStreamsTest(unittest.TestCase):
     def test_json_override_valid(self) -> None:
         raw = (
             '[{"stream_id": 2, "models": ["x/y"]}, '
-            '{"stream_id": 1, "models": ["a/b"], "key_env": "SUBQ_API_KEY"}]'
+            '{"stream_id": 1, "models": ["subq/subq-savant-1.4"], '
+            '"key_env": "SUBQ_API_KEY"}]'
         )
         streams = parse_streams(raw)
         self.assertEqual([s.stream_id for s in streams], [2, 1])
@@ -523,13 +534,70 @@ class MultiKeyTest(unittest.TestCase):
     def test_stream_provider_and_route_key(self) -> None:
         subq = ReviewStream(1, ("subq/subq-savant-1.4",))
         nvidia = ReviewStream(2, ("z-ai/glm-5.3-flash",))
-        explicit = ReviewStream(3, ("a/b",), "SUBQ_API_KEY_2")
+        explicit = ReviewStream(3, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_2")
         self.assertEqual(stream_provider(subq), "subq")
         self.assertEqual(stream_provider(nvidia), "nvidia")
         self.assertEqual(stream_key_env(subq), "SUBQ_API_KEY")
         self.assertEqual(stream_key_env(nvidia), "REVIEW_API_KEY")
         # Явное имя приоритетнее маршрута.
         self.assertEqual(stream_key_env(explicit), "SUBQ_API_KEY_2")
+
+    def test_mixed_provider_stream_rejected(self) -> None:
+        # У потока один key_env и одна lease: смесь NVIDIA+SubQ моделей
+        # отправила бы общий секрет на чужой endpoint → fail-closed.
+        mixed = ("subq/subq-savant-1.4", "z-ai/glm-5.3-flash")
+        for models in (mixed, tuple(reversed(mixed))):
+            with self.subTest(models=models):
+                with self.assertRaises(StreamConfigError) as ctx:
+                    validate_streams((ReviewStream(1, models),))
+                self.assertIn("mix providers", str(ctx.exception))
+        # С явным ключом и через stream_key_env — тот же отказ: маршрутный
+        # ключ смешанного потока не выбирается молча в пользу SubQ.
+        with self.assertRaises(StreamConfigError):
+            validate_streams((ReviewStream(1, mixed, "SUBQ_API_KEY"),))
+        with self.assertRaises(StreamConfigError):
+            stream_key_env(ReviewStream(1, mixed))
+
+    def test_key_env_must_match_model_provider(self) -> None:
+        # SUBQ_API_KEY у NVIDIA-модели: чужой секрет не уходит на endpoint.
+        for models, name in (
+            (("z-ai/glm-5.3-flash",), "SUBQ_API_KEY"),
+            (("z-ai/glm-5.3-flash",), "SUBQ_API_KEY_2"),
+            (
+                ("minimaxai/minimax-m3.1-flash", "z-ai/glm-5.3-flash"),
+                "SUBQ_API_KEY",
+            ),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaises(StreamConfigError):
+                    validate_streams((ReviewStream(1, models, name),))
+        # Обратное направление: NVIDIA-семейство у SubQ-модели резолвится
+        # декларативно (providers.nvidia.key_family) там, где есть конфиг.
+        with self.assertRaises(StreamConfigError):
+            stream_key_limits(
+                (
+                    ReviewStream(
+                        1, ("subq/subq-savant-1.4",), "NVIDIA_API_KEY_2"
+                    ),
+                ),
+                load_config(),
+                env={},
+            )
+
+    def test_matching_key_provider_ok(self) -> None:
+        streams = validate_streams(
+            (
+                ReviewStream(1, ("z-ai/glm-5.3-flash",), "REVIEW_API_KEY"),
+                ReviewStream(2, ("z-ai/glm-5.3-flash",), "NVIDIA_API_KEY_1"),
+                ReviewStream(3, ("subq/subq-savant-1.4",), "SUBQ_API_KEY"),
+                ReviewStream(4, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_2"),
+                # База без явного key_env: прежний маршрутный default.
+                ReviewStream(5, ("subq/subq-savant-1.4",)),
+                ReviewStream(6, ("z-ai/glm-5.3-flash",)),
+            )
+        )
+        self.assertEqual(stream_key_env(streams[4]), "SUBQ_API_KEY")
+        self.assertEqual(stream_key_env(streams[5]), "REVIEW_API_KEY")
 
     def test_resolve_key_fail_closed_without_substitution(self) -> None:
         stream = ReviewStream(1, ("subq/subq-savant-1.4",))
