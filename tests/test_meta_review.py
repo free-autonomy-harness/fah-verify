@@ -27,6 +27,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import meta_review  # noqa: E402
+import review_streams  # noqa: E402
 
 HEAD_SHA = "a" * 40
 BASE_SHA = "b" * 40
@@ -4579,6 +4580,335 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             result["model_attempts"][0]["error_kind"], "parse_error"
         )
         self.assertEqual(result["verdict"], "approve")
+
+    # --- UVA-13 §5.2: строго табличная матрица исходов ------------------
+    #
+    # Одна строка MATRIX = ровно одна строка §5.2
+    # MERGE_STREAMS_INTEGRATION_SPEC. Колонки:
+    #   row      — id строки §5.2 (точный список проверяется тестом);
+    #   busy     — занятость потоков (lease'и): вход выбора потока;
+    #   selected — ожидаемый выбранный поток (lowest-numbered free через
+    #              реальный select_review_stream, не мок);
+    #   answers  — исход каждого вызова модели (Exception или строка);
+    #   calls    — точная последовательность вызванных моделей;
+    #   attempts — (stream, model, attempt, ok, error_kind) всех попыток;
+    #   failover — был ли переход на ДРУГУЮ модель (retry той же модели
+    #              не считается failover'ом);
+    #   verdict  — итоговый вердикт ревьюера;
+    #   reason   — подстрока причины (только для не-approve исходов);
+    #   advance  — сколько секунд съедает каждая попытка (для бюджета);
+    #   budget   — бюджет ревью в секундах (default 1500).
+    #
+    # Lease-release в строку не входит: lease освобождает workflow
+    # (шаг `Release review stream lease`, if: always()) и это покрыто
+    # tests/test_meta_review_workflow.py (release после Review PR,
+    # последний шаг job'а).
+
+    REJECT = json.dumps({"verdict": "reject", "reasons": ["плохой diff"]})
+    # Модели потоков 2–4 (1-е уже объявлены выше: S1A/S1B/S2A).
+    S2B = "mistralai/mistral-large-4-1t-a52b"
+    S3 = "moonshotai/kimi-k3.1-pro"
+    S4 = "subq/subq-savant-1.4"
+
+    MATRIX: tuple[dict[str, Any], ...] = (
+        {
+            "row": "stream_interrupted",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.ReviewError(
+                    "NVIDIA API stream interrupted: IncompleteRead(0 bytes read)"
+                ),
+                S1B: APPROVE,
+            },
+            "calls": (S1A, S1A, S1B),
+            "attempts": (
+                (1, S1A, 1, False, "stream_interrupted"),
+                (1, S1A, 2, False, "stream_interrupted"),
+                (1, S1B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "approve",
+        },
+        {
+            "row": "mid_stream_timeout",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {S1A: TimeoutError("upstream read timeout"), S1B: APPROVE},
+            "calls": (S1A, S1A, S1B),
+            "attempts": (
+                (1, S1A, 1, False, "timeout"),
+                (1, S1A, 2, False, "timeout"),
+                (1, S1B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "approve",
+        },
+        {
+            # Два свободных потока (1 и 3): lowest-numbered free = 1.
+            "row": "http_5xx",
+            "busy": (2, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaHTTPError(504, "gateway timeout"),
+                S1B: APPROVE,
+            },
+            "calls": (S1A, S1A, S1B),
+            "attempts": (
+                (1, S1A, 1, False, "http_5xx"),
+                (1, S1A, 2, False, "http_5xx"),
+                (1, S1B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "approve",
+        },
+        {
+            # Единственный свободный поток — 2: выбор идёт по занятости,
+            # а не по жёстко зашитому номеру.
+            "row": "http_429",
+            "busy": (1, 3, 4),
+            "selected": 2,
+            "answers": {
+                S2A: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S2B: APPROVE,
+            },
+            "calls": (S2A, S2B),
+            "attempts": (
+                (2, S2A, 1, False, "http_429"),
+                (2, S2B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "approve",
+        },
+        {
+            "row": "http_4xx_other",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaHTTPError(400, "client error"),
+                S1B: APPROVE,
+            },
+            "calls": (S1A, S1B),
+            "attempts": (
+                (1, S1A, 1, False, "http_4xx"),
+                (1, S1B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "approve",
+        },
+        {
+            "row": "http_auth_401",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaHTTPError(401, "invalid credentials")
+            },
+            "calls": (S1A,),
+            "attempts": ((1, S1A, 1, False, "http_auth"),),
+            "failover": False,
+            "verdict": "unavailable",
+            "reason": "auth error (HTTP 401)",
+        },
+        {
+            "row": "non_stream_response",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaNonStreamResponseError(
+                    "non-SSE response: expected text/event-stream, got JSON"
+                )
+            },
+            "calls": (S1A,),
+            "attempts": ((1, S1A, 1, False, "non_stream_response"),),
+            "failover": False,
+            "verdict": "unavailable",
+            "reason": "non-stream response",
+        },
+        {
+            # Непарсимый ответ: без слепого повтора той же модели, но
+            # failover допустим; распарсенный reject финален (поток 2 не
+            # переспрашивается).
+            "row": "parse_fail",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {S1A: "мусор без JSON", S1B: REJECT},
+            "calls": (S1A, S1B),
+            "attempts": (
+                (1, S1A, 1, False, "parse_error"),
+                (1, S1B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "reject",
+            "reason": "плохой diff",
+        },
+        {
+            # Бюджета не хватает на повтор/следующую модель: цепочка
+            # останавливается без нового вызова (fail-closed).
+            "row": "budget_exhausted",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaHTTPError(504, "gateway timeout")
+            },
+            "calls": (S1A,),
+            "attempts": ((1, S1A, 1, False, "http_5xx"),),
+            "failover": False,
+            "verdict": "unavailable",
+            "reason": "review budget exhausted",
+            "advance": 60,
+            "budget": 100,
+        },
+        {
+            "row": "all_models_streams_exhausted",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S1B: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S2A: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S2B: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S3: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S4: meta_review.NvidiaHTTPError(429, "rate limited"),
+            },
+            "calls": (S1A, S1B, S2A, S2B, S3, S4),
+            "attempts": (
+                (1, S1A, 1, False, "http_429"),
+                (1, S1B, 1, False, "http_429"),
+                (2, S2A, 1, False, "http_429"),
+                (2, S2B, 1, False, "http_429"),
+                (3, S3, 1, False, "http_429"),
+                (4, S4, 1, False, "http_429"),
+            ),
+            "failover": True,
+            "verdict": "unavailable",
+            "reason": "streams [1, 2, 3, 4]",
+        },
+    )
+
+    def test_uva13_matrix_rows_are_strictly_tabular(self) -> None:
+        required = {
+            "row",
+            "busy",
+            "selected",
+            "answers",
+            "calls",
+            "attempts",
+            "failover",
+            "verdict",
+        }
+        optional = {"reason", "advance", "budget"}
+        # Ровно один case на каждую строку §5.2, в порядке спеки:
+        # ни пропусков, ни дублей.
+        self.assertEqual(
+            [case["row"] for case in self.MATRIX],
+            [
+                "stream_interrupted",
+                "mid_stream_timeout",
+                "http_5xx",
+                "http_429",
+                "http_4xx_other",
+                "http_auth_401",
+                "non_stream_response",
+                "parse_fail",
+                "budget_exhausted",
+                "all_models_streams_exhausted",
+            ],
+        )
+        # Хотя бы одна строка с несколькими свободными потоками: иначе
+        # «lowest-numbered free» в таблице не проверяется (единственный
+        # свободный поток выберется при любом порядке предпочтения).
+        # Пустой env: ровно те потоки из fah.config.yml, что видит
+        # production-путь в _review (там os.environ очищен), без влияния
+        # REVIEW_STREAMS хоста.
+        default_streams = review_streams.load_streams({})
+        self.assertTrue(
+            any(len(case["busy"]) < len(default_streams) - 1
+                for case in self.MATRIX)
+        )
+        for case in self.MATRIX:
+            with self.subTest(row=case["row"]):
+                # Строгая схема таблицы: только объявленные колонки.
+                self.assertLessEqual(set(case), required | optional)
+                self.assertGreaterEqual(set(case), required)
+
+                # Вход «занятость» → выбранный поток: реальная функция
+                # выбора, не мок.
+                selection = review_streams.select_review_stream(
+                    payload_stream=None,
+                    busy_stream_ids=case["busy"],
+                )
+                self.assertEqual(selection["stream"], case["selected"])
+
+                clock = FakeClock()
+                calls: list[str] = []
+
+                def llm(
+                    api_key: str,
+                    *,
+                    prompt: str,
+                    model: str = "",
+                    **kwargs: object,
+                ) -> str:
+                    calls.append(model)
+                    if case.get("advance"):
+                        clock.advance(float(case["advance"]))
+                    outcome = case["answers"].get(model)
+                    if outcome is None:
+                        raise AssertionError(
+                            f"row {case['row']}: unexpected model call {model}"
+                        )
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return str(outcome)
+
+                result = self._review(
+                    llm,
+                    stream=case["selected"],
+                    clock=clock,
+                    budget_seconds=case.get(
+                        "budget", meta_review.DEFAULT_BUDGET_SECONDS
+                    ),
+                )
+
+                self.assertEqual(calls, list(case["calls"]))
+                self.assertEqual(
+                    [
+                        (
+                            attempt["stream"],
+                            attempt["model"],
+                            attempt["attempt"],
+                            attempt["ok"],
+                            attempt.get("error_kind"),
+                        )
+                        for attempt in result["model_attempts"]
+                    ],
+                    list(case["attempts"]),
+                )
+                self.assertEqual(result["verdict"], case["verdict"])
+                self.assertEqual(
+                    result["conclusion"],
+                    "success" if case["verdict"] == "approve" else "failure",
+                )
+                self.assertEqual(
+                    len(set(calls)) > 1,
+                    case["failover"],
+                    "failover = переход на другую модель, не retry той же",
+                )
+                self.assertEqual(
+                    result["stream_chain"],
+                    review_streams.ordered_stream_ids(
+                        case["selected"], None, default_streams
+                    ),
+                )
+                if case["verdict"] == "approve":
+                    self.assertEqual(
+                        self.last_gh.check_runs[0]["conclusion"], "success"
+                    )
+                else:
+                    self.assertEqual(
+                        self.last_gh.check_runs[0]["conclusion"], "failure"
+                    )
+                    self.assertIn(case["reason"], result["reasons"][0])
 
 
 if __name__ == "__main__":
