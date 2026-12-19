@@ -3870,6 +3870,60 @@ class FinalizeVerdictTest(unittest.TestCase):
         )
 
 
+class FinalizeCoverageVerdictTest(unittest.TestCase):
+    """finalize_coverage_verdict: approve только при доказанном покрытии."""
+
+    def test_incomplete_coverage_blocks_approve(self) -> None:
+        self.assertEqual(
+            meta_review.finalize_coverage_verdict(
+                "approve", content_complete=False
+            ),
+            "reject",
+        )
+
+    def test_complete_coverage_keeps_approve(self) -> None:
+        self.assertEqual(
+            meta_review.finalize_coverage_verdict(
+                "approve", content_complete=True
+            ),
+            "approve",
+        )
+
+    def test_truncated_still_blocks_approve(self) -> None:
+        self.assertEqual(
+            meta_review.finalize_coverage_verdict(
+                "approve", truncated=True, content_complete=True
+            ),
+            "reject",
+        )
+
+    def test_non_approve_verdicts_unchanged(self) -> None:
+        self.assertEqual(
+            meta_review.finalize_coverage_verdict(
+                "reject", content_complete=False
+            ),
+            "reject",
+        )
+        self.assertEqual(
+            meta_review.finalize_coverage_verdict(
+                "unavailable", content_complete=False
+            ),
+            "unavailable",
+        )
+
+    def test_default_matches_finalize_verdict(self) -> None:
+        for verdict in ("approve", "reject", "unavailable"):
+            for truncated in (False, True):
+                self.assertEqual(
+                    meta_review.finalize_coverage_verdict(
+                        verdict, truncated=truncated
+                    ),
+                    meta_review.finalize_verdict(
+                        verdict, truncated=truncated
+                    ),
+                )
+
+
 class DiffChunkingFlowTest(unittest.TestCase):
     """review_pull: чанкинг, агрегация, бюджет и один check-run."""
 
@@ -3880,8 +3934,17 @@ class DiffChunkingFlowTest(unittest.TestCase):
             make_diff_section(self.FILES[i], size) for i in range(count)
         )
 
-    def _gh(self, diff: str) -> FakeGH:
-        return FakeGH(pr=make_kernel_pr(), files=list(self.FILES), diff=diff)
+    def _gh(self, diff: str, *, files: list[str] | None = None) -> FakeGH:
+        # Манифест по умолчанию совпадает с секциями diff'а: файл манифеста
+        # без секции теперь честно блокирует approve (content_complete),
+        # а синтетические diff'и без лишних файлов проверяют чанкинг, не
+        # покрытие. Тест манифеста передаёт files=self.FILES явно.
+        manifest = (
+            list(files)
+            if files is not None
+            else [path for path, _segment in meta_review.split_diff_files(diff)]
+        )
+        return FakeGH(pr=make_kernel_pr(), files=manifest, diff=diff)
 
     def _review(self, gh: FakeGH, llm, **kwargs):
         return meta_review.review_pull(
@@ -4076,7 +4139,7 @@ class DiffChunkingFlowTest(unittest.TestCase):
             make_diff_section(name, 25_000, marker=markers[name])
             for name in self.FILES[:3]
         )
-        gh = self._gh(diff)
+        gh = self._gh(diff, files=self.FILES)
         prompts: list[str] = []
 
         def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
@@ -4808,9 +4871,10 @@ class ModifiedFileSectionsTest(unittest.TestCase):
     def test_head_available_yields_unified_diff_section(self) -> None:
         base_text = "\n".join(["alpha", "beta", "gamma"])
         head_text = "\n".join(["alpha", "beta!", "gamma"])
-        sections = meta_review._modified_file_sections(
+        sections, complete = meta_review._modified_file_sections(
             "docs/guide.md", base_text, head_text
         )
+        self.assertTrue(complete)
         self.assertEqual(len(sections), 1)
         section = sections[0]
         self.assertTrue(section.startswith("diff --git a/docs/guide.md b/docs/guide.md\n"))
@@ -4822,9 +4886,11 @@ class ModifiedFileSectionsTest(unittest.TestCase):
 
     def test_head_unavailable_yields_info_section_with_base_preview(self) -> None:
         base_text = "\n".join(f"base line {i:03d}" for i in range(200))
-        section = meta_review._modified_file_sections(
+        sections, complete = meta_review._modified_file_sections(
             "docs/guide.md", base_text, None
-        )[0]
+        )
+        self.assertFalse(complete)  # info-секция не покрывает файл
+        section = sections[0]
         self.assertIn("file too large for patch", section)
         self.assertIn("head blob unavailable", section)
         self.assertIn(" base line 000", section)
@@ -4836,9 +4902,10 @@ class ModifiedFileSectionsTest(unittest.TestCase):
             f"old line {i:05d} " + "y" * 100 for i in range(2000)
         )
         head_text = base_text.replace("old", "new")
-        sections = meta_review._modified_file_sections(
+        sections, complete = meta_review._modified_file_sections(
             "docs/huge.md", base_text, head_text
         )
+        self.assertFalse(complete)
         self.assertEqual(len(sections), 1)
         section = sections[0]
         self.assertIn("file too large for patch", section)
@@ -4903,6 +4970,109 @@ class PlanDiffChunksForceFullTest(unittest.TestCase):
         self.assertIn("chunks exceed the limit", str(ctx.exception))
 
 
+class SynthesizeMissingPatchSectionsTest(unittest.TestCase):
+    """synthesize_missing_patch_sections: покрытие файлов и cap'ы."""
+
+    def _call(self, gh: FakeGH, files_raw: list[dict]) -> meta_review.BlobSections:
+        return meta_review.synthesize_missing_patch_sections(
+            gh,
+            repo=KERNEL_REPO,
+            base_ref=BASE_SHA,
+            head_ref=HEAD_SHA,
+            files_raw=files_raw,
+        )
+
+    def test_removed_file_is_fully_covered(self) -> None:
+        gh = FakeGH(blob_texts={"docs/gone.md": "alpha\nbeta\n"})
+        result = self._call(
+            gh, [{"filename": "docs/gone.md", "status": "removed"}]
+        )
+        self.assertEqual(result.covered, ("docs/gone.md",))
+        self.assertEqual(result.incomplete, ())
+        self.assertIn("-alpha", result.text)
+        self.assertIn("-beta", result.text)
+
+    def test_modified_with_head_is_fully_covered(self) -> None:
+        gh = FakeGH(
+            blob_texts={"docs/guide.md": "old\nkeep\n"},
+            head_blob_texts={"docs/guide.md": "new\nkeep\n"},
+        )
+        result = self._call(
+            gh, [{"filename": "docs/guide.md", "status": "modified"}]
+        )
+        self.assertEqual(result.covered, ("docs/guide.md",))
+        self.assertEqual(result.incomplete, ())
+        self.assertIn("-old", result.text)
+        self.assertIn("+new", result.text)
+
+    def test_modified_without_head_is_incomplete_not_covered(self) -> None:
+        gh = FakeGH(blob_texts={"docs/guide.md": "base line\n" * 10})
+        result = self._call(
+            gh, [{"filename": "docs/guide.md", "status": "modified"}]
+        )
+        # Info-секция показана, но покрытием файла не считается.
+        self.assertEqual(result.covered, ())
+        self.assertEqual(result.incomplete, ("docs/guide.md",))
+        self.assertIn("file too large for patch", result.text)
+
+    def test_added_without_patch_is_skipped(self) -> None:
+        gh = FakeGH()
+        result = self._call(gh, [{"filename": "new.md", "status": "added"}])
+        self.assertEqual(result, meta_review.BlobSections())
+        self.assertEqual(gh.blob_calls, [])
+
+    def test_file_with_patch_is_skipped_without_blob_calls(self) -> None:
+        gh = FakeGH()
+        result = self._call(
+            gh, [{"filename": "a.py", "status": "modified", "patch": "+x\n"}]
+        )
+        self.assertEqual(result.text, "")
+        self.assertEqual(gh.blob_calls, [])
+
+    def test_modified_copy_limit_fails_closed_with_filename(self) -> None:
+        names = [f"docs/m{i}.md" for i in range(5)]
+        gh = FakeGH(
+            blob_texts={name: "base\n" for name in names},
+            head_blob_texts={name: "head\n" for name in names},
+        )
+        with self.assertRaises(meta_review.ReviewError) as ctx:
+            self._call(
+                gh,
+                [{"filename": name, "status": "modified"} for name in names],
+            )
+        message = str(ctx.exception)
+        self.assertIn("too many modified files", message)
+        self.assertIn(names[4], message)
+        # Пятый файл не скачивался: лимит проверяется до fetch.
+        self.assertNotIn(names[4], [call[1] for call in gh.blob_calls])
+
+    def test_total_copied_cap_fails_closed_with_filename(self) -> None:
+        gh = FakeGH(blob_texts={"docs/gone.md": "line\n" * 40})
+        with mock.patch.object(meta_review, "BLOB_TOTAL_MAX_CHARS", 100):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                self._call(
+                    gh, [{"filename": "docs/gone.md", "status": "removed"}]
+                )
+        message = str(ctx.exception)
+        self.assertIn("total cap", message)
+        self.assertIn("docs/gone.md", message)
+
+    def test_total_cap_accumulates_across_files(self) -> None:
+        first = "docs/first.md"
+        second = "docs/second.md"
+        gh = FakeGH(blob_texts={first: "x\n" * 5, second: "y\n" * 5})
+        with mock.patch.object(meta_review, "BLOB_TOTAL_MAX_CHARS", 200):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                self._call(
+                    gh,
+                    [
+                        {"filename": first, "status": "removed"},
+                        {"filename": second, "status": "removed"},
+                    ],
+                )
+        self.assertIn(second, str(ctx.exception))
+
+
 class BlobFallbackFlowTest(unittest.TestCase):
     """Blob-fallback (fah-core#282): ревьюер видит содержимое без patch."""
 
@@ -4957,6 +5127,7 @@ class BlobFallbackFlowTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["conclusion"], "success")
         self.assertEqual(result["blob_fallback_files"], [self.REMOVED_PATH])
+        self.assertIs(result["content_complete"], True)
         self.assertEqual(result["chunks"], len(prompts))
         self.assertGreater(result["chunks"], 1)
         # Чанки покрывают удалённый контент: первая, средняя и последняя строки.
@@ -4998,6 +5169,7 @@ class BlobFallbackFlowTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["conclusion"], "success")
         self.assertEqual(result["blob_fallback_files"], ["docs/guide.md"])
+        self.assertIs(result["content_complete"], True)
         joined = "\n".join(prompts)
         self.assertIn("-guide v1 line", joined)
         self.assertIn("+guide v2 line", joined)
@@ -5025,8 +5197,14 @@ class BlobFallbackFlowTest(unittest.TestCase):
             review_api_key="secret",
             llm=self._approve_llm(prompts),
         )
-        self.assertEqual(result["verdict"], "approve")
-        self.assertEqual(result["blob_fallback_files"], ["docs/guide.md"])
+        # Info-секция не покрывает файл: модель её видит, но approve запрещён.
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertNotIn("blob_fallback_files", result)
+        self.assertEqual(result["blob_fallback_incomplete"], ["docs/guide.md"])
+        self.assertIs(result["content_complete"], False)
+        self.assertIn("approve blocked", " ".join(result["reasons"]))
+        self.assertIn("docs/guide.md", " ".join(result["reasons"]))
         joined = "\n".join(prompts)
         self.assertIn("file too large for patch", joined)
         self.assertIn("head blob unavailable", joined)
@@ -5211,6 +5389,34 @@ class BlobFallbackFlowTest(unittest.TestCase):
             (KERNEL_REPO, self.REMOVED_PATH, f"sha:{sha}"), gh.blob_calls
         )
 
+    def test_single_call_info_section_blocks_approve(self) -> None:
+        raw = make_diff_section("publish/a.py", 10_000) + (
+            "diff --git a/docs/guide.md b/docs/guide.md\n"
+            "--- a/docs/guide.md\n"
+            "+++ b/docs/guide.md\n"
+        )
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py", "docs/guide.md"],
+            diff=raw,
+            file_statuses={"docs/guide.md": "modified"},
+            missing_patch_files={"docs/guide.md"},
+            blob_texts={"docs/guide.md": "base line\n" * 20},
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        # Малый diff: info-секция видна модели, но approve fail-closed.
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIs(result["content_complete"], False)
+        self.assertIn("content incomplete", result["reasons"][0])
 
 if __name__ == "__main__":
     unittest.main()

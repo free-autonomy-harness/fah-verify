@@ -167,6 +167,14 @@ _MAX_CHUNKS_CAP = 32
 # полному diff'у после успешного blob-fallback); превышение — fail-closed
 # ReviewError, а не молчаливый возврат к усечённому single-call'у.
 BLOB_FETCH_MAX_BYTES = 1_000_000
+# BLOB_TOTAL_MAX_CHARS: общий cap скопированного blob-fallback контента на
+# весь PR (per-blob cap BLOB_FETCH_MAX_BYTES остаётся): несколько файлов по
+# ~1MB не должны собирать много-MB prompt. Превышение — fail-closed
+# ReviewError с именем файла.
+# BLOB_MODIFIED_MAX_FILES: modified-файл без patch копируется целиком
+# (base+head) и дороже removed (только base) — не больше 4 на PR.
+BLOB_TOTAL_MAX_CHARS = 2_000_000
+BLOB_MODIFIED_MAX_FILES = 4
 BLOB_SECTION_MAX_CHARS = CHUNK_MAX_CHARS
 BLOB_INFO_CONTEXT_LINES = 40
 MAX_FORCED_CHUNKS = _MAX_CHUNKS_CAP
@@ -1041,6 +1049,25 @@ def finalize_verdict(verdict: str, *, truncated: bool = False) -> str:
     return value
 
 
+def finalize_coverage_verdict(
+    verdict: str,
+    *,
+    truncated: bool = False,
+    content_complete: bool = True,
+) -> str:
+    """Финальный вердикт с fail-closed покрытием контента.
+
+    Прежний контракт усечения (``finalize_verdict``) сохраняется, плюс
+    approve запрещён, если ``content_complete`` не доказан: info-секция
+    modified-файла не покрывает файл, файл манифеста отсутствует в
+    источнике diff'а и т.п. Reject/unavailable не переписываются.
+    """
+    value = finalize_verdict(verdict, truncated=truncated)
+    if value == "approve" and not content_complete:
+        return "reject"
+    return value
+
+
 def files_without_patch(files_raw: list[dict[str, Any]]) -> list[str]:
     """Файлы, для которых files API не отдал ``patch`` (binary / too large).
 
@@ -1085,6 +1112,23 @@ def _decode_blob_text(
             f"file {path} appears to be binary; its patch is not available"
         )
     return raw.decode("utf-8", "replace")
+
+
+@dataclass(frozen=True)
+class BlobSections:
+    """Итог blob-fallback: синтезированный текст и покрытие файлов.
+
+    ``covered`` — файлы, чей контент полностью попал в секции (removed:
+    весь base; modified: честный полный base-vs-head diff). ``incomplete``
+    — modified-файлы, для которых показана только info-секция (размеры,
+    причина недоступности head и крайние строки): info-секция НЕ считается
+    покрытием файла, approve при непустом ``incomplete`` запрещён
+    (fail-closed).
+    """
+
+    text: str = ""
+    covered: tuple[str, ...] = ()
+    incomplete: tuple[str, ...] = ()
 
 
 def _split_content_lines(text: str) -> list[str]:
@@ -1205,21 +1249,22 @@ def _modified_file_sections(
     head_text: str | None,
     *,
     head_error: str = "",
-) -> list[str]:
+) -> tuple[list[str], bool]:
     """Diff-секции изменённого файла: base-vs-head, иначе секция-информация.
 
     Если head-blob доступен и полный unified diff помещается в
     MAX_DIFF_CHARS — честный diff base vs head (одна секция; чанковая
-    группировка сделает её oversized-чанком при необходимости). Иначе —
-    секция-информация с размерами, причиной недоступности head
-    (``head_error``) и крайними строками.
+    группировка сделает её oversized-чанком при необходимости), ``complete
+    = True``. Иначе — секция-информация с размерами, причиной недоступности
+    head (``head_error``) и крайними строками; это НЕ покрытие файла:
+    ``complete = False`` (fail-closed, approve при таком файле запрещён).
     """
     if head_text is None:
         return [
             _oversized_file_info_section(
                 path, base_text, None, head_error=head_error
             )
-        ]
+        ], False
     base_lines = _split_content_lines(base_text)
     head_lines = _split_content_lines(head_text)
     unified = list(
@@ -1233,8 +1278,8 @@ def _modified_file_sections(
     )
     section = f"diff --git a/{path} b/{path}\n" + "\n".join(unified)
     if len(section) <= MAX_DIFF_CHARS:
-        return [section]
-    return [_oversized_file_info_section(path, base_text, head_text)]
+        return [section], True
+    return [_oversized_file_info_section(path, base_text, head_text)], False
 
 
 def _fetch_base_blob_text(
@@ -1318,16 +1363,23 @@ def synthesize_missing_patch_sections(
     base_ref: str,
     head_ref: str,
     files_raw: list[dict[str, Any]],
-) -> tuple[str, list[str]]:
+) -> BlobSections:
     """Синтезировать diff-секции для removed/modified файлов без patch.
 
-    Возвращает ``(текст секций, имена покрытых файлов)``; пустой текст —
-    синтезировать нечего (missing только added/renamed/binary-статусы,
-    которые обрабатывает прежний fail-closed путь). Ошибка fetch/декодирования
-    или бинарный removed/modified файл — ReviewError с именем файла.
+    Возвращает ``BlobSections``: текст секций, полностью покрытые файлы
+    (``covered``) и modified-файлы с info-секцией (``incomplete``). Пустой
+    текст — синтезировать нечего (missing только added/renamed/binary-
+    статусы, которые обрабатывает прежний fail-closed путь). Ошибка
+    fetch/декодирования, бинарный removed/modified файл, превышение общего
+    cap'а скопированного контента (``BLOB_TOTAL_MAX_CHARS``) или лимита
+    modified-файлов (``BLOB_MODIFIED_MAX_FILES``) — ReviewError с именем
+    файла.
     """
     sections: list[str] = []
-    resolved: list[str] = []
+    covered: list[str] = []
+    incomplete: list[str] = []
+    copied_chars = 0
+    modified_count = 0
     for item in files_raw:
         if not isinstance(item, dict):
             continue
@@ -1340,22 +1392,42 @@ def synthesize_missing_patch_sections(
             base_text = _fetch_base_blob_text(
                 gh, repo=repo, path=path, ref=base_ref, item=item
             )
-            sections.extend(_removed_file_sections(path, base_text))
-            resolved.append(path)
+            file_sections = _removed_file_sections(path, base_text)
+            file_complete = True
         elif status == "modified":
+            modified_count += 1
+            if modified_count > BLOB_MODIFIED_MAX_FILES:
+                raise ReviewError(
+                    "blob fallback copies too many modified files "
+                    f"(limit {BLOB_MODIFIED_MAX_FILES}): {path}"
+                )
             base_text = _fetch_base_blob_text(
                 gh, repo=repo, path=path, ref=base_ref, item=item
             )
             head_text, head_error = _fetch_optional_head_blob_text(
                 gh, repo=repo, path=path, ref=head_ref
             )
-            sections.extend(
-                _modified_file_sections(
-                    path, base_text, head_text, head_error=head_error
-                )
+            file_sections, file_complete = _modified_file_sections(
+                path, base_text, head_text, head_error=head_error
             )
-            resolved.append(path)
-    return "\n".join(section for section in sections if section), resolved
+        else:
+            continue
+        copied_chars += sum(len(section) for section in file_sections)
+        if copied_chars > BLOB_TOTAL_MAX_CHARS:
+            raise ReviewError(
+                "blob fallback copied content exceeds the total cap "
+                f"({BLOB_TOTAL_MAX_CHARS} chars) at {path}"
+            )
+        sections.extend(file_sections)
+        if file_complete:
+            covered.append(path)
+        else:
+            incomplete.append(path)
+    return BlobSections(
+        text="\n".join(section for section in sections if section),
+        covered=tuple(covered),
+        incomplete=tuple(incomplete),
+    )
 
 
 def build_prompt(
@@ -2695,13 +2767,21 @@ def _publish(
             f"stream: {result['stream']} (failover chain {chain_text})\n\n"
         )
     # Диагностика blob-fallback (kernel-PR#282): какие файлы без patch были
-    # покрыты синтезированными секциями (только имена, без содержимого).
+    # покрыты синтезированными секциями (только имена, без содержимого), и
+    # какие остались непокрытыми info-секцией (approve при них запрещён).
     fallback_files = result.get("blob_fallback_files")
     fallback_line = ""
     if isinstance(fallback_files, list) and fallback_files:
         fallback_line = (
             "blob_fallback: "
             + ", ".join(str(name) for name in fallback_files)
+            + "\n\n"
+        )
+    incomplete_files = result.get("blob_fallback_incomplete")
+    if isinstance(incomplete_files, list) and incomplete_files:
+        fallback_line += (
+            "blob_fallback_incomplete: "
+            + ", ".join(str(name) for name in incomplete_files)
             + "\n\n"
         )
     gh.create_check_run(
@@ -2915,8 +2995,12 @@ def review_pull(
         # тянутся blob-ами из base и синтезируются в обычные diff-секции.
         # После успешного fallback усечённый diff чанкуется по ПОЛНОМУ
         # тексту (force_full), вместо детерминированного reject'а до LLM.
+        # content_complete — доказательство, что источник ревью покрывает
+        # весь манифест: без него approve в chunk-пути запрещён.
         blob_fallback_applied = False
         blob_fallback_resolved: frozenset[str] = frozenset()
+        blob_fallback_incomplete: frozenset[str] = frozenset()
+        content_complete = False
         chunk_diff_source = ""
 
         def _prepare_review_diff(raw_diff: str) -> tuple[str, bool]:
@@ -2927,21 +3011,27 @@ def review_pull(
             отдал ``patch`` для какого-то файла (binary/too large),
             содержимое removed/modified файла сначала пробуется достать
             blob-ами из base и синтезировать в diff-секции; если fallback
-            не удался (404, бинарный, слишком большой blob) — reject здесь,
-            независимо от модели (fail-closed, имя файла в причине). Малый
-            diff без усечения: blob-fallback тоже пробуется, но его ошибка
-            не становится reject'ом (legacy: секция «Binary files differ» и
-            манифест видны модели, причина пишется в blob_fallback_error);
-            успешный fallback добавляет синтезированные секции к diff'у.
+            не удался (404, бинарный, слишком большой blob, cap) — reject
+            здесь, независимо от модели (fail-closed, имя файла в причине).
+            Малый diff без усечения: blob-fallback тоже пробуется, но его
+            ошибка не становится reject'ом (legacy: секция «Binary files
+            differ» и манифест видны модели, причина пишется в
+            blob_fallback_error); успешный fallback добавляет
+            синтезированные секции к diff'у.
+            ``content_complete`` вычисляется здесь же: modified info-секция
+            (incomplete) не покрывает файл, файл манифеста вне источника
+            diff'а тоже; approve при неполном покрытии запрещён.
             """
             nonlocal diff_truncated
             nonlocal blob_fallback_applied
             nonlocal blob_fallback_resolved
+            nonlocal blob_fallback_incomplete
+            nonlocal content_complete
             nonlocal chunk_diff_source
             missing = files_without_patch(files_raw)
             if missing and not blob_fallback_applied:
                 try:
-                    synthesized, resolved = synthesize_missing_patch_sections(
+                    synthesized = synthesize_missing_patch_sections(
                         gh,
                         repo=repo,
                         base_ref=str(result.get("base_sha") or ""),
@@ -2961,11 +3051,21 @@ def review_pull(
                     # differ») и манифест видны модели; legacy-поведение.
                     result["blob_fallback_error"] = str(exc)[:300]
                 else:
-                    if synthesized:
-                        raw_diff = raw_diff + "\n" + synthesized
+                    if synthesized.text:
+                        raw_diff = raw_diff + "\n" + synthesized.text
                         blob_fallback_applied = True
-                        blob_fallback_resolved = frozenset(resolved)
-                        result["blob_fallback_files"] = list(resolved)
+                        blob_fallback_resolved = frozenset(synthesized.covered)
+                        blob_fallback_incomplete = frozenset(
+                            synthesized.incomplete
+                        )
+                        if synthesized.covered:
+                            result["blob_fallback_files"] = list(
+                                synthesized.covered
+                            )
+                        if synthesized.incomplete:
+                            result["blob_fallback_incomplete"] = list(
+                                synthesized.incomplete
+                            )
             prepared, truncated = prepare_diff(raw_diff)
             diff_truncated = truncated
             result["diff_truncated"] = truncated
@@ -2981,6 +3081,11 @@ def review_pull(
                         "diff truncated: files API returned no patch "
                         "(binary/too large) for: " + ", ".join(unresolved)
                     )
+            # info-секция modified-файла (incomplete) покрытием не
+            # считается: approve при ней запрещён (fail-closed), даже если
+            # модель его выдала.
+            content_complete = not blob_fallback_incomplete
+            result["content_complete"] = content_complete
             return prepared, truncated
 
         # Сборщик chunk-prompt'ов того же режима: чанкинг не меняет ни
@@ -3394,12 +3499,33 @@ def review_pull(
                             + ("; ".join(details[:MAX_REASONS]) or "no chunk verdict"),
                         ]
                     else:
-                        result["verdict"] = "approve"
-                        result["conclusion"] = "success"
-                        result["reasons"] = [
-                            table,
-                            f"diff chunking: all {total} chunks approve",
-                        ]
+                        if not content_complete:
+                            # Риск 1: approve в chunk-пути требует
+                            # доказанного content_complete, а не голого
+                            # aggregate/finalize: info-секция modified-
+                            # файла или файл манифеста вне источника не
+                            # покрыты ревью. Removed-кейс (полный base
+                            # контент) content_complete не ломает.
+                            blocked = sorted(blob_fallback_incomplete)
+                            result["verdict"] = "reject"
+                            result["conclusion"] = "failure"
+                            result["reasons"] = [
+                                table,
+                                "diff chunking: approve blocked: incomplete "
+                                "content coverage"
+                                + (
+                                    ": " + ", ".join(blocked)
+                                    if blocked
+                                    else ""
+                                ),
+                            ]
+                        else:
+                            result["verdict"] = "approve"
+                            result["conclusion"] = "success"
+                            result["reasons"] = [
+                                table,
+                                f"diff chunking: all {total} chunks approve",
+                            ]
                 else:
                     unit = _run_review_unit(
                         prompt,
@@ -3425,18 +3551,30 @@ def review_pull(
                         result["model"] = str(unit["model"]) or result["model"]
                         result["verdict_stream"] = unit["stream"]
                         verdict = str(unit["verdict"])
-                        finalized = finalize_verdict(
-                            verdict, truncated=diff_truncated
+                        finalized = finalize_coverage_verdict(
+                            verdict,
+                            truncated=diff_truncated,
+                            content_complete=content_complete,
                         )
                         if finalized != verdict:
-                            # Fail-closed контракт усечения: approve запрещён,
-                            # даже если модель его всё равно выдала
-                            # (prompt-инжекция или ошибка модели не должны
-                            # открывать непоказанный хвост).
+                            # Fail-closed контракт покрытия: approve запрещён
+                            # при усечённом diff или неполном покрытии, даже
+                            # если модель его всё равно выдала (prompt-
+                            # инжекция или ошибка модели не должны открывать
+                            # непоказанный хвост).
                             result["verdict"] = "reject"
                             result["conclusion"] = "failure"
                             result["reasons"] = [
-                                "diff truncated: approve запрещён при усечённом diff"
+                                (
+                                    "diff truncated: approve запрещён при "
+                                    "усечённом diff"
+                                )
+                                if diff_truncated
+                                else (
+                                    "content incomplete: approve запрещён "
+                                    "(info-section не покрывает файл или "
+                                    "файл манифеста вне diff-источника)"
+                                )
                             ]
                         else:
                             result["verdict"] = verdict
