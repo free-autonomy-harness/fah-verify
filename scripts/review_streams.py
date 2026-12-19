@@ -3,18 +3,33 @@
 
 Единый источник правды схемы владельца (2026-12-17, канон T43/UVA-12;
 SubQ-поток добавлен по предложению владельца 2026-12-18): потоки
-распределяют одновременные meta-review по разным моделям.
+распределяют одновременные meta-review по разным моделям. Сам список
+декларативен и живёт в ``fah.config.yml`` (``review.streams``); ниже —
+текущая схема владельца:
 
 - Поток 1: ``minimaxai/minimax-m3.1-flash``, затем ``z-ai/glm-5.3-flash``;
 - Поток 2: ``thinkingmachines/inkling-2-small``, затем
   ``mistralai/mistral-large-4-1t-a52b``;
 - Поток 3: ``moonshotai/kimi-k3.1-pro``;
 - Поток 4: ``subq/subq-savant-1.4`` (прямой провайдер SubQ,
-  ``SUBQ_API_KEY`` — безлимитный ключ владельца; префикс ``subq/`` —
-  маркер маршрутизации в meta_review.call_nvidia на
-  https://api.subq.ai/v1/chat/completions).
+  ``SUBQ_API_KEY``; префикс ``subq/`` — маркер маршрутизации в
+  meta_review.call_nvidia на https://api.subq.ai/v1/chat/completions).
 
-NVIDIA-модели (потоки 1–3) работают через ОДИН NVIDIA API key.
+Мульти-ключ (канон MULTI_KEY_SUPPORT 2026-12-19): поток несёт ЯВНЫЙ
+``key_env`` — имя env-переменной со своим ключом. Если ``key_env`` не задан,
+ключ выбирается по маршруту: модели с префиксом ``subq/`` идут на
+``SUBQ_API_KEY``, остальные — на ``REVIEW_API_KEY``. Отсутствующий ключ
+НИКОГДА не подменяется чужим (``KeyUnavailableError``, fail-closed); при
+401 одного ключа цепочка переходит на следующий живой ключ
+(``next_live_key``). Значения ключей не возвращаются и не логируются:
+наружу отдаются только имена.
+
+Список потоков декларативен: ``review.streams`` в ``fah.config.yml``
+(env ``REVIEW_STREAMS`` — явный JSON-override). Число потоков не
+хардкодится. Лимит ключа тоже декларативен: ``providers.<name>.limit``
+(единое имя, O 2026-12-19), env-override ``HARNESS_KEY_LIMIT_<PROVIDER>``:
+слоты = сумма лимитов живых ключей, а не магическая константа.
+
 Свободный SubQ-поток при выборе предпочтительнее lowest-numbered
 (безлимитный провайдер не делит ключ с NVIDIA-очередями) — см.
 ``select_stream``; занят SubQ — работает прежнее lowest-free правило.
@@ -50,11 +65,13 @@ Fail-closed: невалидный конфиг (дубликаты, мусорн
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Iterable, Sequence
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
 
 
 class StreamConfigError(RuntimeError):
@@ -65,6 +82,10 @@ class StreamCapacityError(StreamConfigError):
     """Все потоки ревью заняты: явная fail-closed ошибка выбора (канон UVA-12)."""
 
 
+class KeyUnavailableError(StreamConfigError):
+    """Ключ потока отсутствует: fail-closed, чужой ключ не подставляется."""
+
+
 # Тот же синтаксис model id, что в meta_review._MODEL_NAME_RE: сегменты
 # [A-Za-z0-9][A-Za-z0-9._-]* через "/", пробелы/кавычки/shell-символы/".."
 # запрещены.
@@ -72,9 +93,35 @@ _MODEL_NAME_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$"
 )
 _MAX_MODEL_NAME_CHARS = 128
-_MAX_STREAMS = 16
 _MAX_MODELS_PER_STREAM = 8
 _STREAMS_ENV = "REVIEW_STREAMS"
+
+# ------------------------------------------------------- keys (multi-key)
+# Корневой декларативный конфиг репозитория: список потоков и лимиты
+# ключей. Путь от файла модуля, а не от cwd: тесты и workflow не зависят
+# от рабочей директории.
+CONFIG_PATH = Path(__file__).resolve().parents[1] / "fah.config.yml"
+# Явное env-имя ключа: ASCII uppercase + цифры/подчёркивания. Мусорные
+# имена в конфиге потока — fail-closed (это явная настройка, а не discovery).
+_KEY_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_MAX_KEY_ENV_CHARS = 128
+# Allowlist владельца для нумерованных ключей провайдера: 1..16
+# (MULTI_KEY_SUPPORT). Верхняя граница — это allowlist имён, а не ёмкость:
+# ёмкость считается по живым ключам ниже.
+_KEY_INDEX_MAX = 16
+# Стартовый индекс нумерации семейства декларативен:
+# ``providers.<name>.key_index_start``. Default 1 (NVIDIA: ``_1`` легитимен,
+# Q1/Q2); SubQ объявляет 2 (``SUBQ_API_KEY`` = ключ 1, ``SUBQ_API_KEY_2..16``;
+# ``SUBQ_API_KEY_1`` не существует и игнорируется как мусор).
+_KEY_INDEX_START_DEFAULT = 1
+# Дефолт ключа по маршруту, если поток не задал key_env явно.
+REVIEW_KEY_ENV = "REVIEW_API_KEY"
+SUBQ_KEY_ENV = "SUBQ_API_KEY"
+# Единое имя env-override лимита провайдера (O 2026-12-19):
+# HARNESS_KEY_LIMIT_<PROVIDER>; источник истины — providers.<p>.limit.
+_KEY_LIMIT_ENV_PREFIX = "HARNESS_KEY_LIMIT_"
+_SUBQ_MODEL_PREFIX = "subq/"
+_ROUTE_KEY_ENV = {"subq": SUBQ_KEY_ENV, "nvidia": REVIEW_KEY_ENV}
 
 # ---------------------------------------------------------------- leases
 # Check run-lease резервирует поток на время активного meta-review.
@@ -91,42 +138,22 @@ LEASE_TTL_SECONDS = 2700
 LEASE_MAX_ATTEMPTS = 3
 
 _TITLE_STREAM_RE = re.compile(r"\bstream=(\d+)\b")
+# key_env в заголовке lease — только ИМЯ ключа (значение туда не попадает):
+# по нему считается занятость ключа без чтения секретов.
+_TITLE_KEY_ENV_RE = re.compile(r"\bkey_env=([A-Z][A-Z0-9_]*)\b")
 
 
 @dataclass(frozen=True)
 class ReviewStream:
-    """Один поток ревью: номер и упорядоченный список моделей (primary → fallback)."""
+    """Один поток ревью: номер, модели (primary → fallback) и key_env.
+
+    ``key_env`` — явное имя env-переменной ключа потока; ``None`` означает
+    маршрутный default (``stream_key_env``), а не подстановку чужого ключа.
+    """
 
     stream_id: int
     models: tuple[str, ...]
-
-
-# Схема владельца от 2026-12-17. Порядок моделей внутри потока = приоритет
-# failover внутри потока; порядок потоков = приоритет failover между потоками.
-DEFAULT_STREAMS: tuple[ReviewStream, ...] = (
-    ReviewStream(
-        stream_id=1,
-        models=(
-            "minimaxai/minimax-m3.1-flash",
-            "z-ai/glm-5.3-flash",
-        ),
-    ),
-    ReviewStream(
-        stream_id=2,
-        models=(
-            "thinkingmachines/inkling-2-small",
-            "mistralai/mistral-large-4-1t-a52b",
-        ),
-    ),
-    ReviewStream(
-        stream_id=3,
-        models=("moonshotai/kimi-k3.1-pro",),
-    ),
-    ReviewStream(
-        stream_id=4,
-        models=("subq/subq-savant-1.4",),
-    ),
-)
+    key_env: str | None = None
 
 
 def _validate_model_name(name: object, *, field: str) -> str:
@@ -150,13 +177,500 @@ def _validate_model_name(name: object, *, field: str) -> str:
     return text
 
 
+def _validate_key_env(name: object, *, field: str) -> str:
+    """Валидировать явное env-имя ключа; мусор — StreamConfigError.
+
+    Имя ключа — это только имя: значения здесь не принимаются и не
+    возвращаются. Мусор (lowercase, пробелы, ``..``, слишком длинное)
+    отклоняется, а не «нормализуется». Само невалидное значение в ошибку
+    не попадает: в поле имени может оказаться секрет, а значения не
+    логируются.
+    """
+    if not isinstance(name, str):
+        raise StreamConfigError(
+            f"invalid {field}: key env name must be a string"
+        )
+    text = name.strip()
+    if (
+        not text
+        or len(text) > _MAX_KEY_ENV_CHARS
+        or not _KEY_ENV_RE.fullmatch(text)
+    ):
+        raise StreamConfigError(
+            f"invalid {field}: expected an env name like "
+            "'SUBQ_API_KEY_2' (uppercase ASCII letters, digits, underscore)"
+        )
+    return text
+
+
+def stream_provider(stream: ReviewStream) -> str:
+    """Провайдер потока по маршруту его моделей: ``subq`` или ``nvidia``.
+
+    Поток с хотя бы одной SubQ-моделью считается SubQ-потоком: префикс
+    ``subq/`` в meta_review означает прямой маршрут на api.subq.ai.
+    """
+    if any(model.startswith(_SUBQ_MODEL_PREFIX) for model in stream.models):
+        return "subq"
+    return "nvidia"
+
+
+def stream_key_env(stream: ReviewStream) -> str:
+    """Env-имя ключа потока: явный ``key_env`` или default маршрута.
+
+    Default маршрута не является подстановкой «чужого» ключа: это
+    объявленный маршрут провайдера (SubQ → ``SUBQ_API_KEY``, NVIDIA →
+    ``REVIEW_API_KEY``). Отсутствие ключа проверяет ``resolve_stream_key``.
+    """
+    if stream.key_env is not None:
+        return stream.key_env
+    return _ROUTE_KEY_ENV[stream_provider(stream)]
+
+
+def resolve_stream_key(
+    stream: ReviewStream, env: Mapping[str, str]
+) -> str:
+    """Env-имя живого ключа потока; нет ключа — KeyUnavailableError.
+
+    Возвращается ТОЛЬКО имя. Ключ другого потока/провайдера не
+    подставляется даже при его наличии: подмена запрещена каноном.
+    """
+    name = stream_key_env(stream)
+    if str(env.get(name) or "").strip():
+        return name
+    raise KeyUnavailableError(
+        f"stream {stream.stream_id}: key env {name} is not set; "
+        "a missing key is never substituted with another key"
+    )
+
+
+def discover_key_envs(
+    env: Mapping[str, str],
+    base_name: str,
+    *,
+    start_index: int = _KEY_INDEX_START_DEFAULT,
+) -> list[str]:
+    """Живые env-имена ключей провайдера в каноническом порядке (только имена).
+
+    ``base_name`` (ключ 1) первым, затем ``_<start_index>..16`` по
+    возрастанию (allowlist владельца). Стартовый индекс provider-aware и
+    декларативен (``providers.<name>.key_index_start``): NVIDIA начинает с
+    ``_1`` (Q1/Q2), SubQ — с ``_2`` (``SUBQ_API_KEY`` = ключ 1;
+    ``SUBQ_API_KEY_1`` не существует и игнорируется как мусор). Пустые
+    значения и мусорные имена (не ASCII-цифры, ``0``, ``>16``, leading zero,
+    lowercase) игнорируются: опрашиваются только канонические имена.
+    Одинаковое ЗНАЧЕНИЕ под двумя именами (alias одного ключа) считается
+    одним слотом; значения не возвращаются и не логируются. Срез на 10
+    отсутствует: потоки/ключи не теряются.
+    """
+    base = _validate_key_env(base_name, field="key family")
+    if (
+        isinstance(start_index, bool)
+        or not isinstance(start_index, int)
+        or not 1 <= start_index <= _KEY_INDEX_MAX
+    ):
+        raise StreamConfigError(
+            f"invalid key index start for family {base}: expected an "
+            f"integer 1..{_KEY_INDEX_MAX}"
+        )
+    seen_values: list[str] = []
+    names: list[str] = []
+    for name in [base] + [
+        f"{base}_{index}"
+        for index in range(start_index, _KEY_INDEX_MAX + 1)
+    ]:
+        value = str(env.get(name) or "").strip()
+        if not value:
+            continue
+        if value in seen_values:
+            # Alias того же ключа: ёмкость не удваивается.
+            continue
+        seen_values.append(value)
+        names.append(name)
+    return names
+
+
+def key_identity_map(
+    env: Mapping[str, str], names: Iterable[str]
+) -> dict[str, str]:
+    """Имя ключа → каноническая identity (по ЗНАЧЕНИЮ, не по имени).
+
+    Один и тот же секрет под разными именами (alias, например
+    ``REVIEW_API_KEY`` и ``NVIDIA_API_KEY_2``) обязан считаться ОДНИМ ключом
+    во всех местах учёта ёмкости, иначе лимит удваивается. Представитель
+    группы детерминирован: первое имя в отсортированном наборе. Значения
+    сравниваются только внутри функции и никогда не возвращаются и не
+    логируются; наружу отдаются имена.
+    """
+    ordered = sorted(
+        {
+            _validate_key_env(name, field="key identity")
+            for name in names
+        }
+    )
+    by_value: dict[str, str] = {}
+    identity: dict[str, str] = {}
+    for name in ordered:
+        value = str(env.get(name) or "").strip()
+        if not value:
+            # Нет живого значения: имя остаётся своей identity.
+            identity[name] = name
+            continue
+        identity[name] = by_value.setdefault(value, name)
+    return identity
+
+
+def _provider_limit_env(provider: str) -> str:
+    """Env-override имени лимита провайдера: ``HARNESS_KEY_LIMIT_<PROVIDER>``."""
+    suffix = re.sub(r"[^A-Za-z0-9]+", "_", str(provider)).upper()
+    return f"{_KEY_LIMIT_ENV_PREFIX}{suffix}"
+
+
+def provider_limits(
+    config: Mapping[str, Any], env: Mapping[str, str] | None = None
+) -> dict[str, int]:
+    """Декларативные лимиты задач на ключ: ``providers.<name>.limit``.
+
+    Единое имя лимита (O 2026-12-19): ``limit`` в fah.config.yml —
+    источник истины; env ``HARNESS_KEY_LIMIT_<PROVIDER>`` перекрывает его
+    для workflow без файла. Значение обязано быть положительным int (bool
+    не число); отсутствие лимита у объявленного провайдера — fail-closed,
+    а не молчаливая константа. Env неизвестного провайдера и мусорное
+    значение env — fail-closed; значения env в ошибку не попадают.
+    """
+    if not isinstance(config, Mapping):
+        raise StreamConfigError(
+            f"invalid config {config!r}: expected a mapping"
+        )
+    providers = config.get("providers")
+    if not isinstance(providers, Mapping) or not providers:
+        raise StreamConfigError("config has no providers section")
+    source = env if env is not None else os.environ
+    declared = {str(provider) for provider in providers}
+    known_envs = {_provider_limit_env(name) for name in declared}
+    for raw_name in source:
+        name = str(raw_name)
+        if name.startswith(_KEY_LIMIT_ENV_PREFIX) and name not in known_envs:
+            raise StreamConfigError(
+                f"env {name} does not match any declared provider "
+                f"({', '.join(sorted(declared))})"
+            )
+    limits: dict[str, int] = {}
+    for provider, entry in providers.items():
+        name = str(provider)
+        if not isinstance(entry, Mapping):
+            raise StreamConfigError(
+                f"provider {name!r}: expected a mapping"
+            )
+        raw = entry.get("limit")
+        override = str(source.get(_provider_limit_env(name)) or "").strip()
+        if override:
+            if not re.fullmatch(r"[0-9]+", override) or int(override) < 1:
+                raise StreamConfigError(
+                    f"env {_provider_limit_env(name)} must be a positive "
+                    "integer"
+                )
+            raw = int(override)
+        if raw is None:
+            if (
+                entry.get("key_family") is not None
+                or entry.get("secret") is not None
+            ):
+                raise StreamConfigError(
+                    f"provider {name!r}: limit is required for a provider "
+                    "with keys (providers.<provider>.limit or "
+                    f"{_provider_limit_env(name)})"
+                )
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            raise StreamConfigError(
+                f"provider {name!r}: limit must be a positive integer"
+            )
+        limits[name] = raw
+    return limits
+
+
+def _key_family(name: str) -> str:
+    """Семейство env-имени ключа: ``SUBQ_API_KEY_2`` → ``SUBQ_API_KEY``.
+
+    Только имя, без значения: суффикс ``_<digits>`` отбрасывается.
+    """
+    validated = _validate_key_env(name, field="key env")
+    match = re.fullmatch(r"(.*?)_([0-9]+)", validated)
+    return match.group(1) if match else validated
+
+
+def _provider_of_key(
+    name: str, config: Mapping[str, Any]
+) -> str | None:
+    """Провайдер ключа по декларативным семействам имён (или None)."""
+    family = _key_family(name)
+    providers = config.get("providers") if isinstance(config, Mapping) else None
+    if not isinstance(providers, Mapping):
+        return None
+    for provider, entry in providers.items():
+        if not isinstance(entry, Mapping):
+            continue
+        bases = {
+            str(entry.get("key_family") or "").strip(),
+            str(entry.get("secret") or "").strip(),
+        }
+        if family in bases:
+            return str(provider)
+    return None
+
+
+def stream_key_limits(
+    streams: Sequence[ReviewStream],
+    config: Mapping[str, Any],
+    *,
+    identity: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, int]:
+    """Декларативный лимит задач на ключ для каждого ``key_env`` потоков.
+
+    Провайдер ключа определяется по семейству имени (``providers.*.
+    key_family``/``secret``), иначе по маршруту потока. Лимит берётся из
+    ``providers.<provider>.limit`` (env-override
+    ``HARNESS_KEY_LIMIT_<PROVIDER>``). Нет объявленного лимита — fail-closed:
+    магическая константа не подставляется.
+
+    ``identity`` (см. ``key_identity_map``) схлопывает alias-имена одного
+    ключа: одно значение под двумя именами даёт ОДИН лимит, а не 2×. Если
+    alias-имена объявляют разные лимиты (разные провайдеры) — fail-closed.
+    """
+    limits = provider_limits(config, env)
+    result: dict[str, int] = {}
+    for stream in validate_streams(streams):
+        name = stream_key_env(stream)
+        provider = _provider_of_key(name, config) or stream_provider(stream)
+        if provider not in limits:
+            raise StreamConfigError(
+                f"stream {stream.stream_id}: key {name} has no declarative "
+                f"limit (provider {provider!r})"
+            )
+        canonical = (
+            str(identity.get(name) or name) if identity is not None else name
+        )
+        limit = limits[provider]
+        if canonical in result and result[canonical] != limit:
+            raise StreamConfigError(
+                f"alias key names {canonical} and {name} declare different "
+                "limits"
+            )
+        result[canonical] = limit
+    return result
+
+
+def provider_capacity(
+    env: Mapping[str, str], config: Mapping[str, Any]
+) -> dict[str, int]:
+    """Ёмкость задач по провайдерам: сумма лимитов ЖИВЫХ ключей.
+
+    Например SubQ с лимитом 5 и двумя живыми ключами даёт 10, без ключей —
+    0 (прежний коридор решает вызывающий). Имена берутся из allowlist
+    ``base + _<key_index_start>..16`` через ``discover_key_envs``
+    (``key_family``, иначе ``secret``; стартовый индекс семейства —
+    ``key_index_start``, NVIDIA 1, SubQ 2); значения ключей не покидают
+    функцию.
+    """
+    providers = config.get("providers") if isinstance(config, Mapping) else None
+    if not isinstance(providers, Mapping) or not providers:
+        raise StreamConfigError("config has no providers section")
+    limits = provider_limits(config, env)
+    capacity: dict[str, int] = {}
+    for provider, entry in providers.items():
+        name = str(provider)
+        if not isinstance(entry, Mapping):
+            raise StreamConfigError(f"provider {name!r}: expected a mapping")
+        base = entry.get("key_family") or entry.get("secret")
+        if base is None:
+            continue
+        family = _validate_key_env(base, field=f"provider {name} key family")
+        limit = limits.get(name)
+        if limit is None:
+            raise StreamConfigError(
+                f"provider {name!r} has a key family but no declarative "
+                "limit (providers.<provider>.limit)"
+            )
+        capacity[name] = limit * len(
+            discover_key_envs(
+                env,
+                family,
+                start_index=entry.get(
+                    "key_index_start", _KEY_INDEX_START_DEFAULT
+                ),
+            )
+        )
+    return capacity
+
+
+def key_failover_chain(
+    streams: Sequence[ReviewStream],
+    stream_ids: Iterable[int],
+    *,
+    identity: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Уникальные env-имена ключей в порядке цепочки потоков (только имена).
+
+    ``identity`` (см. ``key_identity_map``) схлопывает alias-имена одного
+    ключа: один ключ не повторяется в цепочке под разными именами.
+    """
+    ordered = validate_streams(streams)
+    by_id = {stream.stream_id: stream for stream in ordered}
+    chain: list[str] = []
+    for stream_id in stream_ids:
+        if stream_id not in by_id:
+            raise StreamConfigError(
+                f"unknown review stream {stream_id!r} in key failover chain"
+            )
+        name = stream_key_env(by_id[stream_id])
+        canonical = (
+            str(identity.get(name) or name) if identity is not None else name
+        )
+        if canonical not in chain:
+            chain.append(canonical)
+    return chain
+
+
+def next_live_key(
+    env: Mapping[str, str],
+    failed_key_env: str,
+    candidates: Iterable[str],
+) -> str | None:
+    """Следующий живой ключ после отказа одного (401): только имя или None.
+
+    Отказ одного ключа не фатален: перебираем кандидатов по порядку,
+    пропуская отказавший, его alias-имена (то же ЗНАЧЕНИЕ под другим
+    именем — это тот же ключ) и пустые env. Никакое значение не читается
+    наружу и не логируется.
+    """
+    failed = _validate_key_env(failed_key_env, field="failed key env")
+    failed_value = str(env.get(failed) or "").strip()
+    for candidate in candidates:
+        name = _validate_key_env(candidate, field="candidate key env")
+        if name == failed:
+            continue
+        value = str(env.get(name) or "").strip()
+        if not value:
+            continue
+        if failed_value and value == failed_value:
+            # Alias того же ключа: 401 повторится, это не новый ключ.
+            continue
+        return name
+    return None
+
+
+def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Прочитать декларативный ``fah.config.yml`` (имена/очереди/лимиты).
+
+    PyYAML импортируется лениво: модуль остаётся импортируемым без него,
+    а отсутствие зависимости при реальном чтении конфига — явная
+    fail-closed ошибка с причиной, не молчаливый default.
+    """
+    config_path = Path(path) if path is not None else CONFIG_PATH
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise StreamConfigError(
+            f"cannot read declarative config {config_path}: {exc}"
+        ) from exc
+    try:
+        import yaml  # noqa: PLC0415 — ленивый импорт: не тянуть yaml без нужды
+    except ImportError as exc:
+        raise StreamConfigError(
+            "PyYAML is required to read fah.config.yml; install "
+            "'PyYAML>=6.0,<7' or pass REVIEW_STREAMS explicitly"
+        ) from exc
+    try:
+        payload = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise StreamConfigError(
+            f"invalid YAML in {config_path}: {exc}"
+        ) from exc
+    if payload is None:
+        return {}
+    if not isinstance(payload, dict):
+        raise StreamConfigError(
+            f"invalid config {config_path}: expected a mapping"
+        )
+    return payload
+
+
+def _streams_from_payload(
+    payload: object, *, source: str
+) -> tuple[ReviewStream, ...]:
+    """Строгий разбор списка потоков из JSON/YAML (общий для env и config)."""
+    if not isinstance(payload, list) or not payload:
+        raise StreamConfigError(
+            f"invalid {source}: expected a non-empty array of streams"
+        )
+    streams: list[ReviewStream] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            # Без repr элемента: в конфиге мог оказаться секрет.
+            raise StreamConfigError(
+                f"invalid {source} entry: expected an object with "
+                "stream_id/models/key_env"
+            )
+        unknown = set(item) - {"stream_id", "models", "key_env"}
+        if unknown:
+            raise StreamConfigError(
+                f"invalid {source} entry: unknown fields {sorted(unknown)}; "
+                "expected stream_id/models/key_env"
+            )
+        sid = item.get("stream_id")
+        models = item.get("models")
+        if isinstance(models, str) or not isinstance(models, list) or not models:
+            raise StreamConfigError(
+                f"invalid {source} entry stream_id={sid!r}: "
+                "models must be a non-empty array of strings"
+            )
+        key_env = item.get("key_env")
+        if key_env is not None:
+            key_env = _validate_key_env(key_env, field=f"{source} key_env")
+        streams.append(
+            ReviewStream(
+                stream_id=sid, models=tuple(models), key_env=key_env
+            )
+        )
+    return validate_streams(streams)
+
+
+def config_streams(config: Mapping[str, Any]) -> tuple[ReviewStream, ...]:
+    """Потоки из декларативного конфига (``review.streams``)."""
+    if not isinstance(config, Mapping):
+        raise StreamConfigError(
+            f"invalid config {config!r}: expected a mapping"
+        )
+    review = config.get("review")
+    if not isinstance(review, Mapping):
+        raise StreamConfigError(
+            "config has no review section; streams must be declared in "
+            "fah.config.yml (review.streams)"
+        )
+    return _streams_from_payload(review.get("streams"), source="review.streams")
+
+
+def default_streams(
+    config: Mapping[str, Any] | None = None,
+) -> tuple[ReviewStream, ...]:
+    """Декларативные потоки по умолчанию (fah.config.yml), без константы 4."""
+    return config_streams(load_config() if config is None else config)
+
+
 def validate_streams(streams: Sequence[ReviewStream]) -> tuple[ReviewStream, ...]:
     """Строгая валидация списка потоков; любое нарушение — StreamConfigError.
 
     Требования: список непустой; stream_id — уникальные положительные int
     (bool не считается int); у каждого потока непустой список валидных
-    model id; одна модель не может входить в два потока (иначе «занятость»
-    потока перестаёт означать занятость модели).
+    model id и валидный ``key_env`` (если задан). Верхней границы числа
+    потоков нет: оно декларативно и не должно терять потоки срезом.
+
+    Одна модель МОЖЕТ входить в разные потоки: поток — это слот
+    одновременности (lease), а модель с ключом может выдерживать несколько
+    задач (SubQ 5 на ключ); ёмкость ограничивает ключ, а не имя модели.
+    Повтор модели в одном потоке бессмыслен и отсекается через
+    ``_MAX_MODELS_PER_STREAM``/дедуп цепочки meta_review.
     """
     if isinstance(streams, (str, bytes)) or not isinstance(streams, Sequence):
         raise StreamConfigError(
@@ -164,12 +678,7 @@ def validate_streams(streams: Sequence[ReviewStream]) -> tuple[ReviewStream, ...
         )
     if not streams:
         raise StreamConfigError("streams list is empty")
-    if len(streams) > _MAX_STREAMS:
-        raise StreamConfigError(
-            f"too many streams ({len(streams)}); maximum is {_MAX_STREAMS}"
-        )
     seen_ids: set[int] = set()
-    seen_models: dict[str, int] = {}
     for stream in streams:
         if not isinstance(stream, ReviewStream):
             raise StreamConfigError(
@@ -183,6 +692,8 @@ def validate_streams(streams: Sequence[ReviewStream]) -> tuple[ReviewStream, ...
         if sid in seen_ids:
             raise StreamConfigError(f"duplicate stream id {sid}")
         seen_ids.add(sid)
+        if stream.key_env is not None:
+            _validate_key_env(stream.key_env, field=f"stream {sid} key_env")
         if isinstance(stream.models, str) or not isinstance(stream.models, tuple):
             raise StreamConfigError(
                 f"stream {sid}: models must be a tuple of model ids"
@@ -196,24 +707,27 @@ def validate_streams(streams: Sequence[ReviewStream]) -> tuple[ReviewStream, ...
             )
         for model in stream.models:
             _validate_model_name(model, field=f"stream {sid} model")
-            if model in seen_models and seen_models[model] != sid:
-                raise StreamConfigError(
-                    f"model {model!r} appears in both stream "
-                    f"{seen_models[model]} and stream {sid}"
-                )
-            seen_models.setdefault(model, sid)
     return tuple(streams)
 
 
-def parse_streams(raw: str | None) -> tuple[ReviewStream, ...]:
-    """Разобрать конфиг потоков из JSON (env ``REVIEW_STREAMS``) или default.
+def parse_streams(
+    raw: str | None,
+    *,
+    config: Mapping[str, Any] | None = None,
+    config_path: str | os.PathLike[str] | None = None,
+) -> tuple[ReviewStream, ...]:
+    """Разобрать конфиг потоков из JSON (env ``REVIEW_STREAMS``) или конфига.
 
-    ``None``/пустая строка → ``DEFAULT_STREAMS``. Заданное значение — строго
-    JSON-массив ``[{"stream_id": 1, "models": ["a/b", ...]}, ...]``; любой
-    мусор — StreamConfigError (fail-closed), а не молчаливый default.
+    ``None``/пустая строка → декларативные потоки ``fah.config.yml``
+    (``review.streams``; ``config``/``config_path`` — для явного источника).
+    Заданное значение — строго JSON-массив
+    ``[{"stream_id": 1, "models": ["a/b", ...], "key_env": "..."}, ...]``;
+    любой мусор — StreamConfigError (fail-closed), а не молчаливый default.
     """
     if raw is None or not str(raw).strip():
-        return validate_streams(DEFAULT_STREAMS)
+        if config is None:
+            config = load_config(config_path)
+        return config_streams(config)
     text = str(raw)
     try:
         payload = json.loads(text)
@@ -221,37 +735,11 @@ def parse_streams(raw: str | None) -> tuple[ReviewStream, ...]:
         raise StreamConfigError(
             f"invalid {_STREAMS_ENV} {text[:200]!r}: not valid JSON: {exc}"
         ) from exc
-    if not isinstance(payload, list) or not payload:
-        raise StreamConfigError(
-            f"invalid {_STREAMS_ENV}: expected a non-empty JSON array"
-        )
-    streams: list[ReviewStream] = []
-    for item in payload:
-        if not isinstance(item, dict):
-            raise StreamConfigError(
-                f"invalid {_STREAMS_ENV} entry {item!r}: expected an object"
-            )
-        unknown = set(item) - {"stream_id", "models"}
-        if unknown:
-            raise StreamConfigError(
-                f"invalid {_STREAMS_ENV} entry: unknown fields "
-                f"{sorted(unknown)}; expected stream_id/models"
-            )
-        sid = item.get("stream_id")
-        models = item.get("models")
-        if isinstance(models, str) or not isinstance(models, list) or not models:
-            raise StreamConfigError(
-                f"invalid {_STREAMS_ENV} entry {item!r}: "
-                "models must be a non-empty JSON array of strings"
-            )
-        streams.append(ReviewStream(stream_id=sid, models=tuple(models)))
-    return validate_streams(streams)
+    return _streams_from_payload(payload, source=_STREAMS_ENV)
 
 
 def load_streams(env: dict[str, str] | None = None) -> tuple[ReviewStream, ...]:
-    """Потоки из env (``REVIEW_STREAMS``) или default; мусор — StreamConfigError."""
-    import os
-
+    """Потоки из env (``REVIEW_STREAMS``) или fah.config.yml; мусор — ошибка."""
     source = env if env is not None else os.environ
     return parse_streams(source.get(_STREAMS_ENV))
 
@@ -318,7 +806,7 @@ def ordered_stream_ids(
     неизвестные номера — StreamConfigError.
     """
     ordered = validate_streams(
-        streams if streams is not None else DEFAULT_STREAMS
+        streams if streams is not None else load_streams()
     )
     known = {s.stream_id for s in ordered}
     if isinstance(primary_stream_id, bool) or not isinstance(
@@ -408,10 +896,12 @@ def parse_leases(
         if sid < 1:
             continue
         external_id = str(run.get("external_id") or "")
+        key_match = _TITLE_KEY_ENV_RE.search(str(title or ""))
         leases.append(
             {
                 "lease_id": raw_id,
                 "stream": sid,
+                "key_env": key_match.group(1) if key_match else "",
                 "created_at": created,
                 "run_id": external_id,
             }
@@ -429,9 +919,94 @@ def busy_stream_ids(leases: Iterable[dict[str, Any]]) -> set[int]:
     return busy
 
 
+def busy_key_counts(
+    leases: Iterable[dict[str, Any]],
+    streams: Sequence[ReviewStream] | None = None,
+    *,
+    identity: Mapping[str, str] | None = None,
+) -> dict[str, int]:
+    """Занятость по env-именам ключей из активных lease'ов (только имена).
+
+    ``key_env`` lease'а берётся из заголовка; старые lease'ы без него
+    относятся к ключу своего потока по декларативной схеме. Неизвестный
+    поток без key_env пропускается (stream-занятость он всё равно держит
+    через ``busy_stream_ids``).
+
+    ``identity`` (см. ``key_identity_map``) схлопывает alias-имена одного
+    ключа: две lease'а на одно значение под разными именами считаются как
+    две задачи ОДНОГО ключа, а не двух разных.
+    """
+    ordered = validate_streams(
+        streams if streams is not None else load_streams()
+    )
+    by_id = {stream.stream_id: stream for stream in ordered}
+    counts: dict[str, int] = {}
+    for lease in leases:
+        if not isinstance(lease, dict):
+            continue
+        name = str(lease.get("key_env") or "")
+        if not name:
+            sid = lease.get("stream")
+            stream = by_id.get(sid) if isinstance(sid, int) else None
+            if stream is None:
+                continue
+            name = stream_key_env(stream)
+        name = _validate_key_env(name, field="lease key_env")
+        canonical = (
+            str(identity.get(name) or name) if identity is not None else name
+        )
+        counts[canonical] = counts.get(canonical, 0) + 1
+    return counts
+
+
+def _busy_ids(busy_stream_ids: Iterable[int]) -> set[int]:
+    busy: set[int] = set()
+    for raw in busy_stream_ids:
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            raise StreamConfigError(
+                f"invalid busy stream id {raw!r}: expected a positive integer"
+            )
+        busy.add(raw)
+    return busy
+
+
+def _validated_key_limits(
+    key_limits: Mapping[str, int] | None,
+    busy_key_counts: Mapping[str, int] | None,
+) -> tuple[dict[str, int] | None, dict[str, int]]:
+    """Проверить декларативные лимиты и занятость ключей (только имена/числа)."""
+    if key_limits is None:
+        return None, {}
+    if not isinstance(key_limits, Mapping):
+        raise StreamConfigError(
+            f"invalid key limits {key_limits!r}: expected a mapping"
+        )
+    limits: dict[str, int] = {}
+    for raw_name, raw_limit in key_limits.items():
+        name = _validate_key_env(raw_name, field="key limit")
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise StreamConfigError(
+                f"invalid key limit for {name}: expected a positive integer"
+            )
+        limits[name] = raw_limit
+    counts: dict[str, int] = {}
+    for raw_name, raw_count in (busy_key_counts or {}).items():
+        name = _validate_key_env(raw_name, field="busy key")
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
+            raise StreamConfigError(
+                f"invalid busy count for {name}: expected a non-negative integer"
+            )
+        counts[name] = raw_count
+    return limits, counts
+
+
 def select_stream(
     busy_stream_ids: Iterable[int],
     streams: Sequence[ReviewStream] | None = None,
+    *,
+    key_limits: Mapping[str, int] | None = None,
+    busy_key_counts: Mapping[str, int] | None = None,
+    identity: Mapping[str, str] | None = None,
 ) -> int:
     """Свободный поток: сначала SubQ (если есть и свободен), иначе с
     наименьшим номером; исчерпание — StreamCapacityError.
@@ -441,29 +1016,57 @@ def select_stream(
     (предложение владельца 2026-12-18): безлимитный провайдер отдельным
     ключом не делит очередь с NVIDIA, поэтому его свободный поток
     предпочтительнее; занят он — действует lowest-free как раньше.
+
+    ``key_limits`` (декларативные лимиты задач на ключ) и
+    ``busy_key_counts`` (занятость по именам ключей из lease'ов) включают
+    мульти-ключевую ёмкость: поток с исчерпанным ключом пропускается, но
+    ключ не подменяется чужим. ``identity`` (см. ``key_identity_map``)
+    канонизирует имя ключа потока ДО обоих lookup'ов: alias-имена одного
+    ключа не дают ложного «нет лимита». ``None`` (default) — прежнее
+    поведение только по потокам.
     """
     ordered = validate_streams(
-        streams if streams is not None else DEFAULT_STREAMS
+        streams if streams is not None else load_streams()
     )
-    busy: set[int] = set()
-    for raw in busy_stream_ids:
-        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
-            raise StreamConfigError(
-                f"invalid busy stream id {raw!r}: expected a positive integer"
-            )
-        busy.add(raw)
-    for stream in ordered:
+    busy = _busy_ids(busy_stream_ids)
+    limits, key_busy = _validated_key_limits(key_limits, busy_key_counts)
+
+    def available(stream: ReviewStream) -> bool:
         if stream.stream_id in busy:
-            continue
-        if any(m.startswith("subq/") for m in stream.models):
+            return False
+        if limits is None:
+            return True
+        name = stream_key_env(stream)
+        canonical = (
+            str(identity.get(name) or name) if identity is not None else name
+        )
+        limit = limits.get(canonical)
+        if limit is None:
+            raise StreamConfigError(
+                f"stream {stream.stream_id}: key {canonical} has no "
+                "declarative limit"
+            )
+        return key_busy.get(canonical, 0) < limit
+
+    for stream in ordered:
+        if available(stream) and stream_provider(stream) == "subq":
             return stream.stream_id
     for stream in ordered:
-        if stream.stream_id not in busy:
+        if available(stream):
             return stream.stream_id
     known = ", ".join(str(s.stream_id) for s in ordered)
+    key_note = ""
+    if limits is not None:
+        key_note = (
+            "; keys busy/limit: "
+            + ", ".join(
+                f"{name} {key_busy.get(name, 0)}/{limits[name]}"
+                for name in sorted(limits)
+            )
+        )
     raise StreamCapacityError(
         "all review streams are busy "
-        f"(occupied: {sorted(busy)}; known streams: {known}); "
+        f"(occupied: {sorted(busy)}; known streams: {known}{key_note}); "
         "no free stream — выбор невозможен, нужен свободный поток"
     )
 
@@ -473,16 +1076,23 @@ def select_review_stream(
     payload_stream: int | str | None,
     busy_stream_ids: Iterable[int],
     streams: Sequence[ReviewStream] | None = None,
+    key_limits: Mapping[str, int] | None = None,
+    busy_key_counts: Mapping[str, int] | None = None,
+    identity: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Выбор потока по ФАКТИЧЕСКИ занятым id (lease'и) — без аппроксимаций.
 
     Возвращает машиночитаемый выбор с audit-метаданными::
 
-        {"stream": 2, "stream_source": "payload",
+        {"stream": 2, "stream_source": "payload", "key_env": "SUBQ_API_KEY",
          "busy_stream_ids": [1], "fallback_streams": "1,3"}
 
     - выбранный поток — всегда lowest free по переданному множеству
       занятых (канон UVA-12); все заняты → ``StreamCapacityError``;
+    - ``key_limits``/``busy_key_counts`` учитывают ёмкость ключа (см.
+      ``select_stream``), ``identity`` канонизирует alias-имена;
+      ``key_env`` выбранного потока возвращается для аудита (только имя,
+      без значения);
     - ``payload_stream`` (выбор dispatcher'а) — предпочтение: если он
       совпал с lowest free, ``stream_source=payload``; если dispatcher
       выбрал занятый/не-минимальный поток, ревьюер берёт lowest free
@@ -490,16 +1100,16 @@ def select_review_stream(
     - без payload — ``stream_source=computed``.
     """
     ordered = validate_streams(
-        streams if streams is not None else DEFAULT_STREAMS
+        streams if streams is not None else load_streams()
     )
-    busy: set[int] = set()
-    for raw in busy_stream_ids:
-        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
-            raise StreamConfigError(
-                f"invalid busy stream id {raw!r}: expected a positive integer"
-            )
-        busy.add(raw)
-    chosen = select_stream(busy, ordered)
+    busy = _busy_ids(busy_stream_ids)
+    chosen = select_stream(
+        busy,
+        ordered,
+        key_limits=key_limits,
+        busy_key_counts=busy_key_counts,
+        identity=identity,
+    )
     normalized_payload: int | None = None
     if payload_stream is not None and (
         not isinstance(payload_stream, str) or payload_stream.strip()
@@ -529,6 +1139,7 @@ def select_review_stream(
     return {
         "stream": chosen,
         "stream_source": source,
+        "key_env": stream_key_env(stream_by_id(ordered, chosen)),
         "busy_stream_ids": sorted(busy),
         "fallback_streams": ",".join(str(s) for s in fallbacks),
     }

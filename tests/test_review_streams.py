@@ -20,21 +20,35 @@ sys.path.insert(0, str(SCRIPTS))
 
 import review_streams  # noqa: E402
 from review_streams import (  # noqa: E402
-    DEFAULT_STREAMS,
     LEASE_CHECK_NAME,
     LEASE_TTL_SECONDS,
+    KeyUnavailableError,
     ReviewStream,
     StreamCapacityError,
     StreamConfigError,
+    busy_key_counts,
     busy_stream_ids,
+    config_streams,
+    default_streams,
+    discover_key_envs,
+    key_failover_chain,
+    key_identity_map,
+    load_config,
+    next_live_key,
     ordered_stream_ids,
     parse_leases,
     parse_stream_ids,
     parse_streams,
+    provider_capacity,
+    provider_limits,
     resolve_lease_race,
+    resolve_stream_key,
     select_review_stream,
     select_stream,
     stream_by_id,
+    stream_key_env,
+    stream_key_limits,
+    stream_provider,
     validate_streams,
 )
 
@@ -65,10 +79,11 @@ def _lease(
 
 class DefaultStreamsTest(unittest.TestCase):
     def test_owner_stream_scheme_exact_models_and_order(self) -> None:
-        # Схема владельца: потоки 1–3 — NVIDIA-модели через один NVIDIA
-        # API key; поток 4 — SubQ (прямой провайдер, отдельный ключ).
+        # Схема владельца: потоки 1–3 — NVIDIA-модели через NVIDIA-ключ;
+        # поток 4 — SubQ (прямой провайдер, отдельный ключ). Список
+        # декларативен (fah.config.yml), в коде константы 4 нет.
         self.assertEqual(
-            DEFAULT_STREAMS,
+            default_streams(),
             (
                 ReviewStream(
                     stream_id=1,
@@ -76,6 +91,7 @@ class DefaultStreamsTest(unittest.TestCase):
                         "minimaxai/minimax-m3.1-flash",
                         "z-ai/glm-5.3-flash",
                     ),
+                    key_env="REVIEW_API_KEY",
                 ),
                 ReviewStream(
                     stream_id=2,
@@ -83,16 +99,53 @@ class DefaultStreamsTest(unittest.TestCase):
                         "thinkingmachines/inkling-2-small",
                         "mistralai/mistral-large-4-1t-a52b",
                     ),
+                    key_env="REVIEW_API_KEY",
                 ),
                 ReviewStream(
                     stream_id=3,
                     models=("moonshotai/kimi-k3.1-pro",),
+                    key_env="REVIEW_API_KEY",
                 ),
                 ReviewStream(
                     stream_id=4,
                     models=("subq/subq-savant-1.4",),
+                    key_env="SUBQ_API_KEY",
                 ),
             ),
+        )
+
+    def test_stream_count_comes_from_config_not_a_constant(self) -> None:
+        # Два потока в конфиге → ровно два: число потоков не захардкожено.
+        config = {
+            "review": {
+                "streams": [
+                    {"stream_id": 7, "models": ["a/b"]},
+                    {"stream_id": 3, "models": ["c/d"], "key_env": "SUBQ_API_KEY_2"},
+                ]
+            }
+        }
+        streams = config_streams(config)
+        self.assertEqual([s.stream_id for s in streams], [7, 3])
+        self.assertEqual(streams[1].key_env, "SUBQ_API_KEY_2")
+
+    def test_no_stream_count_cap_loses_streams(self) -> None:
+        # Верхней границы числа потоков нет: срез не должен терять потоки.
+        many = tuple(
+            ReviewStream(stream_id=index, models=(f"m/{index}",))
+            for index in range(1, 41)
+        )
+        self.assertEqual(len(validate_streams(many)), 40)
+
+    def test_config_has_no_secret_values(self) -> None:
+        # fah.config.yml декларативен: только имена/очереди/лимиты.
+        config = load_config()
+        self.assertIn("providers", config)
+        self.assertIn("review", config)
+        text = review_streams.CONFIG_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("toJSON(secrets)", text)
+        # Нет токен-подобных литералов: префиксы провайдеров, PAT, 40-hex.
+        self.assertNotRegex(
+            text, r"(nvapi-|sk-[A-Za-z0-9]|ghp_|github_pat_|[0-9a-f]{40})"
         )
 
     def test_model_name_validation_matches_meta_review(self) -> None:
@@ -142,8 +195,10 @@ class ValidateStreamsTest(unittest.TestCase):
              ReviewStream(stream_id=1, models=("c/d",))),
             (ReviewStream(stream_id=1, models=()),),
             (ReviewStream(stream_id=1, models=("bad model",)),),
-            (ReviewStream(stream_id=1, models=("a/b",)),
-             ReviewStream(stream_id=2, models=("a/b",))),
+            # Мусорное явное имя ключа: fail-closed, а не «нормализация».
+            (ReviewStream(stream_id=1, models=("a/b",), key_env="subq key"),),
+            (ReviewStream(stream_id=1, models=("a/b",), key_env=""),),
+            (ReviewStream(stream_id=1, models=("a/b",), key_env=7),),
             "not a sequence",
         ]
         for streams in cases:
@@ -151,17 +206,42 @@ class ValidateStreamsTest(unittest.TestCase):
                 with self.assertRaises(StreamConfigError):
                     validate_streams(streams)
 
+    def test_same_model_in_different_streams_is_allowed(self) -> None:
+        # Поток = слот одновременности; ёмкость ограничивает ключ, а не имя
+        # модели (SubQ: 5 задач на ключ — несколько потоков на ту же модель).
+        streams = validate_streams(
+            (
+                ReviewStream(1, ("subq/subq-savant-1.4",), "SUBQ_API_KEY"),
+                ReviewStream(2, ("subq/subq-savant-1.4",), "SUBQ_API_KEY"),
+            )
+        )
+        self.assertEqual([s.stream_id for s in streams], [1, 2])
+
 
 class ParseStreamsTest(unittest.TestCase):
-    def test_none_and_empty_use_default(self) -> None:
-        self.assertEqual(parse_streams(None), DEFAULT_STREAMS)
-        self.assertEqual(parse_streams(""), DEFAULT_STREAMS)
-        self.assertEqual(parse_streams("   "), DEFAULT_STREAMS)
+    def test_none_and_empty_use_declarative_config(self) -> None:
+        config = {
+            "review": {
+                "streams": [
+                    {"stream_id": 2, "models": ["x/y"], "key_env": "SUBQ_API_KEY_2"}
+                ]
+            }
+        }
+        expected = (ReviewStream(2, ("x/y",), "SUBQ_API_KEY_2"),)
+        self.assertEqual(parse_streams(None, config=config), expected)
+        self.assertEqual(parse_streams("", config=config), expected)
+        self.assertEqual(parse_streams("   ", config=config), expected)
+        # Без override и без config читается fah.config.yml репозитория.
+        self.assertEqual(parse_streams(None), default_streams())
 
     def test_json_override_valid(self) -> None:
-        raw = '[{"stream_id": 2, "models": ["x/y"]}, {"stream_id": 1, "models": ["a/b"]}]'
+        raw = (
+            '[{"stream_id": 2, "models": ["x/y"]}, '
+            '{"stream_id": 1, "models": ["a/b"], "key_env": "SUBQ_API_KEY"}]'
+        )
         streams = parse_streams(raw)
         self.assertEqual([s.stream_id for s in streams], [2, 1])
+        self.assertEqual(streams[1].key_env, "SUBQ_API_KEY")
 
     def test_json_garbage_fails_closed(self) -> None:
         for raw in (
@@ -171,11 +251,20 @@ class ParseStreamsTest(unittest.TestCase):
             '[{"stream_id": 1}]',
             '[{"stream_id": 1, "models": []}]',
             '[{"stream_id": 1, "models": ["a/b"], "extra": 1}]',
+            '[{"stream_id": 1, "models": ["a/b"], "key_env": "bad name"}]',
             '[{"stream_id": 1, "models": ["a/b"]}, {"stream_id": 1, "models": ["c/d"]}]',
         ):
             with self.subTest(raw=raw):
                 with self.assertRaises(StreamConfigError):
                     parse_streams(raw)
+
+    def test_missing_config_section_fails_closed(self) -> None:
+        with self.assertRaises(StreamConfigError):
+            parse_streams(None, config={})
+        with self.assertRaises(StreamConfigError):
+            parse_streams(None, config={"review": {}})
+        with self.assertRaises(StreamConfigError):
+            parse_streams(None, config={"review": {"streams": "garbage"}})
 
 
 class SelectStreamTest(unittest.TestCase):
@@ -204,6 +293,77 @@ class SelectStreamTest(unittest.TestCase):
             select_stream([0])
         with self.assertRaises(StreamConfigError):
             select_stream(["1"])
+
+    def test_key_capacity_skips_full_key_without_substitution(self) -> None:
+        limits = {"REVIEW_API_KEY": 1, "SUBQ_API_KEY": 5}
+        # NVIDIA-ключ занят одной lease, SubQ свободен → выбран SubQ.
+        self.assertEqual(
+            select_stream(
+                {1}, key_limits=limits, busy_key_counts={"REVIEW_API_KEY": 1}
+            ),
+            4,
+        )
+        # Оба ключа заняты по лимиту: свободные потоки 2/3 есть, но их ключ
+        # исчерпан → явная capacity-ошибка, а не подстановка чужого ключа.
+        with self.assertRaises(StreamCapacityError) as ctx:
+            select_stream(
+                {1, 4},
+                key_limits=limits,
+                busy_key_counts={"REVIEW_API_KEY": 1, "SUBQ_API_KEY": 5},
+            )
+        self.assertIn("REVIEW_API_KEY 1/1", str(ctx.exception))
+        self.assertIn("SUBQ_API_KEY 5/5", str(ctx.exception))
+
+    def test_key_without_declared_limit_fails_closed(self) -> None:
+        with self.assertRaises(StreamConfigError):
+            select_stream(
+                set(), key_limits={"SUBQ_API_KEY": 5}, busy_key_counts={}
+            )
+
+    def test_capacity_inputs_validated(self) -> None:
+        for limits in (
+            {"bad name": 1},
+            {"SUBQ_API_KEY": 0},
+            {"SUBQ_API_KEY": True},
+        ):
+            with self.subTest(limits=limits):
+                with self.assertRaises(StreamConfigError):
+                    select_stream(
+                        set(), key_limits=limits, busy_key_counts={}
+                    )
+        with self.assertRaises(StreamConfigError):
+            select_stream(
+                set(),
+                key_limits={"SUBQ_API_KEY": 5},
+                busy_key_counts={"bad name": 1},
+            )
+
+    def test_subq_key_capacity_allows_multiple_streams(self) -> None:
+        # Пять задач на SubQ-ключ: несколько потоков делят один ключ, пока
+        # занятость ключа ниже декларативного лимита.
+        streams = tuple(
+            ReviewStream(index, ("subq/subq-savant-1.4",), "SUBQ_API_KEY")
+            for index in range(4, 10)
+        )
+        limits = {"SUBQ_API_KEY": 5}
+        self.assertEqual(
+            select_stream(
+                {4, 5, 6, 7},
+                streams,
+                key_limits=limits,
+                busy_key_counts={"SUBQ_API_KEY": 4},
+            ),
+            8,
+        )
+        # Свободный поток 9 есть, но ключ занят 5/5 → явная ошибка.
+        with self.assertRaises(StreamCapacityError) as ctx:
+            select_stream(
+                {4, 5, 6, 7, 8},
+                streams,
+                key_limits=limits,
+                busy_key_counts={"SUBQ_API_KEY": 5},
+            )
+        self.assertIn("SUBQ_API_KEY 5/5", str(ctx.exception))
 
 
 class ParseStreamIdsTest(unittest.TestCase):
@@ -237,7 +397,7 @@ class OrderedStreamIdsTest(unittest.TestCase):
         with self.assertRaises(StreamConfigError):
             ordered_stream_ids(1, [9])
         with self.assertRaises(StreamConfigError):
-            stream_by_id(DEFAULT_STREAMS, 9)
+            stream_by_id(default_streams(), 9)
 
 
 class ParseLeasesTest(unittest.TestCase):
@@ -310,6 +470,7 @@ class SelectReviewStreamTest(unittest.TestCase):
             {
                 "stream": 4,
                 "stream_source": "computed",
+                "key_env": "SUBQ_API_KEY",
                 "busy_stream_ids": [],
                 "fallback_streams": "1,2,3",
             },
@@ -354,6 +515,371 @@ class SelectReviewStreamTest(unittest.TestCase):
             select_review_stream(payload_stream="1,2", busy_stream_ids=[])
 
 
+class MultiKeyTest(unittest.TestCase):
+    """Мульти-ключ: явные имена, fail-closed, ёмкость из конфига, без утечек."""
+
+    SECRET = "sentinel-secret-value-123"
+
+    def test_stream_provider_and_route_key(self) -> None:
+        subq = ReviewStream(1, ("subq/subq-savant-1.4",))
+        nvidia = ReviewStream(2, ("z-ai/glm-5.3-flash",))
+        explicit = ReviewStream(3, ("a/b",), "SUBQ_API_KEY_2")
+        self.assertEqual(stream_provider(subq), "subq")
+        self.assertEqual(stream_provider(nvidia), "nvidia")
+        self.assertEqual(stream_key_env(subq), "SUBQ_API_KEY")
+        self.assertEqual(stream_key_env(nvidia), "REVIEW_API_KEY")
+        # Явное имя приоритетнее маршрута.
+        self.assertEqual(stream_key_env(explicit), "SUBQ_API_KEY_2")
+
+    def test_resolve_key_fail_closed_without_substitution(self) -> None:
+        stream = ReviewStream(1, ("subq/subq-savant-1.4",))
+        env = {"REVIEW_API_KEY": self.SECRET}  # чужой ключ жив, но не подставляется
+        with self.assertRaises(KeyUnavailableError) as ctx:
+            resolve_stream_key(stream, env)
+        message = str(ctx.exception)
+        self.assertIn("SUBQ_API_KEY", message)
+        self.assertNotIn(self.SECRET, message)
+        self.assertEqual(
+            resolve_stream_key(stream, {"SUBQ_API_KEY": self.SECRET}),
+            "SUBQ_API_KEY",
+        )
+
+    def test_discover_keys_one_two_and_allowlist(self) -> None:
+        self.assertEqual(discover_key_envs({}, "SUBQ_API_KEY"), [])
+        one = {"SUBQ_API_KEY": "a"}
+        self.assertEqual(discover_key_envs(one, "SUBQ_API_KEY"), ["SUBQ_API_KEY"])
+        two = {"SUBQ_API_KEY": "a", "SUBQ_API_KEY_2": "b"}
+        self.assertEqual(
+            discover_key_envs(two, "SUBQ_API_KEY"),
+            ["SUBQ_API_KEY", "SUBQ_API_KEY_2"],
+        )
+        # Allowlist 1..16 целиком: среза на 10 нет, _11.._16 не теряются.
+        full = {"SUBQ_API_KEY": "v0"}
+        full.update({f"SUBQ_API_KEY_{i}": f"v{i}" for i in range(2, 17)})
+        names = discover_key_envs(full, "SUBQ_API_KEY")
+        self.assertIn("SUBQ_API_KEY_10", names)
+        self.assertIn("SUBQ_API_KEY_16", names)
+        self.assertEqual(len(names), 16)
+
+    def test_discover_ignores_garbage_names_and_empty_values(self) -> None:
+        env = {
+            "SUBQ_API_KEY": "a",
+            "SUBQ_API_KEY_abc": "x",
+            "SUBQ_API_KEY_0": "x",
+            "SUBQ_API_KEY_17": "x",
+            "SUBQ_API_KEY_02": "x",
+            "subq_api_key_3": "x",
+            "SUBQ_API_KEY_2": "",
+        }
+        self.assertEqual(discover_key_envs(env, "SUBQ_API_KEY"), ["SUBQ_API_KEY"])
+
+    def test_discover_subq_numbering_starts_at_two(self) -> None:
+        # MULTI_KEY_SUPPORT: SUBQ_API_KEY = ключ 1, нумерация с _2.
+        # SUBQ_API_KEY_1 не существует и не даёт слота.
+        env = {
+            "SUBQ_API_KEY_1": "garbage-1",
+            "SUBQ_API_KEY_2": "second",
+        }
+        self.assertEqual(
+            discover_key_envs(env, "SUBQ_API_KEY", start_index=2),
+            ["SUBQ_API_KEY_2"],
+        )
+        # База (ключ 1) и _2 живут вместе; _1 по-прежнему мусор.
+        env["SUBQ_API_KEY"] = "first"
+        self.assertEqual(
+            discover_key_envs(env, "SUBQ_API_KEY", start_index=2),
+            ["SUBQ_API_KEY", "SUBQ_API_KEY_2"],
+        )
+        # NVIDIA: _1 легитимен (Q1/Q2), стартовый индекс 1.
+        self.assertEqual(
+            discover_key_envs({"NVIDIA_API_KEY_1": "q1"}, "NVIDIA_API_KEY"),
+            ["NVIDIA_API_KEY_1"],
+        )
+
+    def test_discover_invalid_start_index_fails_closed(self) -> None:
+        for start in (0, 17, True, "2"):
+            with self.subTest(start=start):
+                with self.assertRaises(StreamConfigError):
+                    discover_key_envs(
+                        {"SUBQ_API_KEY": "a"}, "SUBQ_API_KEY", start_index=start
+                    )
+
+    def test_discover_dedupes_alias_of_same_key_by_value(self) -> None:
+        # Одно значение под двумя именами = один ключ (ёмкость не удваивается),
+        # но значение наружу не отдаётся.
+        env = {"SUBQ_API_KEY": self.SECRET, "SUBQ_API_KEY_2": self.SECRET}
+        names = discover_key_envs(env, "SUBQ_API_KEY")
+        self.assertEqual(names, ["SUBQ_API_KEY"])
+        self.assertNotIn(self.SECRET, repr(names))
+
+    def test_provider_limits_and_capacity_scale_with_keys(self) -> None:
+        config = load_config()
+        self.assertEqual(
+            provider_limits(config, env={}), {"nvidia": 1, "subq": 5}
+        )
+        self.assertEqual(provider_capacity({}, config), {"nvidia": 0, "subq": 0})
+        self.assertEqual(
+            provider_capacity({"SUBQ_API_KEY": "a"}, config),
+            {"nvidia": 0, "subq": 5},
+        )
+        # 2 ключа SubQ = 10 задач (5 на ключ), а не константа.
+        self.assertEqual(
+            provider_capacity(
+                {"SUBQ_API_KEY": "a", "SUBQ_API_KEY_2": "b"}, config
+            ),
+            {"nvidia": 0, "subq": 10},
+        )
+        self.assertEqual(
+            provider_capacity(
+                {
+                    "NVIDIA_API_KEY": "a",
+                    "NVIDIA_API_KEY_2": "b",
+                    "NVIDIA_API_KEY_16": "c",
+                },
+                config,
+            )["nvidia"],
+            3,
+        )
+
+    def test_provider_capacity_ignores_subq_key_1(self) -> None:
+        config = load_config()
+        # SUBQ_API_KEY_1 не существует (нумерация SubQ с _2): ёмкости не даёт.
+        self.assertEqual(
+            provider_capacity({"SUBQ_API_KEY_1": "garbage"}, config),
+            {"nvidia": 0, "subq": 0},
+        )
+        # _2 принимается как второй SubQ-ключ: 2 × лимит 5.
+        self.assertEqual(
+            provider_capacity(
+                {
+                    "SUBQ_API_KEY": "first",
+                    "SUBQ_API_KEY_1": "garbage",
+                    "SUBQ_API_KEY_2": "second",
+                },
+                config,
+            ),
+            {"nvidia": 0, "subq": 10},
+        )
+        # NVIDIA _1 легитимен: 1 ключ × лимит 1.
+        self.assertEqual(
+            provider_capacity({"NVIDIA_API_KEY_1": "q1"}, config)["nvidia"],
+            1,
+        )
+
+    def test_key_index_start_is_declarative(self) -> None:
+        config = {
+            "providers": {
+                "nvidia": {"key_family": "NVIDIA_API_KEY", "limit": 1},
+                "subq": {
+                    "key_family": "SUBQ_API_KEY",
+                    "key_index_start": 2,
+                    "limit": 5,
+                },
+            }
+        }
+        self.assertEqual(
+            provider_capacity({"SUBQ_API_KEY_1": "x"}, config),
+            {"nvidia": 0, "subq": 0},
+        )
+        # Без key_index_start действует default 1 (прежнее NVIDIA-поведение).
+        config["providers"]["nvidia"].pop("key_index_start", None)
+        self.assertEqual(
+            provider_capacity({"NVIDIA_API_KEY_1": "x"}, config)["nvidia"], 1
+        )
+        # Мусорный стартовый индекс — fail-closed, а не молчаливый default.
+        config["providers"]["subq"]["key_index_start"] = "2"
+        with self.assertRaises(StreamConfigError):
+            provider_capacity({}, config)
+
+    def test_limit_env_override_per_provider(self) -> None:
+        config = load_config()
+        # Единое имя env-override: HARNESS_KEY_LIMIT_<PROVIDER>.
+        self.assertEqual(
+            provider_limits(config, env={"HARNESS_KEY_LIMIT_SUBQ": "7"}),
+            {"nvidia": 1, "subq": 7},
+        )
+        self.assertEqual(
+            provider_capacity(
+                {"SUBQ_API_KEY": "a", "SUBQ_API_KEY_2": "b"},
+                config,
+            )["subq"],
+            10,
+        )
+        # Override меняет и суммарные слоты: 2 ключа × 7, а не 2 × 5.
+        self.assertEqual(
+            provider_capacity(
+                {
+                    "SUBQ_API_KEY": "a",
+                    "SUBQ_API_KEY_2": "b",
+                    "HARNESS_KEY_LIMIT_SUBQ": "7",
+                },
+                config,
+            )["subq"],
+            14,
+        )
+
+    def test_limit_env_override_garbage_fails_closed(self) -> None:
+        config = load_config()
+        for value in ("many", "0", "-3", "5.5"):
+            with self.subTest(value=value):
+                with self.assertRaises(StreamConfigError) as ctx:
+                    provider_limits(
+                        config, env={"HARNESS_KEY_LIMIT_SUBQ": value}
+                    )
+                # В ошибке имя env, а не её значение.
+                self.assertIn("HARNESS_KEY_LIMIT_SUBQ", str(ctx.exception))
+                self.assertNotIn(value, str(ctx.exception))
+        # Опечатка в имени провайдера не игнорируется молча.
+        with self.assertRaises(StreamConfigError):
+            provider_limits(config, env={"HARNESS_KEY_LIMIT_NVIDA": "2"})
+
+    def test_provider_with_keys_requires_declarative_limit(self) -> None:
+        # Провайдер с ключами без limit — fail-closed (docstring и код
+        # совпадают), а env-override может закрыть отсутствующий в файле лимит.
+        config = {"providers": {"nvidia": {"secret": "NVIDIA_API_KEY"}}}
+        with self.assertRaises(StreamConfigError):
+            provider_limits(config, env={})
+        self.assertEqual(
+            provider_limits(config, env={"HARNESS_KEY_LIMIT_NVIDIA": "3"}),
+            {"nvidia": 3},
+        )
+
+    def test_stream_key_limits_declarative(self) -> None:
+        self.assertEqual(
+            stream_key_limits(default_streams(), load_config(), env={}),
+            {"REVIEW_API_KEY": 1, "SUBQ_API_KEY": 5},
+        )
+
+    def test_key_failover_chain_and_next_live_key(self) -> None:
+        streams = default_streams()
+        self.assertEqual(
+            key_failover_chain(streams, [1, 2, 3, 4]),
+            ["REVIEW_API_KEY", "SUBQ_API_KEY"],
+        )
+        with self.assertRaises(StreamConfigError):
+            key_failover_chain(streams, [1, 99])
+        # 401 одного ключа не фатален: берём следующий живой ключ.
+        self.assertEqual(
+            next_live_key(
+                {"SUBQ_API_KEY_2": self.SECRET},
+                "SUBQ_API_KEY",
+                ["SUBQ_API_KEY", "SUBQ_API_KEY_2"],
+            ),
+            "SUBQ_API_KEY_2",
+        )
+        # Отказавший ключ не возвращается даже при живом значении.
+        self.assertIsNone(
+            next_live_key(
+                {"SUBQ_API_KEY": self.SECRET},
+                "SUBQ_API_KEY",
+                ["SUBQ_API_KEY", "SUBQ_API_KEY_3"],
+            )
+        )
+
+    def test_busy_key_counts_from_lease_titles(self) -> None:
+        streams = default_streams()
+        leases = [
+            {"stream": 1, "key_env": "REVIEW_API_KEY"},
+            {"stream": 2, "key_env": ""},  # старый lease: ключ по схеме потока
+            {"stream": 4, "key_env": "SUBQ_API_KEY"},
+        ]
+        self.assertEqual(
+            busy_key_counts(leases, streams),
+            {"REVIEW_API_KEY": 2, "SUBQ_API_KEY": 1},
+        )
+
+    def test_alias_names_do_not_double_capacity(self) -> None:
+        # Одно ЗНАЧЕНИЕ под двумя именами = один ключ: лимит и занятость
+        # считаются по identity, а не по каждому имени.
+        env = {"REVIEW_API_KEY": self.SECRET, "NVIDIA_API_KEY_2": self.SECRET}
+        streams = (
+            ReviewStream(1, ("z-ai/glm-5.3-flash",), "REVIEW_API_KEY"),
+            ReviewStream(2, ("z-ai/glm-5.3-flash",), "NVIDIA_API_KEY_2"),
+        )
+        identity = key_identity_map(env, [stream_key_env(s) for s in streams])
+        self.assertEqual(len(set(identity.values())), 1)
+        limits = stream_key_limits(
+            streams, load_config(), identity=identity, env=env
+        )
+        # Sorted-представитель группы: NVIDIA_API_KEY_2 < REVIEW_API_KEY.
+        self.assertEqual(limits, {"NVIDIA_API_KEY_2": 1})
+        # Failover-цепочка тоже не повторяет один ключ под двумя именами.
+        self.assertEqual(
+            key_failover_chain(streams, [1, 2], identity=identity),
+            ["NVIDIA_API_KEY_2"],
+        )
+        self.assertEqual(
+            key_failover_chain(streams, [1, 2]),
+            ["REVIEW_API_KEY", "NVIDIA_API_KEY_2"],
+        )
+        # Без identity оба имени дают по лимиту (2×) — регресс-якорь.
+        self.assertEqual(
+            stream_key_limits(streams, load_config(), env={}),
+            {"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1},
+        )
+        # Занятость lease'а на alias-имя схлопывается в ту же identity:
+        # второй поток на alias-ключе недоступен.
+        leases = [{"stream": 1, "key_env": "REVIEW_API_KEY"}]
+        self.assertEqual(
+            busy_key_counts(leases, streams, identity=identity),
+            {"NVIDIA_API_KEY_2": 1},
+        )
+        with self.assertRaises(StreamCapacityError):
+            select_stream(
+                {1},
+                streams,
+                key_limits=limits,
+                busy_key_counts=busy_key_counts(
+                    leases, streams, identity=identity
+                ),
+            )
+
+    def test_select_stream_canonicalizes_name_via_identity(self) -> None:
+        # Обратное направление alias'а: лимит объявлен по canonical-имени,
+        # а поток несёт другое имя того же ключа. available() обязан
+        # канонизировать имя до lookup, иначе ложный StreamConfigError.
+        env = {"REVIEW_API_KEY": self.SECRET, "NVIDIA_API_KEY_2": self.SECRET}
+        streams = (
+            ReviewStream(1, ("z-ai/glm-5.3-flash",), "REVIEW_API_KEY"),
+            ReviewStream(2, ("z-ai/glm-5.3-flash",), "NVIDIA_API_KEY_2"),
+        )
+        identity = key_identity_map(env, [stream_key_env(s) for s in streams])
+        limits = {"NVIDIA_API_KEY_2": 1}
+        # Поток 2 занят, но ключ ещё не занят: поток 1 выбирается.
+        self.assertEqual(
+            select_stream({2}, streams, key_limits=limits, identity=identity),
+            1,
+        )
+        # Без identity — прежний ложный отказ по сырому имени.
+        with self.assertRaises(StreamConfigError):
+            select_stream({2}, streams, key_limits=limits)
+        # Ключ реально занят 1/1: второй поток не выдаётся.
+        with self.assertRaises(StreamCapacityError):
+            select_stream(
+                {2},
+                streams,
+                key_limits=limits,
+                identity=identity,
+                busy_key_counts={"NVIDIA_API_KEY_2": 1},
+            )
+
+    def test_alias_is_not_offered_as_failover_key(self) -> None:        # 401 на ключе: его alias-имя (то же значение) не «следующий ключ».
+        env = {
+            "SUBQ_API_KEY": self.SECRET,
+            "SUBQ_API_KEY_2": self.SECRET,
+            "SUBQ_API_KEY_3": "other-secret",
+        }
+        self.assertEqual(
+            next_live_key(
+                env, "SUBQ_API_KEY", ["SUBQ_API_KEY_2", "SUBQ_API_KEY_3"]
+            ),
+            "SUBQ_API_KEY_3",
+        )
+        self.assertIsNone(
+            next_live_key(env, "SUBQ_API_KEY", ["SUBQ_API_KEY_2"])
+        )
+
+
 class ResolveLeaseRaceTest(unittest.TestCase):
     def test_smaller_lease_id_wins(self) -> None:
         # Гонка не назначает один поток дважды: побеждает меньший id.
@@ -384,6 +910,11 @@ class LoadStreamsEnvTest(unittest.TestCase):
         self.assertEqual(streams[0].models, ("a/b",))
         with self.assertRaises(StreamConfigError):
             review_streams.load_streams({"REVIEW_STREAMS": "garbage"})
+
+    def test_load_config_missing_file_fails_closed(self) -> None:
+        with self.assertRaises(StreamConfigError) as ctx:
+            load_config("/nonexistent/fah.config.yml")
+        self.assertIn("cannot read declarative config", str(ctx.exception))
 
 
 if __name__ == "__main__":

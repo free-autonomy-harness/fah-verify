@@ -1,6 +1,51 @@
 # Декларативный конфиг репозитория (секретных значений здесь нет).
-# Со временем сюда можно добавлять и другие настройки, не только провайдеры.
+# Только имена секретов, очереди и лимиты — значения живут в GitHub
+# secrets/vars и в этот файл не попадают.
 providers:
   nvidia:
+    # Явный repo-алиас Q2 для meta-review (значение ставит workflow).
     secret: VERIFY_NVIDIA_API_KEY
+    # Семейство нумерованных NVIDIA-ключей для динамического discovery.
+    key_family: NVIDIA_API_KEY
+    # NVIDIA нумеруется с _1: NVIDIA_API_KEY_1 легитимен (Q1/Q2).
+    key_index_start: 1
     queue: service
+    # Решение владельца 2026-12-19: 1 задача на NVIDIA-ключ.
+    # Единое имя лимита; env-override: HARNESS_KEY_LIMIT_NVIDIA.
+    limit: 1
+  subq:
+    # Прямой провайдер SubQ: ключ 1 = Q4, ключ 2 = Q5.
+    secret: SUBQ_API_KEY
+    key_family: SUBQ_API_KEY
+    # SubQ нумеруется с _2: SUBQ_API_KEY = ключ 1, дальше SUBQ_API_KEY_2..16
+    # (MULTI_KEY_SUPPORT); SUBQ_API_KEY_1 не существует и игнорируется.
+    key_index_start: 2
+    queue: subq
+    # 5 задач на SubQ-ключ (пока; лимит декларативный, не константа в коде).
+    # env-override: HARNESS_KEY_LIMIT_SUBQ.
+    limit: 5
+
+# Потоки ревью meta-review: число потоков декларативно (в коде нет
+# константы 4). key_env — явное env-имя ключа потока; отсутствующий ключ
+# НИКОГДА не подменяется другим. Порядок моделей = приоритет failover
+# внутри потока, порядок потоков = приоритет между потоками.
+review:
+  streams:
+    - stream_id: 1
+      models:
+        - minimaxai/minimax-m3.1-flash
+        - z-ai/glm-5.3-flash
+      key_env: REVIEW_API_KEY
+    - stream_id: 2
+      models:
+        - thinkingmachines/inkling-2-small
+        - mistralai/mistral-large-4-1t-a52b
+      key_env: REVIEW_API_KEY
+    - stream_id: 3
+      models:
+        - moonshotai/kimi-k3.1-pro
+      key_env: REVIEW_API_KEY
+    - stream_id: 4
+      models:
+        - subq/subq-savant-1.4
+      key_env: SUBQ_API_KEY
