@@ -5541,5 +5541,75 @@ class BlobFallbackFlowTest(unittest.TestCase):
         self.assertIn("approve blocked", " ".join(result["reasons"]))
         self.assertIn("docs/ghost.md", " ".join(result["reasons"]))
 
+    def test_head_push_during_review_blocks_approve_and_moves_check(self) -> None:
+        new_sha = "e" * 40
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py"],
+            diff=make_diff_section("publish/a.py", 1_000),
+        )
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            # Перезапуш head, пока идёт ревью (TOCTOU).
+            gh.pr["head"]["sha"] = new_sha
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=llm,
+        )
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(
+            result["head_recheck"], {"reviewed": HEAD_SHA, "current": new_sha}
+        )
+        self.assertIn("head changed during review", result["reasons"][0])
+        # Failure опубликован на актуальный head, а не на отревьюенный.
+        self.assertEqual(gh.check_runs[-1]["head_sha"], new_sha)
+        self.assertEqual(gh.check_runs[-1]["conclusion"], "failure")
+
+    def test_head_recheck_fetch_failure_is_fail_closed(self) -> None:
+        new_sha = "e" * 40
+
+        class FlakyGH(FakeGH):
+            def __init__(self, **kwargs) -> None:
+                super().__init__(**kwargs)
+                self.pull_calls = 0
+
+            def get_pull(self, repo: str, number: int) -> dict:
+                self.pull_calls += 1
+                if self.pull_calls > 1:
+                    raise meta_review.ReviewError("network down")
+                return super().get_pull(repo, number)
+
+        gh = FlakyGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py"],
+            diff=make_diff_section("publish/a.py", 1_000),
+        )
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=llm,
+        )
+        # Head не подтверждён повторно → approve невозможен.
+        self.assertEqual(result["verdict"], "reject")
+        self.assertIn("head_recheck_error", result)
+        self.assertEqual(gh.check_runs[-1]["head_sha"], HEAD_SHA)
+        self.assertNotEqual(gh.check_runs[-1]["conclusion"], "success")
+        self.assertNotEqual(new_sha, HEAD_SHA)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3666,6 +3666,30 @@ def review_pull(
         result["conclusion"] = "failure"
         result["reasons"] = [str(exc)]
 
+    # Re-check exact head непосредственно перед публикацией: между чтением
+    # PR и публикацией вердикта head мог измениться (TOCTOU) — approve/reject
+    # относятся только к отревьюенному head. При расхождении вердикт
+    # инвалидируется (failure), а legacy-публикация идёт на актуальный head,
+    # чтобы stale success не мог закрыть гейт; manual-channel по контракту
+    # публикует failure на dispatched snapshot.
+    try:
+        fresh_pr = gh.get_pull(repo, pr_number)
+        fresh_sha = str((fresh_pr.get("head") or {}).get("sha") or "")
+    except Exception as exc:  # noqa: BLE001 — head не подтверждён: fail-closed
+        fresh_sha = ""
+        result["head_recheck_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    if fresh_sha != head_sha:
+        result["head_recheck"] = {"reviewed": head_sha, "current": fresh_sha}
+        result["verdict"] = "reject"
+        result["conclusion"] = "failure"
+        result["reasons"] = [
+            "head changed during review: "
+            f"reviewed {head_sha[:12]}, current {fresh_sha[:12] or 'unavailable'}; "
+            "the verdict is not valid for the current head"
+        ]
+        if requested_mode != MODE_MANUAL_CHANNEL and fresh_sha:
+            publication_sha = fresh_sha
+
     return _publish(
         gh,
         repo=repo,
