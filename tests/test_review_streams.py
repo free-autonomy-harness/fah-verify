@@ -573,6 +573,37 @@ class MultiKeyTest(unittest.TestCase):
         }
         self.assertEqual(discover_key_envs(env, "SUBQ_API_KEY"), ["SUBQ_API_KEY"])
 
+    def test_discover_subq_numbering_starts_at_two(self) -> None:
+        # MULTI_KEY_SUPPORT: SUBQ_API_KEY = ключ 1, нумерация с _2.
+        # SUBQ_API_KEY_1 не существует и не даёт слота.
+        env = {
+            "SUBQ_API_KEY_1": "garbage-1",
+            "SUBQ_API_KEY_2": "second",
+        }
+        self.assertEqual(
+            discover_key_envs(env, "SUBQ_API_KEY", start_index=2),
+            ["SUBQ_API_KEY_2"],
+        )
+        # База (ключ 1) и _2 живут вместе; _1 по-прежнему мусор.
+        env["SUBQ_API_KEY"] = "first"
+        self.assertEqual(
+            discover_key_envs(env, "SUBQ_API_KEY", start_index=2),
+            ["SUBQ_API_KEY", "SUBQ_API_KEY_2"],
+        )
+        # NVIDIA: _1 легитимен (Q1/Q2), стартовый индекс 1.
+        self.assertEqual(
+            discover_key_envs({"NVIDIA_API_KEY_1": "q1"}, "NVIDIA_API_KEY"),
+            ["NVIDIA_API_KEY_1"],
+        )
+
+    def test_discover_invalid_start_index_fails_closed(self) -> None:
+        for start in (0, 17, True, "2"):
+            with self.subTest(start=start):
+                with self.assertRaises(StreamConfigError):
+                    discover_key_envs(
+                        {"SUBQ_API_KEY": "a"}, "SUBQ_API_KEY", start_index=start
+                    )
+
     def test_discover_dedupes_alias_of_same_key_by_value(self) -> None:
         # Одно значение под двумя именами = один ключ (ёмкость не удваивается),
         # но значение наружу не отдаётся.
@@ -609,6 +640,56 @@ class MultiKeyTest(unittest.TestCase):
             )["nvidia"],
             3,
         )
+
+    def test_provider_capacity_ignores_subq_key_1(self) -> None:
+        config = load_config()
+        # SUBQ_API_KEY_1 не существует (нумерация SubQ с _2): ёмкости не даёт.
+        self.assertEqual(
+            provider_capacity({"SUBQ_API_KEY_1": "garbage"}, config),
+            {"nvidia": 0, "subq": 0},
+        )
+        # _2 принимается как второй SubQ-ключ: 2 × лимит 5.
+        self.assertEqual(
+            provider_capacity(
+                {
+                    "SUBQ_API_KEY": "first",
+                    "SUBQ_API_KEY_1": "garbage",
+                    "SUBQ_API_KEY_2": "second",
+                },
+                config,
+            ),
+            {"nvidia": 0, "subq": 10},
+        )
+        # NVIDIA _1 легитимен: 1 ключ × лимит 1.
+        self.assertEqual(
+            provider_capacity({"NVIDIA_API_KEY_1": "q1"}, config)["nvidia"],
+            1,
+        )
+
+    def test_key_index_start_is_declarative(self) -> None:
+        config = {
+            "providers": {
+                "nvidia": {"key_family": "NVIDIA_API_KEY", "limit": 1},
+                "subq": {
+                    "key_family": "SUBQ_API_KEY",
+                    "key_index_start": 2,
+                    "limit": 5,
+                },
+            }
+        }
+        self.assertEqual(
+            provider_capacity({"SUBQ_API_KEY_1": "x"}, config),
+            {"nvidia": 0, "subq": 0},
+        )
+        # Без key_index_start действует default 1 (прежнее NVIDIA-поведение).
+        config["providers"]["nvidia"].pop("key_index_start", None)
+        self.assertEqual(
+            provider_capacity({"NVIDIA_API_KEY_1": "x"}, config)["nvidia"], 1
+        )
+        # Мусорный стартовый индекс — fail-closed, а не молчаливый default.
+        config["providers"]["subq"]["key_index_start"] = "2"
+        with self.assertRaises(StreamConfigError):
+            provider_capacity({}, config)
 
     def test_limit_env_override_per_provider(self) -> None:
         config = load_config()

@@ -7,6 +7,8 @@ providers:
     secret: VERIFY_NVIDIA_API_KEY
     # Семейство нумерованных NVIDIA-ключей для динамического discovery.
     key_family: NVIDIA_API_KEY
+    # NVIDIA нумеруется с _1: NVIDIA_API_KEY_1 легитимен (Q1/Q2).
+    key_index_start: 1
     queue: service
     # Решение владельца 2026-12-19: 1 задача на NVIDIA-ключ.
     # Единое имя лимита; env-override: HARNESS_KEY_LIMIT_NVIDIA.
@@ -15,6 +17,9 @@ providers:
     # Прямой провайдер SubQ: ключ 1 = Q4, ключ 2 = Q5.
     secret: SUBQ_API_KEY
     key_family: SUBQ_API_KEY
+    # SubQ нумеруется с _2: SUBQ_API_KEY = ключ 1, дальше SUBQ_API_KEY_2..16
+    # (MULTI_KEY_SUPPORT); SUBQ_API_KEY_1 не существует и игнорируется.
+    key_index_start: 2
     queue: subq
     # 5 задач на SubQ-ключ (пока; лимит декларативный, не константа в коде).
     # env-override: HARNESS_KEY_LIMIT_SUBQ.

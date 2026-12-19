@@ -106,9 +106,14 @@ CONFIG_PATH = Path(__file__).resolve().parents[1] / "fah.config.yml"
 _KEY_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _MAX_KEY_ENV_CHARS = 128
 # Allowlist владельца для нумерованных ключей провайдера: 1..16
-# (MULTI_KEY_SUPPORT: ``..._API_KEY_1..16``). Верхняя граница — это
-# allowlist имён, а не ёмкость: ёмкость считается по живым ключам ниже.
+# (MULTI_KEY_SUPPORT). Верхняя граница — это allowlist имён, а не ёмкость:
+# ёмкость считается по живым ключам ниже.
 _KEY_INDEX_MAX = 16
+# Стартовый индекс нумерации семейства декларативен:
+# ``providers.<name>.key_index_start``. Default 1 (NVIDIA: ``_1`` легитимен,
+# Q1/Q2); SubQ объявляет 2 (``SUBQ_API_KEY`` = ключ 1, ``SUBQ_API_KEY_2..16``;
+# ``SUBQ_API_KEY_1`` не существует и игнорируется как мусор).
+_KEY_INDEX_START_DEFAULT = 1
 # Дефолт ключа по маршруту, если поток не задал key_env явно.
 REVIEW_KEY_ENV = "REVIEW_API_KEY"
 SUBQ_KEY_ENV = "SUBQ_API_KEY"
@@ -239,21 +244,40 @@ def resolve_stream_key(
 
 
 def discover_key_envs(
-    env: Mapping[str, str], base_name: str
+    env: Mapping[str, str],
+    base_name: str,
+    *,
+    start_index: int = _KEY_INDEX_START_DEFAULT,
 ) -> list[str]:
     """Живые env-имена ключей провайдера в каноническом порядке (только имена).
 
-    ``base_name`` (ключ 1) первым, затем ``_1..16`` по возрастанию
-    (allowlist владельца). Пустые значения и мусорные имена (не ASCII-цифры,
-    ``0``, ``>16``, leading zero, lowercase) игнорируются: опрашиваются
-    только канонические имена. Одинаковое ЗНАЧЕНИЕ под двумя именами
-    (alias одного ключа) считается одним слотом; значения не возвращаются
-    и не логируются. Срез на 10 отсутствует: потоки/ключи не теряются.
+    ``base_name`` (ключ 1) первым, затем ``_<start_index>..16`` по
+    возрастанию (allowlist владельца). Стартовый индекс provider-aware и
+    декларативен (``providers.<name>.key_index_start``): NVIDIA начинает с
+    ``_1`` (Q1/Q2), SubQ — с ``_2`` (``SUBQ_API_KEY`` = ключ 1;
+    ``SUBQ_API_KEY_1`` не существует и игнорируется как мусор). Пустые
+    значения и мусорные имена (не ASCII-цифры, ``0``, ``>16``, leading zero,
+    lowercase) игнорируются: опрашиваются только канонические имена.
+    Одинаковое ЗНАЧЕНИЕ под двумя именами (alias одного ключа) считается
+    одним слотом; значения не возвращаются и не логируются. Срез на 10
+    отсутствует: потоки/ключи не теряются.
     """
     base = _validate_key_env(base_name, field="key family")
+    if (
+        isinstance(start_index, bool)
+        or not isinstance(start_index, int)
+        or not 1 <= start_index <= _KEY_INDEX_MAX
+    ):
+        raise StreamConfigError(
+            f"invalid key index start for family {base}: expected an "
+            f"integer 1..{_KEY_INDEX_MAX}"
+        )
     seen_values: list[str] = []
     names: list[str] = []
-    for name in [base] + [f"{base}_{index}" for index in range(1, _KEY_INDEX_MAX + 1)]:
+    for name in [base] + [
+        f"{base}_{index}"
+        for index in range(start_index, _KEY_INDEX_MAX + 1)
+    ]:
         value = str(env.get(name) or "").strip()
         if not value:
             continue
@@ -444,8 +468,10 @@ def provider_capacity(
 
     Например SubQ с лимитом 5 и двумя живыми ключами даёт 10, без ключей —
     0 (прежний коридор решает вызывающий). Имена берутся из allowlist
-    ``base + _1..16`` через ``discover_key_envs`` (``key_family``, иначе
-    ``secret``); значения ключей не покидают функцию.
+    ``base + _<key_index_start>..16`` через ``discover_key_envs``
+    (``key_family``, иначе ``secret``; стартовый индекс семейства —
+    ``key_index_start``, NVIDIA 1, SubQ 2); значения ключей не покидают
+    функцию.
     """
     providers = config.get("providers") if isinstance(config, Mapping) else None
     if not isinstance(providers, Mapping) or not providers:
@@ -466,7 +492,15 @@ def provider_capacity(
                 f"provider {name!r} has a key family but no declarative "
                 "limit (providers.<provider>.limit)"
             )
-        capacity[name] = limit * len(discover_key_envs(env, family))
+        capacity[name] = limit * len(
+            discover_key_envs(
+                env,
+                family,
+                start_index=entry.get(
+                    "key_index_start", _KEY_INDEX_START_DEFAULT
+                ),
+            )
+        )
     return capacity
 
 
