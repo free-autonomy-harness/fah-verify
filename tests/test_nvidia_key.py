@@ -81,16 +81,19 @@ class NvidiaKeyConfigTest(unittest.TestCase):
 
 
 class WorkflowKeyContractTest(unittest.TestCase):
-    def test_workflow_uses_bounded_nvidia_only_and_masked_env(self) -> None:
+    def test_meta_review_does_not_take_review_key_from_nvidia_pool(self) -> None:
+        # Двойной источник ключа разведён: Review PR берёт REVIEW_API_KEY
+        # только из секрета ревьюера, NVIDIA-пул в GITHUB_ENV не пишется
+        # (мёртвый шаг nvidia-key удалён), поэтому ключ агента сюда не
+        # попадает и подменить ревьюерский ключ нечем.
         workflow = (Path(__file__).parents[1] / ".github" / "workflows" / "meta-review.yml").read_text()
         self.assertNotIn("toJSON(secrets)", workflow)
         self.assertNotIn("ALL_SECRETS_JSON", workflow)
         self.assertNotIn("secrets[steps.nvidia-key.outputs.name]", workflow)
-        self.assertIn("NVIDIA_API_KEY_16:", workflow)
-        self.assertIn("REVIEW_API_KEY=${!NAME}", workflow)
-        self.assertIn(">> \"$GITHUB_ENV\"", workflow)
-        self.assertIn("python -m pip install 'PyYAML>=6.0,<7'", workflow)
-        self.assertIn("--queue service --discriminator \"$PR_NUMBER\"", workflow)
+        self.assertNotIn("REVIEW_API_KEY=${!NAME}", workflow)
+        self.assertNotIn("nvidia_key.py", workflow)
+        self.assertNotIn(">> \"$GITHUB_ENV\"", workflow)
+        self.assertIn("REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}", workflow)
 
     def test_config_is_declarative_and_has_no_values(self) -> None:
         config = (Path(__file__).parents[1] / "fah.config.yml").read_text()

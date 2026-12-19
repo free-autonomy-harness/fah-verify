@@ -111,6 +111,20 @@ class VerifyCiWorkflowTest(unittest.TestCase):
             "дубликаты ключей GitHub отвергает целиком: " + "; ".join(problems),
         )
 
+    def test_concurrency_and_pinned_actions(self) -> None:
+        doc = yaml.safe_load(CI_YML.read_text(encoding="utf-8")) or {}
+        concurrency = doc.get("concurrency") or {}
+        self.assertIn("github.ref", str(concurrency.get("group") or ""))
+        for job in (doc.get("jobs") or {}).values():
+            for step in job.get("steps") or []:
+                uses = str((step or {}).get("uses") or "")
+                if uses:
+                    self.assertRegex(
+                        uses,
+                        r"^[^@]+@[0-9a-f]{40}$",
+                        f"ci.yml: {uses} должен быть pinned на SHA",
+                    )
+
     def test_no_input_interpolation_in_run_blocks(self) -> None:
         """CV103: inputs → env, никаких прямых `${{ inputs.* }}` в run."""
         problems: list[str] = []
@@ -131,6 +145,37 @@ class VerifyCiWorkflowTest(unittest.TestCase):
             [],
             "inputs должны идти через env, не через интерполяцию в run: " + "; ".join(problems),
         )
+
+    def test_all_run_blocks_are_valid_bash(self) -> None:
+        # Heredoc'и и вложенные кавычки в run-блоках workflow — частая поломка,
+        # которую YAML-парсер не ловит: проверяем `bash -n`.
+        import subprocess
+        import tempfile
+
+        problems: list[str] = []
+        for wf in sorted(WF_DIR.glob("*.yml")):
+            doc = yaml.safe_load(wf.read_text(encoding="utf-8")) or {}
+            for job_name, job in (doc.get("jobs") or {}).items():
+                if not isinstance(job, dict):
+                    continue
+                for index, step in enumerate(job.get("steps") or []):
+                    run = (step or {}).get("run")
+                    if not isinstance(run, str) or not run.strip():
+                        continue
+                    with tempfile.NamedTemporaryFile(
+                        "w", suffix=".sh", delete=False, encoding="utf-8"
+                    ) as fh:
+                        fh.write(run)
+                        path = fh.name
+                    proc = subprocess.run(
+                        ["bash", "-n", path], text=True, capture_output=True
+                    )
+                    if proc.returncode != 0:
+                        problems.append(
+                            f"{wf.name}: {job_name}: step {index}: {proc.stderr.strip()}"
+                        )
+                    Path(path).unlink()
+        self.assertEqual(problems, [], "; ".join(problems))
 
 
 if __name__ == "__main__":

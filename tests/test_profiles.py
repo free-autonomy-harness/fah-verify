@@ -536,5 +536,122 @@ class ModeSequenceRegressionTest(unittest.TestCase):
         self.assertTrue(all(check.get("run") for check in checks))
 
 
+class StaticSiteWalkTest(unittest.TestCase):
+    """L1/L2: детект сайта и обход HTML согласованы; проверяются ВСЕ страницы."""
+
+    def nested_site(self, root: Path) -> None:
+        (root / "docs").mkdir()
+        (root / "docs" / "index.html").write_text(
+            "<!DOCTYPE html><html><body>"
+            "<a href=\"./missing.html\">broken</a></body></html>"
+        )
+
+    def test_nested_html_is_detected_and_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.nested_site(root)
+            # Детект режима: вложенный HTML делает репозиторий сайтом.
+            self.assertEqual(detect_mode(root), SITE)
+            # И site-проверки реально добавляются (раньше: detect SITE, но
+            # entry_pages(root) пуст → ноль проверок).
+            names = [check["name"] for check in static_site_checks(root)]
+            self.assertIn("static-site-structure", names)
+            self.assertIn("static-site-links", names)
+
+    def test_nested_broken_link_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.nested_site(root)
+            problems = link_problems(root)
+            self.assertTrue(
+                any("docs/index.html" in p and "./missing.html" in p for p in problems),
+                problems,
+            )
+
+    def test_nested_empty_page_is_reported_by_structure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            (root / "sub" / "empty.html").write_text("   \n")
+            self.assertTrue(
+                any("sub/empty.html" in p for p in structure_problems(root)),
+            )
+
+    def test_service_dirs_are_not_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "node_modules").mkdir()
+            (root / "node_modules" / "index.html").write_text("broken")
+            self.assertEqual(link_problems(root), [])
+
+
+class CheckCommandFailClosedTest(unittest.TestCase):
+    """L3/M10: ошибки grep/git и «Ran 0 tests» не превращаются в успех."""
+
+    def run_check(self, root: Path, check: dict) -> subprocess.CompletedProcess:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "CI": "1",
+        }
+        return subprocess.run(
+            ["bash", "-lc", str(check["run"])],
+            cwd=str(root), env=env, text=True, capture_output=True,
+        )
+
+    def test_grep_error_is_not_no_violations(self) -> None:
+        # Невалидная ERE: grep выходит с 2 (ошибка), а не 1 (нет совпадений).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("VALUE = 1\n")
+            proc = self.run_check(
+                root,
+                {"name": "secrets", "run": profiles_secrets_run("(")},
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("secret scan failed", proc.stderr)
+
+    def test_grep_match_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text('NVIDIA_API_KEY = "sk-abcdefabcdefabcdef"\n')
+            proc = self.run_check(
+                root,
+                {"name": "secrets", "run": profiles_secrets_run("NVIDIA_API_KEY")},
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("hardcoded secret found", proc.stdout + proc.stderr)
+
+    def test_ran_zero_tests_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests" / "__init__.py").write_text("")
+            checks = python_checks(root)
+            tests = next(c for c in checks if c["name"] == "python-tests")
+            proc = self.run_check(root, tests)
+            self.assertNotEqual(proc.returncode, 0, "Ran 0 tests должен быть failure")
+            self.assertIn("Ran 0 tests", proc.stdout + proc.stderr)
+
+    def test_git_error_in_artefacts_check_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # .git существует (каталог), но это не git-репозиторий:
+            # git ls-files падает, и это не «артефактов нет».
+            (root / ".git").mkdir()
+            checks = python_checks(root)
+            artefacts = next(c for c in checks if c["name"] == "python-artefacts")
+            proc = self.run_check(root, artefacts)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("git ls-files failed", proc.stderr)
+
+
+def profiles_secrets_run(ere: str) -> str:
+    from scripts.profiles import _secrets_run
+
+    return _secrets_run(ere)
+
+
 if __name__ == "__main__":
     unittest.main()

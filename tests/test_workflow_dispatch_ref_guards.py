@@ -8,9 +8,8 @@ default branch:
     github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
 
 Guard стоит в job-level ``if`` (начало job), поэтому покрывает все шаги,
-включая выпуск App-токена. Для ``pull_request`` и ``repository_dispatch``
-выражение истинно по первому операнду: у PR свой ref (merge-ref), у
-repository_dispatch — default branch; их семантика не меняется.
+включая выпуск App-токена. Для ``repository_dispatch`` выражение истинно по
+первому операнду (default branch события); его семантика не меняется.
 """
 from __future__ import annotations
 
@@ -53,21 +52,10 @@ class WorkflowDispatchRefGuardTest(unittest.TestCase):
         triggers = _triggers(doc)
         self.assertIn("workflow_dispatch", triggers)
         condition = _job_if(doc, "review")
-        # Guard первым операндом job-if: dispatch-ветка закрыта до
-        # label-фильтра и до любых шагов с секретами.
-        self.assertTrue(
-            condition.startswith(f"({DISPATCH_GUARD}) &&"),
-            condition,
-        )
-        # Прежняя семантика pull_request сохранена: тот же label-фильтр и
-        # same-repo проверка, guard их не заменяет.
-        self.assertIn("github.event_name != 'pull_request'", condition)
-        self.assertIn("github.event.label.name == 'harness:meta-edit'", condition)
-        self.assertIn(
-            "github.event.pull_request.head.repo.full_name == "
-            "github.event.pull_request.base.repo.full_name",
-            condition,
-        )
+        # Guard первым операндом job-if: dispatch-ветка закрыта до любых
+        # шагов с секретами. pull_request-триггер удалён (H1/M8), поэтому
+        # label-фильтра и same-repo проверки в условии больше нет.
+        self.assertEqual(condition, f"({DISPATCH_GUARD})")
 
     def test_verify_dispatch_is_pinned_to_default_branch(self) -> None:
         doc = _doc("verify.yml")

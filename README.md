@@ -11,10 +11,35 @@ fah-verify скачивает artifact агента, применяет патч
 `core / publish` перед merge ждёт этот статус (флаг
 `require_external_verify: true` в `core/targets/<alias>.yml`).
 
+**Три фазы без общего процесса с токеном** (`scripts/verify.py`):
+
+1. `prepare` (доверенный job, `TARGET_TOKEN`): checkout target'а на base SHA
+   + применение патча; код target'а не исполняется.
+2. `run-checks` (job **без секретов**): проверки по подготовленному checkout;
+   head SHA берётся из `metadata.json`, а не argv/env.
+3. `post-status` (доверенный job, `TARGET_TOKEN`): ставит
+   `external/verify` в любом терминальном исходе (`always()`), включая
+   падение/таймаут предыдущих фаз.
+
 Проверки `checks.yml` — свои, не копия `core/targets/*.yml`. Guard в `fah-core`
 дополнительно блокирует сгенерированные каталоги и клиентские секреты на
 уровне добавленных строк патча. Новый target без отдельной записи (например,
 `lab`) получает общий `readme-exists` baseline.
+
+## `checks.yml`: контракт policy
+
+`checks.yml` лежит здесь и читается из base checkout'а (PR не может поменять
+политику собственной проверки). Секции:
+- `targets: <alias>: [{name, run, timeout_seconds}]` — shell-проверки target'а;
+  отсутствующий target получает baseline `readme-exists`;
+- `modes: <alias>: site | app | python | bot` — явный режим, приоритетнее;
+- `profiles: <alias>: static-site | node-app | node-vite` — исторические
+  алиасы режимов.
+
+Неизвестное имя режима/профиля — fail-closed. `timeout_seconds` каждой
+проверки дополнительно ограничивается общим бюджетом `VERIFY_BUDGET_SECONDS`
+(по умолчанию 4800 с в workflow при 90-минутном job). Таймаут проверки
+убивает всю process group (bash/npm/node/playwright), а не только shell.
 
 ## Режимы проверки: site | app | python | bot
 
@@ -43,8 +68,7 @@ fah-verify скачивает artifact агента, применяет патч
 Секция `modes:` в `checks.yml` (контракт, общий с `core`):
 `sandbox/lab: app`, `fain: site`, `console: app`, `core: python`
 (`console`/`core` добавляют GLM). Актуальное состояние файла — см.
-`checks.yml`: после `git pull` объявлены `sandbox`, `lab`, `fain`;
-`console`/`core` вносятся по мере подключения целевых репозиториев.
+`checks.yml`: объявлены `sandbox`, `lab`, `fain`, `console` и `core`.
 
 Live-прогон нового контракта на целевых репозиториях ещё впереди: после
 коммита `5ece43e` прогонялся только нативный CI репозитория `verify`; целевые
@@ -69,8 +93,9 @@ PR нет artifact, но branch protection требует `external/verify`. П�
 run `47321590439`).
 
 Verifier всегда выставляет `external/verify` (success/failure), даже если
-упал clone/fetch/apply. Шаг `if: always()` поставит failure, если `verify.py`
-не запустился, чтобы publish не висел на «missing status».
+упал clone/fetch/apply. Отдельный job `status` с `if: always()` создаёт свой
+App-токен и ставит failure, если prepare/checks упали, были пропущены или
+истекли по таймауту, чтобы publish не висел на «missing status».
 
 Пolicies лежат здесь, а не в core — проверяющий действительно независим.
 
@@ -178,8 +203,12 @@ approve модели до reject. Если при усечении files API н�
 какого-то файла (binary/too large) — детерминированный reject до вызова LLM,
 независимо от модели.
 
-Триггеры: `repository_dispatch` (`meta-review`), `pull_request` с label
-`harness:meta-edit`, `workflow_dispatch`.
+Триггеры: только `repository_dispatch` (`meta-review`) и
+`workflow_dispatch`. `pull_request` удалён: для него GitHub исполнял
+workflow/checkout из кода PR с reviewer App-токеном и `REVIEW_API_KEY`, а
+meta-edit триггер был мёртв (snapshot `memory/published.json` читался из base
+`fah-verify`, где его нет). События opened/synchronize/reopened не
+используются: вердикт запрашивается явным dispatch.
 
 Настройка: секрет `REVIEW_API_KEY` (отдельный ключ ревьюера, не ключ агента;
 для SubQ-потока 4 — отдельный секрет `SUBQ_API_KEY`); отдельный reviewer App
