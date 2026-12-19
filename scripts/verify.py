@@ -353,6 +353,22 @@ def _budget_seconds(explicit: int | None) -> int:
     return int(raw.strip())
 
 
+# Раннер тестов, не исполнивший ни одного теста, ничего не проверил, поэтому
+# нулевой код возврата не должен давать зелёный статус (fail-closed). Строки
+# line-anchored: обычные проверки такие сводки не печатают, а вывод grep'а по
+# исходникам начинается с имени файла, а не с маркера.
+_EMPTY_TEST_RUN_RE = re.compile(
+    r"(?m)^\s*(?:Ran 0 tests\b|no tests ran\b|No tests found\b|"
+    r"0 passing\b|0 examples\b)"
+)
+
+
+def empty_test_run(output: str) -> str:
+    """Маркер пустого прогона тестов в выводе проверки ('' если нет)."""
+    match = _EMPTY_TEST_RUN_RE.search(output or "")
+    return match.group(0).strip() if match else ""
+
+
 def run_check(
     command: str,
     *,
@@ -365,6 +381,10 @@ def run_check(
     ``subprocess.run(timeout=)`` убивает только bash, оставляя npm/node/
     playwright-потомков жить (M6). Отдельная сессия + killpg гарантирует, что
     по таймауту умирает вся группа.
+
+    Код возврата 0 недостаточен: если тестовый раннер сообщает, что исполнил
+    ноль тестов (``Ran 0 tests`` и аналоги), проверка считается failed с
+    явной причиной.
     """
     proc = subprocess.Popen(
         ["bash", "-lc", command],
@@ -388,6 +408,12 @@ def run_check(
             stdout, stderr = "", ""
         return False, f"timeout after {timeout}s (process group killed)"
     if proc.returncode == 0:
+        empty = empty_test_run(f"{stdout or ''}\n{stderr or ''}")
+        if empty:
+            return False, (
+                f"empty test run: {empty!r} in output "
+                "(the check executed no tests)"
+            )
         return True, ""
     detail = (stderr or stdout or "").strip()
     return False, detail[-MAX_DETAIL_CHARS:]

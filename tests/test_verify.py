@@ -235,6 +235,62 @@ class ProcessGroupTimeoutTest(unittest.TestCase):
             self.assertIn("boom", detail)
 
 
+class EmptyTestRunTest(unittest.TestCase):
+    """Пустой прогон тестов = failure, даже при коде возврата 0."""
+
+    def _env(self, home: str) -> dict[str, str]:
+        return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home}
+
+    def test_zero_test_unittest_run_is_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            ok, detail = verify.run_check(
+                "python3 -m unittest discover -s tests -q",
+                cwd=root,
+                env=self._env(tmp),
+                timeout=60,
+            )
+            # Новый Python возвращает 5 («NO TESTS RAN»), старый или другой
+            # раннер может вернуть 0: failure обязателен в обоих случаях.
+            self.assertFalse(ok, "Ran 0 tests должен быть failure")
+            self.assertTrue(
+                "Ran 0 tests" in detail or "NO TESTS RAN" in detail, detail
+            )
+
+    def test_zero_tests_marker_with_zero_exit_is_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ok, detail = verify.run_check(
+                "echo 'Ran 0 tests in 0.000s' >&2; exit 0",
+                cwd=Path(tmp),
+                env=self._env(tmp),
+                timeout=30,
+            )
+            self.assertFalse(ok, "exit 0 + Ran 0 tests не должен быть ok")
+            self.assertIn("empty test run", detail)
+            self.assertIn("Ran 0 tests", detail)
+
+    def test_non_empty_unittest_run_is_ok(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "test_ok.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n"
+            )
+            ok, detail = verify.run_check(
+                "python3 -m unittest discover -s tests -q",
+                cwd=root,
+                env=self._env(tmp),
+                timeout=60,
+            )
+            self.assertTrue(ok, detail)
+            self.assertEqual(detail, "")
+
+
 class RunChecksTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
