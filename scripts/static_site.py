@@ -77,7 +77,7 @@ def _local_target(page: Path, ref: str, root: Path) -> Path | None:
         return None
     candidate = (page.parent / target).resolve()
     try:
-        candidate.relative_to(root)
+        candidate.relative_to(root.resolve())
     except ValueError:
         return Path("/\0outside-repository")
     if candidate.is_dir():
@@ -87,6 +87,7 @@ def _local_target(page: Path, ref: str, root: Path) -> Path | None:
 
 def link_problems(root: Path) -> list[str]:
     """Битые локальные ссылки (href/src) на входных страницах."""
+    root = root.resolve()
     problems: list[str] = []
     for page in entry_pages(root):
         for ref in _REF_RE.findall(_read(page)):
