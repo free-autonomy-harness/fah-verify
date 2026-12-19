@@ -38,19 +38,29 @@ def playwright_workdir() -> Path | None:
     return None
 
 
+class PlaywrightProbeError(RuntimeError):
+    """Установка Playwright сломана: это ошибка, а не повод пропустить smoke."""
+
+
 def chromium_executable(workdir: Path) -> Path | None:
     """Chromium, которым запустится smoke, или None если браузер не установлен.
 
     Одного пакета @playwright/test мало: без скачанного браузера
     chromium.launch() падает. Спрашиваем у Playwright его собственный путь
     (учитывает PLAYWRIGHT_BROWSERS_PATH) и проверяем, что бинарь существует.
+
+    None возвращается только когда бинаря действительно нет. Сломанная
+    установка (пакет не импортируется, executablePath() падает, node завис
+    или отсутствует) не маскируется под пропуск: PlaywrightProbeError с
+    явной причиной, чтобы smoke падал, а не тихо skip'ался.
     """
+    package = workdir / "node_modules" / "@playwright" / "test"
     code = (
         "const fs = require('fs');"
-        f"const {{ chromium }} = require({json.dumps(str(workdir / 'node_modules' / '@playwright' / 'test'))});"
-        "let executable = '';"
-        "try { executable = chromium.executablePath(); } catch (err) {}"
-        "process.stdout.write(executable && fs.existsSync(executable) ? executable : '');"
+        f"const {{ chromium }} = require({json.dumps(str(package))});"
+        "const executable = chromium.executablePath();"
+        "if (!executable) throw new Error('chromium.executablePath() вернул пустое значение');"
+        "process.stdout.write(JSON.stringify({ executable, exists: fs.existsSync(executable) }));"
     )
     try:
         proc = subprocess.run(
@@ -60,16 +70,37 @@ def chromium_executable(workdir: Path) -> Path | None:
             capture_output=True,
             timeout=60,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except subprocess.TimeoutExpired as err:
+        raise PlaywrightProbeError(
+            "проверка Playwright не уложилась в 60 секунд: chromium.executablePath() завис"
+        ) from err
+    except OSError as err:
+        raise PlaywrightProbeError(
+            f"не удалось запустить node для проверки Playwright: {err}"
+        ) from err
     if proc.returncode != 0:
-        return None
-    executable = proc.stdout.strip()
-    return Path(executable) if executable else None
+        lines = [
+            line.strip() for line in (proc.stderr or proc.stdout).splitlines() if line.strip()
+        ]
+        detail = next(
+            (line for line in lines if "Error" in line and not line.startswith("at ")),
+            lines[-1] if lines else f"node завершился с кодом {proc.returncode}",
+        )
+        raise PlaywrightProbeError(f"Playwright установлен, но сломан: {detail}")
+    try:
+        probe = json.loads(proc.stdout)
+        return Path(probe["executable"]) if probe["exists"] else None
+    except (json.JSONDecodeError, KeyError, TypeError) as err:
+        raise PlaywrightProbeError(
+            f"неожиданный вывод проверки Playwright: {proc.stdout!r}"
+        ) from err
 
 
 def browser_smoke_skip_reason(workdir: Path | None) -> str | None:
-    """Причина явного пропуска browser smoke или None, если он может идти."""
+    """Причина явного пропуска browser smoke или None, если он может идти.
+
+    Бросает PlaywrightProbeError, если Playwright установлен, но сломан.
+    """
     if workdir is None:
         return (
             "Playwright не найден: задайте HARNESS_PLAYWRIGHT_DIR или "
@@ -385,16 +416,20 @@ class _RemoteHandler(http.server.BaseHTTPRequestHandler):
 class BrowserSmokeSkipReasonTest(unittest.TestCase):
     """Пропуск browser smoke обязан быть явным и объяснять причину."""
 
-    def fake_playwright(self, root: Path, executable: Path) -> None:
+    def fake_playwright_source(self, root: Path, source: str) -> None:
         package = root / "node_modules" / "@playwright" / "test"
         package.mkdir(parents=True)
         (package / "package.json").write_text(
             json.dumps({"name": "@playwright/test", "main": "index.js"})
         )
-        (package / "index.js").write_text(
+        (package / "index.js").write_text(source)
+
+    def fake_playwright(self, root: Path, executable: Path) -> None:
+        self.fake_playwright_source(
+            root,
             "module.exports = { chromium: { executablePath: () => "
             + json.dumps(str(executable))
-            + " } };\n"
+            + " } };\n",
         )
 
     def test_missing_playwright_explains_how_to_provide_it(self) -> None:
@@ -419,6 +454,24 @@ class BrowserSmokeSkipReasonTest(unittest.TestCase):
             executable.write_text("")
             self.fake_playwright(root, executable)
             self.assertIsNone(browser_smoke_skip_reason(root))
+
+    def test_unimportable_playwright_fails_instead_of_skipping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_playwright_source(root, "throw new Error('cannot load playwright');\n")
+            with self.assertRaisesRegex(PlaywrightProbeError, "cannot load playwright"):
+                browser_smoke_skip_reason(root)
+
+    def test_executable_path_error_fails_instead_of_skipping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_playwright_source(
+                root,
+                "module.exports = { chromium: { executablePath: () => {"
+                " throw new Error('no browsers registered'); } } };\n",
+            )
+            with self.assertRaisesRegex(PlaywrightProbeError, "no browsers registered"):
+                browser_smoke_skip_reason(root)
 
 
 class BrowserSmokeFixtureTest(unittest.TestCase):
