@@ -92,13 +92,18 @@ concurrency:
 
 jobs:
   review:
+    # 0) workflow_dispatch: только default branch. Workflow-файл ручного
+    #    запуска берётся из выбранного ref, а job держит App-секреты и
+    #    REVIEW_API_KEY; pull_request/repository_dispatch guard не трогает.
     # 1) pull_request: только label harness:meta-edit и только PR из того же
     #    репозитория (форк не получает секреты, но и ревью не проходит).
-    # 2) repository_dispatch/workflow_dispatch: без label-фильтра.
+    # 2) repository_dispatch: без label-фильтра.
     if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.label.name == 'harness:meta-edit' &&
-       github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name)
+      (github.event_name != 'workflow_dispatch' ||
+       github.ref == 'refs/heads/main') &&
+      (github.event_name != 'pull_request' ||
+       (github.event.label.name == 'harness:meta-edit' &&
+        github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name))
     runs-on: ubuntu-latest
     # 40 мин = 2400s: бюджет цепочки 2100s + резерв публикации 60s + pre/post
     # шаги ~150s ≈ 2280s, запас ~120s. LLM_TIMEOUT=900s: две полные попытки
