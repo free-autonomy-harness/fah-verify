@@ -224,8 +224,28 @@ function sanitizeUrl(value) {
     const parsed = new URL(text);
     return `${parsed.origin}${parsed.pathname}`;
   } catch (_) {
-    return text.split("?")[0].split("#")[0];
+    // Невалидный URL: query/fragment/userinfo режем вручную.
+    return text
+      .split("?")[0]
+      .split("#")[0]
+      .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@]*@/i, "$1");
   }
+}
+
+// Свободный текст (console message, pageerror) может содержать URL целиком,
+// вместе с query-токеном: чистим каждую http(s)-подстроку как URL, остальной
+// текст не трогаем. Относительные пути ("/app.js?token=...") не совпадают.
+const URL_IN_TEXT = /https?:\/\/[^\s<>"'`]+/gi;
+// Хвостовая пунктуация обычно относится к тексту, а не к URL: "(см. https://x/y).".
+const TRAILING_PUNCTUATION = /[)\]}>.,;:!?]+$/;
+
+function sanitizeText(value) {
+  return String(value || "").replace(URL_IN_TEXT, (match) => {
+    const trailing = TRAILING_PUNCTUATION.exec(match);
+    const tail = trailing ? trailing[0] : "";
+    const url = tail ? match.slice(0, -tail.length) : match;
+    return sanitizeUrl(url) + tail;
+  });
 }
 
 // Event bus storage в fah-core ещё не опубликован (fah-core #299), а консоль
@@ -263,10 +283,10 @@ function attachDiagnostics(page, raw) {
   page.on("console", (message) => {
     if (message.type() !== "error") return;
     const location = message.location() || {};
-    raw.console.push({ text: message.text(), url: sanitizeUrl(location.url || "") });
+    raw.console.push({ text: sanitizeText(message.text()), url: sanitizeUrl(location.url || "") });
   });
   page.on("pageerror", (error) => {
-    raw.pageerror.push(String(error));
+    raw.pageerror.push(sanitizeText(String(error)));
   });
   page.on("requestfailed", (request) => {
     raw.requestFailed.push({
@@ -325,11 +345,14 @@ function buildReport(raw, baseUrl) {
   const baseOrigin = originOf(baseUrl);
   // Санируем на границе артефакта: URL может прийти из любого источника.
   const rawHttp = raw.http.map((item) => ({ status: item.status, url: sanitizeUrl(item.url) }));
-  const rawConsole = raw.console.map((item) => ({ text: item.text, url: sanitizeUrl(item.url) }));
+  const rawConsole = raw.console.map((item) => ({
+    text: sanitizeText(item.text),
+    url: sanitizeUrl(item.url),
+  }));
   const rawRequestFailed = raw.requestFailed.map((item) => ({
     method: item.method,
     url: sanitizeUrl(item.url),
-    error: item.error,
+    error: sanitizeText(item.error),
   }));
   const http = countBy(rawHttp, (item) => `${item.status} ${item.url}`).map((item) => ({
     ...item,
@@ -363,7 +386,7 @@ function buildReport(raw, baseUrl) {
     (fatal(entry.origin) ? errors.console : warnings.console).push(entry);
   }
   // pageerror - исключение в JS страницы: фатально всегда, без origin-фильтра.
-  for (const text of raw.pageerror) errors.pageerror.push({ text });
+  for (const text of raw.pageerror) errors.pageerror.push({ text: sanitizeText(text) });
   for (const entry of requestFailed) {
     (fatal(entry.origin) ? errors.requestFailed : warnings.requestFailed).push(entry);
   }
@@ -465,7 +488,10 @@ async function main() {
     await browserSmoke(baseUrl, options.liveUrl ? "live-smoke" : "production-smoke");
     console.log(`production browser smoke passed: ${baseUrl}`);
   } catch (error) {
-    saveDiagnostics("production-smoke-error.json", { error: String(error), stack: error.stack || "" });
+    saveDiagnostics("production-smoke-error.json", {
+      error: sanitizeText(String(error)),
+      stack: sanitizeText(error.stack || ""),
+    });
     throw error;
   } finally {
     if (preview && preview.pid) {
@@ -488,6 +514,7 @@ module.exports = {
   previewCommand,
   startPreview,
   sanitizeUrl,
+  sanitizeText,
   classifyOrigin,
   isExpectedEmptyResponse,
   createDiagnostics,

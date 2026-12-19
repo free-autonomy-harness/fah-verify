@@ -150,6 +150,43 @@ class PreviewLaunchTest(unittest.TestCase):
             self.assertLess(elapsed, 10, "упавший preview не должен ждать HTTP-таймаут")
 
 
+class SanitizeTextTest(unittest.TestCase):
+    """URL внутри свободного текста чистится, остальной текст не искажается."""
+
+    def sanitize(self, text: str) -> str:
+        code = (
+            f"const {{ sanitizeText }} = require({json.dumps(str(SCRIPT))});"
+            f"console.log(JSON.stringify(sanitizeText({json.dumps(text)})));"
+        )
+        proc = subprocess.run(["node", "-e", code], text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_token_url_inside_text_is_stripped(self) -> None:
+        got = self.sanitize("boom at https://api.example.com/x?token=secret#frag while loading")
+        self.assertEqual(got, "boom at https://api.example.com/x while loading")
+
+    def test_userinfo_is_stripped(self) -> None:
+        self.assertEqual(
+            self.sanitize("see https://user:pass@example.com/p?q=1"),
+            "see https://example.com/p",
+        )
+
+    def test_plain_text_is_unchanged(self) -> None:
+        text = "TypeError: cannot read properties of undefined (reading 'x')"
+        self.assertEqual(self.sanitize(text), text)
+
+    def test_relative_path_is_untouched(self) -> None:
+        text = "GET /repo/app.js?token=secret failed"
+        self.assertEqual(self.sanitize(text), text)
+
+    def test_multiple_urls_and_trailing_punctuation(self) -> None:
+        self.assertEqual(
+            self.sanitize("(https://a.example/x?t=1) and https://b.example/y#z."),
+            "(https://a.example/x) and https://b.example/y.",
+        )
+
+
 class DiagnosticsReportTest(unittest.TestCase):
     """Классификация диагностики: фатальны только same-origin ошибки и pageerror.
 
@@ -251,6 +288,25 @@ class DiagnosticsReportTest(unittest.TestCase):
         self.assertEqual(report["warnings"]["http"][0]["url"], "https://api.github.com/x")
         self.assertNotIn("secret", json.dumps(report))
 
+    def test_console_text_url_token_is_stripped(self) -> None:
+        report = self.report(
+            console=[
+                {
+                    "text": "fetch failed https://api.github.com/x?access_token=secret",
+                    "url": self.BASE + "app.js",
+                }
+            ]
+        )
+        text = report["errors"]["console"][0]["text"]
+        self.assertEqual(text, "fetch failed https://api.github.com/x")
+        self.assertNotIn("secret", json.dumps(report))
+
+    def test_pageerror_text_url_token_is_stripped(self) -> None:
+        report = self.report(pageerror=["Error: boom at https://x.example/y?token=secret"])
+        text = report["errors"]["pageerror"][0]["text"]
+        self.assertEqual(text, "Error: boom at https://x.example/y")
+        self.assertNotIn("secret", json.dumps(report))
+
 
 class _FixtureHandler(http.server.SimpleHTTPRequestHandler):
     """Статичные фикстуры; /boom.png отвечает 500 (same-origin ошибка)."""
@@ -340,6 +396,15 @@ class BrowserSmokeFixtureTest(unittest.TestCase):
             "<script>setTimeout(() => { throw new Error('fixture pageerror'); }, 0);</script>",
         )
         page(
+            "token-in-text",
+            "<h1>fixture</h1>"
+            "<script>"
+            "console.error('console fixture https://api.example.com/x?token=SECRET');"
+            "setTimeout(() => { throw new Error("
+            "'pageerror fixture https://api.example.com/y?token=SECRET'); }, 0);"
+            "</script>",
+        )
+        page(
             "duplicate-console",
             "<h1>fixture</h1>"
             "<script>console.error('duplicate fixture'); console.error('duplicate fixture');</script>",
@@ -422,6 +487,16 @@ class BrowserSmokeFixtureTest(unittest.TestCase):
         proc = self.smoke("pageerror")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("page error", proc.stderr)
+
+    def test_url_tokens_in_console_and_pageerror_text_are_stripped(self) -> None:
+        proc = self.smoke("token-in-text")
+        self.assertNotEqual(proc.returncode, 0)
+        artifact = self.artifact()
+        self.assertNotIn("SECRET", json.dumps(artifact))
+        console_text = artifact["errors"]["console"][0]["text"]
+        self.assertIn("console fixture https://api.example.com/x", console_text)
+        pageerror_text = artifact["errors"]["pageerror"][0]["text"]
+        self.assertIn("pageerror fixture https://api.example.com/y", pageerror_text)
 
     def test_duplicate_console_errors_are_collapsed(self) -> None:
         proc = self.smoke("duplicate-console")
