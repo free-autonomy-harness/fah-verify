@@ -118,9 +118,8 @@ Branch protection для `fah-verify` применяется автоматич�
 вердикта. GitHub review (`APPROVE`/`REQUEST_CHANGES`) не создаётся:
 единственным merge-гейтом остаётся check run `meta-review`.
 
-Потоки ревью (`scripts/review_streams.py` — единый источник правды;
-список декларативен в `fah.config.yml`, `review.streams`, env
-`REVIEW_STREAMS` — явный override): 4 потока — 1: `minimaxai/minimax-m3.1-flash` →
+Потоки ревью (`scripts/review_streams.py` — единый источник правды,
+`DEFAULT_STREAMS`): 4 потока — 1: `minimaxai/minimax-m3.1-flash` →
 `z-ai/glm-5.3-flash`; 2: `thinkingmachines/inkling-2-small` →
 `mistralai/mistral-large-4-1t-a52b`; 3: `moonshotai/kimi-k3.1-pro`; 4:
 `subq/subq-savant-1.4` (прямой провайдер SubQ, `https://api.subq.ai/v1`).
@@ -139,8 +138,7 @@ Branch protection для `fah-verify` применяется автоматич�
 (поток 1): используются только при пустом `--stream`, то есть при прямом
 запуске скрипта без выбранного потока. CI primary — первая модель выбранного
 потока (`select_stream`: свободный SubQ-поток 4 в приоритете, иначе
-lowest-numbered free); модели потоков перечислены выше (`review.streams`
-в `fah.config.yml`).
+lowest-numbered free); модели потоков перечислены выше (`DEFAULT_STREAMS`).
 Ключи: `REVIEW_API_KEY` для NVIDIA-моделей (потоки 1–3), `SUBQ_API_KEY` для
 SubQ-потока 4. Fallback срабатывает при ошибке вызова (timeout/сеть/пустой
 ответ) и при непарсимом ответе; уже распарсенный вердикт (approve/reject)

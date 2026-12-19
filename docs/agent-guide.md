@@ -76,8 +76,7 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   `manage-settings/` и `verify/` → reject до LLM.
 - Маршрут LLM: обычные модели — NVIDIA; модель с префиксом `subq/` — прямой
   провайдер SubQ (`https://api.subq.ai/v1`, ключ `SUBQ_API_KEY`), не NVIDIA.
-- Потоки ревью (`scripts/review_streams.py`; список декларативен в
-  `fah.config.yml`, `review.streams`): 1:
+- Потоки ревью (`scripts/review_streams.py`, `DEFAULT_STREAMS`): 1:
   `minimaxai/minimax-m3.1-flash` → `z-ai/glm-5.3-flash`; 2:
   `thinkingmachines/inkling-2-small` → `mistralai/mistral-large-4-1t-a52b`;
   3: `moonshotai/kimi-k3.1-pro`; 4: `subq/subq-savant-1.4` (SubQ).
