@@ -7,7 +7,14 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 function args() {
-  const result = { workdir: "", basePath: "", liveUrl: "", htmlFile: "", renderTimeout: 20000 };
+  const result = {
+    workdir: "",
+    basePath: "",
+    liveUrl: "",
+    htmlFile: "",
+    renderTimeout: 20000,
+    settleTimeout: 10000,
+  };
   for (let i = 2; i < process.argv.length; i += 2) {
     const key = process.argv[i];
     const value = process.argv[i + 1];
@@ -16,6 +23,7 @@ function args() {
     if (key === "--live-url") result.liveUrl = value;
     if (key === "--html-file") result.htmlFile = value;
     if (key === "--render-timeout") result.renderTimeout = Number(value) || 20000;
+    if (key === "--settle-timeout") result.settleTimeout = Number(value) || 10000;
   }
   if (result.htmlFile) return result;
   if (!result.liveUrl && (!result.workdir || !result.basePath)) {
@@ -185,35 +193,248 @@ async function waitForRendered(page, timeoutMs) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Диагностика честная: фатальны только ошибки самой страницы (same-origin),
+// плюс любой pageerror. Сторонние origin (api.github.com,
+// raw.githubusercontent.com и т.п.) пишутся в warnings: их 403/404 не
+// описывают дефект target-страницы, а их отсутствие/лимиты - среда runner'а.
+// ---------------------------------------------------------------------------
+
+function originOf(value) {
+  try {
+    return new URL(String(value)).origin;
+  } catch (_) {
+    return "";
+  }
+}
+
+function classifyOrigin(value, baseOrigin) {
+  const origin = originOf(value);
+  // Пустой/невалидный URL не приписываем к чужому origin: fail closed
+  // (такая ошибка остаётся фатальной), но в отчёте видно origin: unknown.
+  if (!origin) return "unknown";
+  return origin === baseOrigin ? "same-origin" : "cross-origin";
+}
+
+// Query string может содержать токен (?token=...): в артефакт пишем только
+// origin+path - этого достаточно для диагностики и без секретов.
+function sanitizeUrl(value) {
+  const text = String(value || "");
+  try {
+    const parsed = new URL(text);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch (_) {
+    return text.split("?")[0].split("#")[0];
+  }
+}
+
+// Event bus storage в fah-core ещё не опубликован (fah-core #299), а консоль
+// по контракту трактует 404 как пустую шину. Явный allowlist: same-origin 404
+// ровно на data-файлы шины - ожидаемое пустое состояние (warning), не дефект.
+// Всё остальное same-origin >=400 остаётся фатальным.
+const EXPECTED_EMPTY_PATHS = [/\/data\/events\.jsonl$/, /\/data\/modules\.json$/];
+
+function isExpectedEmptyResponse(url, status, baseOrigin) {
+  if (Number(status) !== 404) return false;
+  if (classifyOrigin(url, baseOrigin) !== "same-origin") return false;
+  let pathname = String(url);
+  try {
+    pathname = new URL(url).pathname;
+  } catch (_) { /* оставляем как есть */ }
+  return EXPECTED_EMPTY_PATHS.some((pattern) => pattern.test(pathname));
+}
+
+function createDiagnostics() {
+  return { console: [], pageerror: [], requestFailed: [], http: [] };
+}
+
+function countBy(items, keyOf) {
+  const counts = new Map();
+  for (const item of items) {
+    const key = keyOf(item);
+    const previous = counts.get(key);
+    if (previous) previous.count += 1;
+    else counts.set(key, { ...item, count: 1 });
+  }
+  return [...counts.values()];
+}
+
+function attachDiagnostics(page, raw) {
+  page.on("console", (message) => {
+    if (message.type() !== "error") return;
+    const location = message.location() || {};
+    raw.console.push({ text: message.text(), url: sanitizeUrl(location.url || "") });
+  });
+  page.on("pageerror", (error) => {
+    raw.pageerror.push(String(error));
+  });
+  page.on("requestfailed", (request) => {
+    raw.requestFailed.push({
+      method: request.method(),
+      url: sanitizeUrl(request.url()),
+      error: (request.failure() && request.failure().errorText) || "failed",
+    });
+  });
+  page.on("response", (response) => {
+    if (response.status() >= 400) {
+      raw.http.push({ status: response.status(), url: sanitizeUrl(response.url()) });
+    }
+  });
+}
+
+// Окно оседания: без него часть запросов ещё в полёте на момент скриншота, и
+// диагностика видит только первую половину (гонка из fah-console#44).
+function trackNetwork(page) {
+  const pending = new Set();
+  let lastActivity = Date.now();
+  const touch = () => {
+    lastActivity = Date.now();
+  };
+  page.on("request", (request) => {
+    pending.add(request);
+    touch();
+  });
+  const finished = (request) => {
+    pending.delete(request);
+    touch();
+  };
+  page.on("requestfinished", finished);
+  page.on("requestfailed", finished);
+  return {
+    async settle({ quietMs = 500, timeoutMs = 10000 } = {}) {
+      const started = Date.now();
+      while (Date.now() - started < timeoutMs) {
+        if (!pending.size && Date.now() - lastActivity >= quietMs) {
+          return { settled: true, waitedMs: Date.now() - started, timeoutMs };
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      // Таймаут - не ошибка: страница может легитимно держать соединение
+      // (long-poll). Фиксируем в отчёте и идём дальше с тем, что успели.
+      return {
+        settled: false,
+        waitedMs: Date.now() - started,
+        timeoutMs,
+        pending: [...pending].slice(0, 20).map((request) => sanitizeUrl(request.url())),
+      };
+    },
+  };
+}
+
+function buildReport(raw, baseUrl) {
+  const baseOrigin = originOf(baseUrl);
+  // Санируем на границе артефакта: URL может прийти из любого источника.
+  const rawHttp = raw.http.map((item) => ({ status: item.status, url: sanitizeUrl(item.url) }));
+  const rawConsole = raw.console.map((item) => ({ text: item.text, url: sanitizeUrl(item.url) }));
+  const rawRequestFailed = raw.requestFailed.map((item) => ({
+    method: item.method,
+    url: sanitizeUrl(item.url),
+    error: item.error,
+  }));
+  const http = countBy(rawHttp, (item) => `${item.status} ${item.url}`).map((item) => ({
+    ...item,
+    origin: classifyOrigin(item.url, baseOrigin),
+  }));
+  // Chromium дублирует каждый сетевой отказ в console («Failed to load
+  // resource: ...»), но response/requestfailed дают URL и статус точнее.
+  // Поэтому такие console-сообщения не считаем второй раз; повторяющиеся
+  // прочие console-errors дедуплицируются по (text, url) с count.
+  let suppressedConsoleErrors = 0;
+  const consoleEntries = [];
+  for (const entry of countBy(rawConsole, (item) => `${item.url}\n${item.text}`)) {
+    if (/^Failed to load resource/i.test(entry.text)) {
+      suppressedConsoleErrors += entry.count;
+      continue;
+    }
+    consoleEntries.push({ ...entry, origin: classifyOrigin(entry.url, baseOrigin) });
+  }
+  const requestFailed = countBy(
+    rawRequestFailed,
+    (item) => `${item.method} ${item.url} ${item.error}`,
+  ).map((item) => ({ ...item, origin: classifyOrigin(item.url, baseOrigin) }));
+
+  const errors = { console: [], pageerror: [], requestFailed: [], http: [] };
+  const warnings = { console: [], requestFailed: [], http: [] };
+  // unknown origin трактуем как same-origin: лучше упасть на непонятном, чем
+  // молча скрыть реальную ошибку страницы.
+  const fatal = (origin) => origin !== "cross-origin";
+
+  for (const entry of consoleEntries) {
+    (fatal(entry.origin) ? errors.console : warnings.console).push(entry);
+  }
+  // pageerror - исключение в JS страницы: фатально всегда, без origin-фильтра.
+  for (const text of raw.pageerror) errors.pageerror.push({ text });
+  for (const entry of requestFailed) {
+    (fatal(entry.origin) ? errors.requestFailed : warnings.requestFailed).push(entry);
+  }
+  for (const entry of http) {
+    const expectedEmpty = isExpectedEmptyResponse(entry.url, entry.status, baseOrigin);
+    if (fatal(entry.origin) && !expectedEmpty) {
+      errors.http.push(entry);
+    } else if (expectedEmpty) {
+      warnings.http.push({
+        ...entry,
+        expectedEmpty: true,
+        reason: "event bus storage not published yet (fah-core #299); 404 means empty bus",
+      });
+    } else {
+      warnings.http.push(entry);
+    }
+  }
+  const count = (groups) => Object.values(groups).reduce((sum, items) => sum + items.length, 0);
+  return {
+    baseUrl: sanitizeUrl(baseUrl),
+    errors,
+    warnings,
+    summary: {
+      errorCount: count(errors),
+      warningCount: count(warnings),
+      suppressedConsoleErrors,
+    },
+  };
+}
+
+function errorSummary(errors) {
+  return [
+    errors.pageerror.length ? `${errors.pageerror.length} page error(s)` : "",
+    errors.console.length ? `${errors.console.length} console error(s)` : "",
+    errors.requestFailed.length ? `${errors.requestFailed.length} failed request(s)` : "",
+    errors.http.length ? `${errors.http.length} HTTP error(s)` : "",
+  ].filter(Boolean).join(", ");
+}
+
 async function browserSmoke(baseUrl, outputPrefix) {
   const options = args();
   const { chromium } = require(path.join(options.workdir, "node_modules", "@playwright", "test"));
   const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  const diagnostics = { consoleErrors: [], pageErrors: [], requestFailed: [], httpErrors: [] };
-  page.on("console", (message) => {
-    if (message.type() === "error") diagnostics.consoleErrors.push(message.text());
-  });
-  page.on("pageerror", (error) => diagnostics.pageErrors.push(String(error)));
-  page.on("requestfailed", (request) => {
-    diagnostics.requestFailed.push(`${request.method()} ${request.url()}: ${request.failure()?.errorText || "failed"}`);
-  });
-  page.on("response", (response) => {
-    if (response.status() >= 400) diagnostics.httpErrors.push(`${response.status()} ${response.url()}`);
-  });
+  const raw = createDiagnostics();
+  attachDiagnostics(page, raw);
+  const network = trackNetwork(page);
+  let networkInfo = { settled: null, waitedMs: 0, timeoutMs: options.settleTimeout };
+  let report;
   try {
     await page.goto(baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
     await waitForRendered(page, options.renderTimeout);
+    networkInfo = await network.settle({ timeoutMs: options.settleTimeout });
     const bodyText = (await page.locator("body").innerText().catch(() => "")).trim();
     if (isLoadingPlaceholder(bodyText)) {
       throw new Error(`Loading placeholder remained after browser startup: ${bodyText.slice(0, 200)}`);
     }
     await page.screenshot({ path: path.join(artifactsDir(), `${outputPrefix}.png`), fullPage: true });
-    const failed = Object.values(diagnostics).some((items) => items.length);
-    saveDiagnostics(`${outputPrefix}.json`, diagnostics);
-    if (failed) throw new Error("browser console/network errors found; see diagnostics artifact");
   } finally {
-    await browser.close();
+    // Артефакт сохраняется всегда - и при падении, и при успехе.
+    try {
+      report = buildReport(raw, baseUrl);
+      report.network = networkInfo;
+      saveDiagnostics(`${outputPrefix}.json`, report);
+    } finally {
+      await browser.close();
+    }
+  }
+  const details = errorSummary(report.errors);
+  if (details) {
+    throw new Error(`browser smoke found same-origin errors: ${details}; see ${outputPrefix}.json`);
   }
 }
 
@@ -260,4 +481,16 @@ if (require.main === module) {
   });
 }
 
-module.exports = { isLoadingPlaceholder, validateHtml, waitForRendered, previewCommand, startPreview };
+module.exports = {
+  isLoadingPlaceholder,
+  validateHtml,
+  waitForRendered,
+  previewCommand,
+  startPreview,
+  sanitizeUrl,
+  classifyOrigin,
+  isExpectedEmptyResponse,
+  createDiagnostics,
+  countBy,
+  buildReport,
+};

@@ -56,6 +56,15 @@ target'ы (`fain`, `console`, `core`, `sandbox`, `lab`) в live-прогоне �
 (200 + непустой HTML); у `app` — браузерный smoke. `--live-url` требует
 `--skip-patch` и поддерживается только для `site`/`app`.
 
+Браузерный smoke (`app`) считает фатальными только ошибки самой страницы:
+console-error, `requestfailed` и HTTP ≥400 для origin проверяемого URL, плюс
+любой `pageerror`. Ошибки сторонних origin (внешние API, CDN, raw-файлы шины)
+попадают в `warnings` диагностики (`production-smoke.json`, поля
+`errors`/`warnings`) и гейт не валят. Same-origin 404 на data-файлы шины
+(`/data/events.jsonl`, `/data/modules.json`) допускается как ожидаемое пустое
+состояние до публикации хранилища (fah-core #299). Перед сбором диагностики
+smoke ждёт окно оседания сети (`--settle-timeout`, по умолчанию 10 с).
+
 Immunity: `verify.py` импортирует только собственные модули `scripts/`
 (`profiles`, `node_vite`, `static_site`) — никаких импортов из `fah-core`/
 `fah-work`. Политики лежат здесь, а не в core — проверяющий действительно
