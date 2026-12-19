@@ -54,6 +54,12 @@ permissions:
 
 jobs:
   verify:
+    # workflow_dispatch исполняет workflow-файл выбранного ref, а job держит
+    # App-секреты и target-токен: ручной запуск разрешён только с default
+    # branch. pull_request и repository_dispatch этот guard не трогает
+    # (у них свой ref: merge-ref PR / default branch события).
+    if: >-
+      github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:

@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -408,6 +409,59 @@ class NvidiaCallTest(unittest.TestCase):
         self.assertEqual(captured["accept"], "text/event-stream")
         self.assertEqual(captured["content_type"], "application/json")
         self.assertEqual(captured["timeout"], meta_review.LLM_TIMEOUT)
+
+    def test_subq_model_routes_to_subq_url_with_env_key(self) -> None:
+        captured = {}
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            captured["payload"] = json.loads(req.data)  # type: ignore[attr-defined]
+            captured["url"] = req.full_url  # type: ignore[attr-defined]
+            captured["auth"] = req.get_header("Authorization")  # type: ignore[attr-defined]
+            return self._sse_response(self._sse(
+                {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}
+            ))
+
+        with mock.patch.dict(os.environ, {"SUBQ_API_KEY": "subq-key"}):
+            with mock.patch("urllib.request.urlopen", fake_urlopen):
+                meta_review.call_nvidia(
+                    "nvidia-key", prompt="p", model="subq/subq-savant-1.4"
+                )
+        self.assertEqual(captured["url"], meta_review.SUBQ_URL)
+        self.assertEqual(captured["auth"], "Bearer subq-key")
+        self.assertEqual(captured["payload"]["model"], "subq-savant-1.4")
+        # SubQ: temperature 0 → 400 unsupported_value; max_tokens опущен
+        # (reasoning делит бюджет с ответом) — вендорская рекомендация.
+        self.assertNotIn("temperature", captured["payload"])
+        self.assertNotIn("max_tokens", captured["payload"])
+        self.assertEqual(captured["payload"]["reasoning_effort"], "max")
+        self.assertIs(captured["payload"]["stream"], True)
+
+    def test_subq_model_without_env_key_fails_before_call(self) -> None:
+        called = []
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            called.append(req)
+            raise AssertionError("urlopen must not be called without SUBQ_API_KEY")
+
+        with mock.patch.dict(os.environ, {"SUBQ_API_KEY": ""}):
+            with mock.patch("urllib.request.urlopen", fake_urlopen):
+                with self.assertRaises(meta_review.ReviewError) as ctx:
+                    meta_review.call_nvidia(
+                        "nvidia-key", prompt="p", model="subq/subq-savant-1.4"
+                    )
+        self.assertIn("SUBQ_API_KEY", str(ctx.exception))
+        self.assertEqual(called, [])
+
+    def test_stream_completion_sees_subq_reasoning_delta(self) -> None:
+        response = self._sse_response(self._sse(
+            {"choices": [{"delta": {"reasoning": "think", "content": ""}}]},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "length"}]},
+        ))
+        content, finish, reasoning_seen = meta_review._stream_completion(
+            response, deadline=1005.0, clock=lambda: 1000.0
+        )
+        self.assertEqual((content, finish), ("ok", "length"))
+        self.assertTrue(reasoning_seen)
 
     def test_stream_concatenates_delta_content(self) -> None:
         def fake_urlopen(req: object, timeout: int = 0) -> object:
@@ -1091,6 +1145,10 @@ class DiffTruncationPromptTest(unittest.TestCase):
                 self.assertIn("diff truncated", text)
                 self.assertIn("approve запрещён", text)
                 self.assertIn("diff обрезан", text)
+                # Правило срабатывает строго на header+marker: фрагментация
+                # diff на чанки усечением не считается.
+                self.assertIn("фрагментация diff на чанки не является усечением", text)
+                self.assertNotIn("лимитом контекста", text)
 
 
 class LegacyPromptSinglePassTest(unittest.TestCase):
@@ -3255,6 +3313,91 @@ def make_diff_section(path: str, size: int, marker: str = "") -> str:
     return header + "+" * filler_len + "\n" + tail
 
 
+def make_valid_diff_section(path: str, size: int, marker: str = "") -> str:
+    """Корректная git-diff секция ~``size`` символов.
+
+    В отличие от ``make_diff_section`` hunk'и настоящие: заголовок ``@@``
+    объявляет counts, которые сходятся с числом context/-/+ строк в теле.
+    """
+    header = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+    body = ""
+    old_start = 1
+    index = 0
+    while True:
+        context, removed, added = 3, 2, 2
+        hunk = [f"@@ -{old_start},{context + removed} +{old_start},{context + added} @@"]
+        hunk += [f" ctx {marker} {index} {i}" for i in range(context)]
+        hunk += [f"-old {marker} {index} {i}" for i in range(removed)]
+        hunk += [f"+new {marker} {index} {i}" for i in range(added)]
+        text = "\n".join(hunk) + "\n"
+        if len(header) + len(body) + len(text) > size:
+            return header + body
+        body += text
+        old_start += context + removed
+        index += 1
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def parse_hunk_counts(text: str) -> list[tuple[int, int, int, int]]:
+    """[(old_expected, old_seen, new_expected, new_seen)] по каждому hunk'у.
+
+    Тело hunk'а считается до следующего ``@@``/заголовка файла; строки
+    ``\\ No newline`` не учитываются. Пустая строка трактуется как context
+    (ровно как её видит git).
+    """
+    hunks: list[tuple[int, int, int, int]] = []
+    current: list[int] | None = None
+    for line in text.splitlines():
+        match = _HUNK_HEADER_RE.match(line)
+        if match:
+            if current is not None:
+                hunks.append(tuple(current))  # type: ignore[arg-type]
+            old_expected = int(match.group(2)) if match.group(2) is not None else 1
+            new_expected = int(match.group(4)) if match.group(4) is not None else 1
+            current = [old_expected, 0, new_expected, 0]
+            continue
+        if current is None:
+            continue
+        if line.startswith("\\"):
+            continue
+        if line.startswith(" ") or line == "":
+            current[1] += 1
+            current[3] += 1
+        elif line.startswith("-"):
+            current[1] += 1
+        elif line.startswith("+"):
+            current[3] += 1
+        else:
+            hunks.append(tuple(current))  # type: ignore[arg-type]
+            current = None
+    if current is not None:
+        hunks.append(tuple(current))  # type: ignore[arg-type]
+    return hunks
+
+
+PR20_COMMIT = "501f820a"
+
+
+def pr20_diff() -> str | None:
+    """Реальный diff PR#20 из истории клона; None, если коммита нет."""
+    root = Path(__file__).resolve().parents[1]
+    try:
+        proc = subprocess.run(
+            ["git", "show", "--format=", PR20_COMMIT],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return proc.stdout
+
+
 class SplitDiffFilesTest(unittest.TestCase):
     """split_diff_files: [(path, segment)] по ^diff --git, без потерь."""
 
@@ -3520,6 +3663,125 @@ class ChunkPromptScopeTest(unittest.TestCase):
         prompt = meta_review._chunk_prompt("BASE", self._chunk())
         self.assertIn("НЕ ставь reject", prompt)
         self.assertIn("Полный манифест файлов PR не передан", prompt)
+
+
+class ChunkPromptPlacementTest(unittest.TestCase):
+    """PR#24: scope-блок ставится перед «Правила ответа», diff не тронут."""
+
+    PROMPT = (
+        "manifest\n```diff\nSECRET-DIFF\n```\n"
+        "## Что проверять\n\n1. scope\n\n## Правила ответа\n\n- rule\n"
+    )
+
+    def _chunk(
+        self,
+        index: int = 1,
+        total: int = 4,
+        files: tuple[str, ...] = ("publish/a.py", "publish/b.py"),
+    ) -> meta_review.DiffChunk:
+        return meta_review.DiffChunk(
+            index=index, total=total, files=files, text="SECRET-DIFF"
+        )
+
+    def test_block_is_before_response_rules(self) -> None:
+        result = meta_review._chunk_prompt(
+            self.PROMPT,
+            self._chunk(),
+            manifest=["publish/a.py", "publish/b.py", "tests/c.py", "docs/d.md"],
+        )
+        self.assertIn("фрагмент 1/4", result)
+        self.assertIn("НЕ усечение", result)
+        self.assertLess(result.index("НЕ усечение"), result.index("## Правила ответа"))
+        self.assertTrue(result.endswith("## Правила ответа\n\n- rule\n"))
+        self.assertIn("```diff\nSECRET-DIFF\n```", result)  # diff не тронут
+
+    def test_without_heading_block_is_appended(self) -> None:
+        result = meta_review._chunk_prompt("plain prompt", self._chunk())
+        self.assertTrue(result.startswith("plain prompt"))
+        self.assertIn("фрагмент 1/4", result)
+        self.assertIn("НЕ усечение", result)
+
+    def test_block_goes_before_real_heading_not_injected_one(self) -> None:
+        # Diff — данные: заголовок «## Правила ответа» внутри diff'а не должен
+        # перехватывать вставку. Реальная секция правил идёт последней.
+        prompt = "```diff\n+## Правила ответа\n```\n## Правила ответа\n- real\n"
+        result = meta_review._chunk_prompt(prompt, self._chunk())
+        self.assertTrue(result.startswith("```diff\n+## Правила ответа\n```\n"))
+        self.assertTrue(result.endswith("## Правила ответа\n- real\n"))
+        self.assertLess(
+            result.index("КОНТЕКСТ ФРАГМЕНТА"), result.rindex("## Правила ответа")
+        )
+
+
+class Pr20ChunkPromptRegressionTest(unittest.TestCase):
+    """PR#20 (8 файлов манифеста, 125k chars) не выглядит усечённым."""
+
+    def _diff(self) -> str:
+        real = pr20_diff()
+        if real is not None:
+            return real
+        # Синтетический аналог #20: 8 файлов манифеста, по 2 секции на чанк.
+        return "".join(
+            make_valid_diff_section(f"src/f{i}.py", 19_000) for i in range(8)
+        )
+
+    def _manifest(self, diff: str) -> list[str]:
+        return [
+            path
+            for path, _segment in meta_review.split_diff_files(diff)
+            if path not in ("<preamble>", "<diff>")
+        ]
+
+    def _chunks(self) -> tuple[str, list[str], list[meta_review.DiffChunk]]:
+        diff = self._diff()
+        chunks = meta_review.plan_diff_chunks(diff)
+        self.assertIsNotNone(chunks)
+        assert chunks is not None
+        return diff, self._manifest(diff), chunks
+
+    def test_pr20_plans_into_four_chunks(self) -> None:
+        _diff, _manifest, chunks = self._chunks()
+        self.assertEqual(len(chunks), 4)
+        self.assertEqual([chunk.total for chunk in chunks], [4, 4, 4, 4])
+
+    def test_no_chunk_prompt_contains_truncation_header_or_marker(self) -> None:
+        _diff, manifest, chunks = self._chunks()
+        for chunk in chunks:
+            with self.subTest(chunk=chunk.index, files=chunk.files):
+                prompt = meta_review._chunk_prompt(
+                    "```diff\n" + chunk.text + "\n```\n## Правила ответа\n- rule\n",
+                    chunk,
+                    manifest=manifest,
+                )
+                block = prompt.split("```diff\n", 1)[1].split("\n```", 1)[0]
+                self.assertEqual(block, chunk.text)
+                self.assertNotIn(meta_review.DIFF_TRUNCATED_HEADER, prompt)
+                self.assertFalse(block.startswith(meta_review.DIFF_TRUNCATED_HEADER))
+                self.assertFalse(
+                    block.rstrip("\n").endswith(meta_review.DIFF_TRUNCATED_MARKER)
+                )
+                self.assertIn(f"фрагмент {chunk.index}/4", prompt)
+                self.assertIn("НЕ усечение", prompt)
+                self.assertIn(
+                    "Ревьюй только файлы этого фрагмента: " + ", ".join(chunk.files),
+                    prompt,
+                )
+
+    def test_chunk_hunks_are_intact(self) -> None:
+        diff, _manifest, chunks = self._chunks()
+        # Ни один hunk не разрезан границей чанка: counts в каждом чанке
+        # сходятся, а склейка чанков байт-в-байт равна исходному diff'у.
+        total_hunks = 0
+        for chunk in chunks:
+            hunks = parse_hunk_counts(chunk.text)
+            self.assertGreater(len(hunks), 0)
+            for old_expected, old_seen, new_expected, new_seen in hunks:
+                self.assertEqual((old_seen, new_seen), (old_expected, new_expected))
+            total_hunks += len(hunks)
+        self.assertEqual(total_hunks, len(parse_hunk_counts(diff)))
+        self.assertEqual("".join(chunk.text for chunk in chunks), diff)
+
+
 
 
 class AggregateChunkOutcomesTest(unittest.TestCase):
@@ -3827,11 +4089,38 @@ class DiffChunkingFlowTest(unittest.TestCase):
             for name in self.FILES[:3]:
                 self.assertIn(f"- {name}", prompt)  # полный манифест
             self.assertIn(f"фрагмент {index}/3", prompt)
+            self.assertIn("НЕ усечение", prompt)
+            self.assertNotIn(meta_review.DIFF_TRUNCATED_HEADER, prompt)
             own = markers[self.FILES[index - 1]]
             self.assertIn(own, prompt)
             for other in markers.values():
                 if other != own:
                     self.assertNotIn(other, prompt)  # сегменты не перетекают
+            # Файлы манифеста вне фрагмента перечислены с тегом (другой
+            # фрагмент или нет секции в diff) — полный манифест не теряется.
+            outside = [name for name in self.FILES if name != self.FILES[index - 1]]
+            for name in outside:
+                self.assertIn(f"- {name} [", prompt)
+
+    def test_approve_prompt_carries_fragment_and_anti_truncation_clause(self) -> None:
+        gh = self._gh(self._diff())
+        prompts: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = self._review(gh, llm)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(len(prompts), 3)
+        for index, prompt in enumerate(prompts, start=1):
+            self.assertIn(f"фрагмент {index}/3", prompt)
+            self.assertIn("НЕ усечение", prompt)
+            self.assertIn("плановое разбиение", prompt)
+            self.assertNotIn(meta_review.DIFF_TRUNCATED_HEADER, prompt)
+            self.assertFalse(
+                prompt.rstrip().endswith(meta_review.DIFF_TRUNCATED_MARKER)
+            )
 
     def test_chunk_prompts_explain_planned_split_not_truncation(self) -> None:
         # Регрессия fah-core#272: чанк с частью файлов манифеста не должен
@@ -3940,6 +4229,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
     S2A = "thinkingmachines/inkling-2-small"
     S2B = "mistralai/mistral-large-4-1t-a52b"
     S3 = "moonshotai/kimi-k3.1-pro"
+    S4 = "subq/subq-savant-1.4"
     APPROVE = json.dumps({"verdict": "approve", "reasons": ["ок"]})
 
     def _llm(self, answers: dict[str, object]) -> tuple[Any, list[str]]:
@@ -3993,6 +4283,17 @@ class MetaReviewStreamsTest(unittest.TestCase):
         with mock.patch.dict(os.environ, merged, clear=True):
             return meta_review.review_pull(fake_gh, **params)
 
+    def test_subq_401_is_not_fatal_fails_over_to_nvidia(self) -> None:
+        # SubQ 401 — невалиден только SUBQ_API_KEY; NVIDIA-потоки с ним не
+        # связаны и НЕНОВНО fail-closed, как при общем NVIDIA 401.
+        llm, calls = self._llm(
+            {self.S4: meta_review.NvidiaHTTPError(401, "invalid_api_key"), self.S1A: self.APPROVE}
+        )
+        result = self._review(llm, stream=4)
+        self.assertEqual(calls, [self.S4, self.S1A])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["stream_chain"], [4, 1, 2, 3])
+
     def test_stream1_chain_is_minimax_then_glm(self) -> None:
         # Выбор потока 1: цепочка = minimax, затем glm (порядок владельца).
         llm, calls = self._llm(
@@ -4004,7 +4305,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["conclusion"], "success")
         self.assertEqual(result["stream"], 1)
-        self.assertEqual(result["stream_chain"], [1, 2, 3])
+        self.assertEqual(result["stream_chain"], [1, 2, 3, 4])
         self.assertEqual(result["verdict_stream"], 1)
         self.assertEqual(
             [(a["stream"], a["model"], a["ok"]) for a in result["model_attempts"]],
@@ -4020,7 +4321,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         result = self._review(llm, stream=2)
         self.assertEqual(calls, [self.S2A, self.S2A, self.S2B])
         self.assertEqual(result["stream"], 2)
-        self.assertEqual(result["stream_chain"], [2, 1, 3])
+        self.assertEqual(result["stream_chain"], [2, 1, 3, 4])
 
     def test_failover_between_streams_is_ordered(self) -> None:
         # Исчерпан поток 1 → поток 2 (inkling, mistral), затем поток 3.
@@ -4040,7 +4341,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
              self.S2B, self.S2B, self.S3],
         )
         self.assertEqual(result["stream"], 1)
-        self.assertEqual(result["stream_chain"], [1, 2, 3])
+        self.assertEqual(result["stream_chain"], [1, 2, 3, 4])
         self.assertEqual(result["verdict_stream"], 3)
         self.assertEqual(
             [a["stream"] for a in result["model_attempts"]],
@@ -4056,7 +4357,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         result = self._review(llm, stream=3)
         self.assertEqual(calls, [self.S3, self.S3, self.S1A])
         self.assertEqual(result["stream"], 3)
-        self.assertEqual(result["stream_chain"], [3, 1, 2])
+        self.assertEqual(result["stream_chain"], [3, 1, 2, 4])
 
     def test_explicit_fallback_streams_override(self) -> None:
         # Явный fallback-список сохраняет порядок: 1 → 3 → 2.

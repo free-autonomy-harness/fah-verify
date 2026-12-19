@@ -78,6 +78,12 @@ TARGET_REGISTER_PROMPT_PATH = ROOT / "review" / "target_register_review_prompt.m
 MANUAL_CHANNEL_PROMPT_PATH = ROOT / "review" / "manual_channel_review_prompt.md"
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+# Прямой провайдер SubQ (OpenAI-compatible Chat Completions; ключ —
+# env SUBQ_API_KEY, ставится секретом workflow, значения в коде нет).
+# Модель с префиксом "subq/" в streams маршрутизируется сюда вместо
+# NVIDIA (upstream model id — без префикса: subq-savant-1.4).
+SUBQ_URL = "https://api.subq.ai/v1/chat/completions"
+SUBQ_MODEL_PREFIX = "subq/"
 DEFAULT_MODEL = "z-ai/glm-5.3-flash"
 # Fallback-цепочка ревьюера: REVIEW_MODEL (--model) — первичная модель, затем
 # известные рабочие модели (по умолчанию MiniMax; env
@@ -966,6 +972,9 @@ def _chunk_scope_block(
     )
 
 
+_RESPONSE_RULES_HEADING = "## Правила ответа"
+
+
 def _chunk_prompt(
     prompt: str,
     chunk: DiffChunk,
@@ -973,14 +982,19 @@ def _chunk_prompt(
     manifest: Iterable[str] | None = None,
     planned: Iterable[DiffChunk] | None = None,
 ) -> str:
-    """Добавить к chunk-prompt детерминированную метку «фрагмент i/N» и scope.
+    """Вставить в chunk-prompt scope-блок перед правилами ответа.
 
-    Метка ставится ВНЕ diff-текста: сам сегмент остаётся байт-в-байт и не
-    может быть усечён этой строкой.
+    Блок ставится ВНЕ diff-текста (перед последней секцией «Правила ответа»,
+    а если её нет — в конец prompt'а): сам сегмент остаётся байт-в-байт, а
+    модель явно видит, что фрагмент i/N — штатная фрагментация, а не
+    усечение. rfind — чтобы заголовок, пришедший из diff-данных, не
+    перехватывал вставку.
     """
-    return f"{prompt}\n\n---\n" + _chunk_scope_block(
-        chunk, manifest=manifest, planned=planned
-    )
+    note = "---\n" + _chunk_scope_block(chunk, manifest=manifest, planned=planned)
+    position = prompt.rfind(_RESPONSE_RULES_HEADING)
+    if position >= 0:
+        return prompt[:position] + note + "\n\n" + prompt[position:]
+    return prompt.rstrip("\n") + "\n\n" + note + "\n"
 
 
 def _chunk_table(outcomes: Iterable[ChunkOutcome]) -> str:
@@ -1747,7 +1761,9 @@ def _stream_completion(
                 piece = delta.get("content")
                 if isinstance(piece, str):
                     parts.append(piece)
-                if delta.get("reasoning_content"):
+                # NVIDIA: reasoning_content; SubQ: delta.reasoning
+                # (docs.subq.ai: reasoning приходит отдельно от content).
+                if delta.get("reasoning_content") or delta.get("reasoning"):
                     reasoning_seen = True
             finish = choice.get("finish_reason")
             if isinstance(finish, str) and finish:
@@ -1776,29 +1792,57 @@ def call_nvidia(
     Deadline не прерывает блокирующий readline — его ограничивает socket
     timeout, переданный в urlopen.
     """
-    if not api_key:
-        raise ReviewError("REVIEW_API_KEY is not set")
+    is_subq = model.startswith(SUBQ_MODEL_PREFIX)
+    if is_subq:
+        # SubQ: ключ только из env SUBQ_API_KEY (секрет workflow);
+        # api_key параметра — NVIDIA-ключ прогона, для SubQ не используется.
+        # Нет ключа — быстрая ошибка попытки (failover на NVIDIA-потоки
+        # продолжается по цепочке), а не вызов с пустым/чужим ключом.
+        api_key = os.environ.get("SUBQ_API_KEY", "")
+        if not api_key:
+            raise ReviewError("SUBQ_API_KEY is not set")
+        upstream_model = model[len(SUBQ_MODEL_PREFIX):]
+        url = SUBQ_URL
+    else:
+        if not api_key:
+            raise ReviewError("REVIEW_API_KEY is not set")
+        upstream_model = model
+        url = NVIDIA_URL
     if clock is not None and not callable(clock):
         raise ReviewError(f"invalid nvidia clock {clock!r}: expected a callable")
     clock_fn: Callable[[], float] = clock if clock is not None else time.monotonic
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0,
-        # Reasoning-модели (kimi/minimax) расходуют токены на размышление:
-        # при 2048 финальный ответ остаётся пустым (живой факт 2026-12-08,
-        # verdict "unavailable: NVIDIA API returned an empty answer" на обеих
-        # моделях). В run_chain для тех же моделей max_tokens=16384.
-        # 2026-12-11 (kernel PR#59): и 8192 мало — finish_reason=length при
-        # живом reasoning_content, поэтому держим тот же лимит, что run_chain.
-        "max_tokens": 16384,
-        # Streaming: серверный gateway отдаёт 504 ровно на ~302 с ожидания
-        # полного ответа, но держит поток живым (факт 2026-12-16: 21/43
-        # вызовов). С потоком мы получаем токены до gateway-deadline.
-        "stream": True,
-    }
+    if is_subq:
+        # SubQ Chat Completions (docs.subq.ai): temperature обязан быть 1
+        # или отсутствовать (0 → 400 unsupported_value); max_tokens опущен
+        # — reasoning и ответ делят один бюджет, при капе content может
+        # остаться null при finish_reason=length (рекомендация вендора:
+        # >16000 или опустить); reasoning_effort=max — канон владельца
+        # (каждый Savant-запуск только на максимальном варианте).
+        payload = {
+            "model": upstream_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "reasoning_effort": "max",
+            "stream": True,
+        }
+    else:
+        payload = {
+            "model": upstream_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+            # Reasoning-модели (kimi/minimax) расходуют токены на размышление:
+            # при 2048 финальный ответ остаётся пустым (живой факт 2026-12-08,
+            # verdict "unavailable: NVIDIA API returned an empty answer" на обеих
+            # моделях). В run_chain для тех же моделей max_tokens=16384.
+            # 2026-12-11 (kernel PR#59): и 8192 мало — finish_reason=length при
+            # живом reasoning_content, поэтому держим тот же лимит, что run_chain.
+            "max_tokens": 16384,
+            # Streaming: серверный gateway отдаёт 504 ровно на ~302 с ожидания
+            # полного ответа, но держит поток живым (факт 2026-12-16: 21/43
+            # вызовов). С потоком мы получаем токены до gateway-deadline.
+            "stream": True,
+        }
     req = urllib.request.Request(
-        NVIDIA_URL,
+        url,
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -2128,7 +2172,7 @@ def reviewer_models(
 
 # Потоки ревью: cap числа потоков в цепочке failover (primary + fallback'и).
 # Env ``REVIEW_MAX_STREAMS``; мусор — ReviewError (fail-closed), не default.
-DEFAULT_MAX_STREAMS = 3
+DEFAULT_MAX_STREAMS = 4
 _MAX_STREAMS_CAP = 10
 
 
@@ -2150,7 +2194,7 @@ def _resolve_attempt_chain(
       (``fallback_streams``/``REVIEW_FALLBACK_STREAMS``, default — все
       остальные потоки по возрастанию). Distinct-моделей на поток — не
       больше ``max_attempts``; потоков в цепочке — не больше
-      ``REVIEW_MAX_STREAMS`` (default 3).
+      ``REVIEW_MAX_STREAMS`` (default 4).
     - **legacy**: ``stream`` не задан — прежняя цепочка
       ``reviewer_models(model, cfg.fallback_models)`` (primary + fallback
       из env), stream_id у попыток None.
@@ -2358,11 +2402,17 @@ def _run_review_unit(
                     f"attempt={model_attempt} unavailable: {sanitized}",
                     file=sys.stderr,
                 )
-                if status == 401 or kind == "non_stream_response":
+                if (
+                    status == 401
+                    and not attempt_model.startswith(SUBQ_MODEL_PREFIX)
+                ) or kind == "non_stream_response":
                     # Явные fail-closed классы без перебора моделей/потоков
                     # (канон T43/UVA-13): 401 — общий REVIEW_API_KEY всех
-                    # потоков, non_stream_response — нарушение контракта
+                    # NVIDIA-потоков, non_stream_response — нарушение контракта
                     # маршрута (тихое переключение на non-stream запрещено).
+                    # SubQ 401 — невалиден только его собственный ключ
+                    # (SUBQ_API_KEY), NVIDIA-потоки с ним не связаны:
+                    # failover на следующую модель продолжается.
                     fatal_kind = kind
                     auth_failed = True
                     break

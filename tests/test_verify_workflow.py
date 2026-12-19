@@ -131,8 +131,15 @@ class VerifyWorkflowTest(unittest.TestCase):
     def test_fork_pull_request_fails_preflight_instead_of_skipping(self) -> None:
         doc = _workflow()
         # Job-level `if` пропустил бы форк, и required check просто исчез бы
-        # из rollup. Форк должен честно упасть.
-        self.assertNotIn("if", _job(doc))
+        # из rollup. Форк должен честно упасть. Единственный допустимый
+        # job-if — dispatch ref-guard (см. tests/test_workflow_dispatch_ref_guards.py):
+        # для pull_request он истинен и ничего не фильтрует.
+        job_if = " ".join(str(_job(doc).get("if") or "").split())
+        self.assertEqual(
+            job_if,
+            "github.event_name != 'workflow_dispatch' || "
+            "github.ref == 'refs/heads/main'",
+        )
         preflight = _step(doc, "Preflight PR coordinates")
         self.assertEqual(preflight.get("id"), "preflight")
         run = preflight["run"]
