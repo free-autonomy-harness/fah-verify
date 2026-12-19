@@ -114,6 +114,11 @@ _KEY_INDEX_MAX = 16
 # Q1/Q2); SubQ объявляет 2 (``SUBQ_API_KEY`` = ключ 1, ``SUBQ_API_KEY_2..16``;
 # ``SUBQ_API_KEY_1`` не существует и игнорируется как мусор).
 _KEY_INDEX_START_DEFAULT = 1
+# Жёсткий канонический минимум нумерации по семейству: SUBQ_API_KEY_1 не
+# существует (SUBQ_API_KEY = ключ 1). Декларативный key_index_start может
+# поднять старт, но не опустить ниже канона - иначе забытый start_index
+# вернёт мусорный _1 в ёмкость.
+_KEY_INDEX_MIN = {"SUBQ_API_KEY": 2}
 # Дефолт ключа по маршруту, если поток не задал key_env явно.
 REVIEW_KEY_ENV = "REVIEW_API_KEY"
 SUBQ_KEY_ENV = "SUBQ_API_KEY"
@@ -243,6 +248,24 @@ def resolve_stream_key(
     )
 
 
+def _validated_key_index_start(start_index: object, *, family: str) -> int:
+    """Стартовый индекс нумерации семейства: строго int 1..16.
+
+    bool не число, строка не нормализуется: мусор — fail-closed
+    ``StreamConfigError`` (как в ``discover_key_envs``).
+    """
+    if (
+        isinstance(start_index, bool)
+        or not isinstance(start_index, int)
+        or not 1 <= start_index <= _KEY_INDEX_MAX
+    ):
+        raise StreamConfigError(
+            f"invalid key index start for family {family}: expected an "
+            f"integer 1..{_KEY_INDEX_MAX}"
+        )
+    return start_index
+
+
 def discover_key_envs(
     env: Mapping[str, str],
     base_name: str,
@@ -255,7 +278,9 @@ def discover_key_envs(
     возрастанию (allowlist владельца). Стартовый индекс provider-aware и
     декларативен (``providers.<name>.key_index_start``): NVIDIA начинает с
     ``_1`` (Q1/Q2), SubQ — с ``_2`` (``SUBQ_API_KEY`` = ключ 1;
-    ``SUBQ_API_KEY_1`` не существует и игнорируется как мусор). Пустые
+    ``SUBQ_API_KEY_1`` не существует и игнорируется как мусор). Канонический
+    минимум семейства (``_KEY_INDEX_MIN``) - жёсткий пол: декларативный
+    старт может его поднять, но не опустить. Пустые
     значения и мусорные имена (не ASCII-цифры, ``0``, ``>16``, leading zero,
     lowercase) игнорируются: опрашиваются только канонические имена.
     Одинаковое ЗНАЧЕНИЕ под двумя именами (alias одного ключа) считается
@@ -263,20 +288,15 @@ def discover_key_envs(
     отсутствует: потоки/ключи не теряются.
     """
     base = _validate_key_env(base_name, field="key family")
-    if (
-        isinstance(start_index, bool)
-        or not isinstance(start_index, int)
-        or not 1 <= start_index <= _KEY_INDEX_MAX
-    ):
-        raise StreamConfigError(
-            f"invalid key index start for family {base}: expected an "
-            f"integer 1..{_KEY_INDEX_MAX}"
-        )
+    start_index = _validated_key_index_start(start_index, family=base)
+    # Канонический минимум семейства главнее декларативного старта:
+    # SUBQ_API_KEY_1 не существует ни при каком key_index_start.
+    first_index = max(start_index, _KEY_INDEX_MIN.get(base, _KEY_INDEX_START_DEFAULT))
     seen_values: list[str] = []
     names: list[str] = []
     for name in [base] + [
         f"{base}_{index}"
-        for index in range(start_index, _KEY_INDEX_MAX + 1)
+        for index in range(first_index, _KEY_INDEX_MAX + 1)
     ]:
         value = str(env.get(name) or "").strip()
         if not value:
@@ -419,6 +439,102 @@ def _provider_of_key(
     return None
 
 
+def _family_start_index(
+    family: str, config: Mapping[str, Any] | None = None
+) -> int:
+    """Канонический первый индекс семейства: как у discovery, не ниже пола.
+
+    Декларативный ``providers.<p>.key_index_start`` (если семейство объявлено
+    через ``key_family``/``secret``) может поднять старт, но не опустить его
+    ниже жёсткого канонического пола ``_KEY_INDEX_MIN``: ``SUBQ_API_KEY_1`` не
+    существует ни при каком конфиге.
+    """
+    start = _KEY_INDEX_START_DEFAULT
+    providers = config.get("providers") if isinstance(config, Mapping) else None
+    if isinstance(providers, Mapping):
+        for entry in providers.values():
+            if not isinstance(entry, Mapping):
+                continue
+            bases = {
+                str(entry.get("key_family") or "").strip(),
+                str(entry.get("secret") or "").strip(),
+            }
+            if family in bases:
+                start = _validated_key_index_start(
+                    entry.get("key_index_start", _KEY_INDEX_START_DEFAULT),
+                    family=family,
+                )
+                break
+    return max(start, _KEY_INDEX_MIN.get(family, _KEY_INDEX_START_DEFAULT))
+
+
+def canonical_key_name(
+    name: str,
+    *,
+    config: Mapping[str, Any] | None = None,
+    field: str = "key env",
+) -> str:
+    """Явное имя ключа обязано входить в allowlist провайдера (MULTI_KEY).
+
+    Discovery опрашивает только ``base`` и ``base_<i>`` без leading zero при
+    ``i`` в диапазоне ``max(key_index_start, _KEY_INDEX_MIN)..16``. Явный
+    ``key_env`` вне этого набора дал бы лимит ключу, которого discovery
+    никогда не увидит (лимит и ёмкость расходятся), поэтому это fail-closed
+    ``StreamConfigError``, а не молчаливое принятие. С ``config``
+    дополнительно проверяется allowlist семейств: база (ключ 1) может быть
+    маршрутным default'ом (``_ROUTE_KEY_ENV``) или объявленным семейством, а
+    нумерованное имя обязано принадлежать семейству, которое discovery
+    реально опрашивает (``key_family``, иначе ``secret``). Возвращается
+    только имя: значение ключа не читается.
+    """
+    validated = _validate_key_env(name, field=field)
+    match = re.fullmatch(r"(.*?)_([0-9]+)", validated)
+    family = match.group(1) if match else validated
+    if config is not None:
+        # Allowlist: база может быть маршрутным default'ом или объявленным
+        # семейством; нумерованное имя обязано принадлежать семейству,
+        # которое discovery реально опрашивает (key_family, иначе secret) -
+        # иначе лимит снова разойдётся с ёмкостью.
+        route_defaults = set(_ROUTE_KEY_ENV.values())
+        declared: set[str] = set(route_defaults)
+        discovered: set[str] = set()
+        providers = config.get("providers") if isinstance(config, Mapping) else None
+        if isinstance(providers, Mapping):
+            for entry in providers.values():
+                if not isinstance(entry, Mapping):
+                    continue
+                key_family = str(entry.get("key_family") or "").strip()
+                secret = str(entry.get("secret") or "").strip()
+                declared.update({key_family, secret})
+                discovered.add(key_family or secret)
+        declared.discard("")
+        discovered.discard("")
+        allowed = discovered if match is not None else declared
+        if family not in allowed:
+            raise StreamConfigError(
+                f"invalid {field} {validated}: family {family} is not "
+                "declared by any provider"
+            )
+    if match is None:
+        return validated
+    digits = match.group(2)
+    index = int(digits)
+    if digits != str(index):
+        raise StreamConfigError(
+            f"invalid {field} {validated}: non-canonical index (leading "
+            "zero); discovery ignores this name"
+        )
+    start = _family_start_index(family, config)
+    if not start <= index <= _KEY_INDEX_MAX:
+        raise StreamConfigError(
+            f"invalid {field} {validated}: index {index} is outside the "
+            f"provider allowlist {start}..{_KEY_INDEX_MAX} for family "
+            f"{family}; discovery ignores this name (limit and capacity "
+            "would diverge)"
+        )
+    return validated
+
+
 def stream_key_limits(
     streams: Sequence[ReviewStream],
     config: Mapping[str, Any],
@@ -441,7 +557,11 @@ def stream_key_limits(
     limits = provider_limits(config, env)
     result: dict[str, int] = {}
     for stream in validate_streams(streams):
-        name = stream_key_env(stream)
+        name = canonical_key_name(
+            stream_key_env(stream),
+            config=config,
+            field=f"stream {stream.stream_id} key env",
+        )
         provider = _provider_of_key(name, config) or stream_provider(stream)
         if provider not in limits:
             raise StreamConfigError(
@@ -693,7 +813,11 @@ def validate_streams(streams: Sequence[ReviewStream]) -> tuple[ReviewStream, ...
             raise StreamConfigError(f"duplicate stream id {sid}")
         seen_ids.add(sid)
         if stream.key_env is not None:
-            _validate_key_env(stream.key_env, field=f"stream {sid} key_env")
+            # Каноническая нумерация обязательна уже здесь (пол семейства):
+            # явный SUBQ_API_KEY_1/_17 не должен дожить до лимита.
+            canonical_key_name(
+                stream.key_env, field=f"stream {sid} key_env"
+            )
         if isinstance(stream.models, str) or not isinstance(stream.models, tuple):
             raise StreamConfigError(
                 f"stream {sid}: models must be a tuple of model ids"

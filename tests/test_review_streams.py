@@ -569,6 +569,7 @@ class MultiKeyTest(unittest.TestCase):
             "SUBQ_API_KEY_17": "x",
             "SUBQ_API_KEY_02": "x",
             "subq_api_key_3": "x",
+            "SUBQ_API_KEY_1": "x",
             "SUBQ_API_KEY_2": "",
         }
         self.assertEqual(discover_key_envs(env, "SUBQ_API_KEY"), ["SUBQ_API_KEY"])
@@ -594,6 +595,28 @@ class MultiKeyTest(unittest.TestCase):
         self.assertEqual(
             discover_key_envs({"NVIDIA_API_KEY_1": "q1"}, "NVIDIA_API_KEY"),
             ["NVIDIA_API_KEY_1"],
+        )
+
+    def test_subq_numbering_floor_applies_without_declarative_start(self) -> None:
+        # Канон: SUBQ_API_KEY_1 не существует, даже если вызывающий забыл
+        # передать декларативный start_index (пол 2 главнее старта).
+        env = {"SUBQ_API_KEY_1": "garbage-1", "SUBQ_API_KEY_2": "second"}
+        self.assertEqual(
+            discover_key_envs(env, "SUBQ_API_KEY"), ["SUBQ_API_KEY_2"]
+        )
+        self.assertEqual(
+            discover_key_envs(env, "SUBQ_API_KEY", start_index=1),
+            ["SUBQ_API_KEY_2"],
+        )
+        # Пол не распространяется на другие семейства: NVIDIA _1 легитимен.
+        self.assertEqual(
+            discover_key_envs({"NVIDIA_API_KEY_1": "q1"}, "NVIDIA_API_KEY"),
+            ["NVIDIA_API_KEY_1"],
+        )
+        # Ёмкость от мусорного SUBQ_API_KEY_1 не появляется.
+        self.assertEqual(
+            provider_capacity({"SUBQ_API_KEY_1": "garbage"}, load_config()),
+            {"nvidia": 0, "subq": 0},
         )
 
     def test_discover_invalid_start_index_fails_closed(self) -> None:
@@ -749,6 +772,122 @@ class MultiKeyTest(unittest.TestCase):
             stream_key_limits(default_streams(), load_config(), env={}),
             {"REVIEW_API_KEY": 1, "SUBQ_API_KEY": 5},
         )
+
+    def test_validate_streams_rejects_non_canonical_key_index(self) -> None:
+        # Allowlist провайдера: SUBQ_API_KEY_1 не существует (ключ 1 =
+        # SUBQ_API_KEY), _17 выше allowlist 1..16, _02 не каноничен.
+        for garbage in (
+            "SUBQ_API_KEY_1",
+            "SUBQ_API_KEY_17",
+            "SUBQ_API_KEY_0",
+            "SUBQ_API_KEY_02",
+        ):
+            with self.subTest(name=garbage):
+                with self.assertRaises(StreamConfigError):
+                    validate_streams(
+                        (ReviewStream(1, ("subq/subq-savant-1.4",), garbage),)
+                    )
+        # Канонические имена проходят: SubQ с _2, NVIDIA с _1.
+        self.assertEqual(
+            validate_streams(
+                (
+                    ReviewStream(1, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_2"),
+                    ReviewStream(2, ("z-ai/glm-5.3-flash",), "NVIDIA_API_KEY_1"),
+                )
+            )[0].key_env,
+            "SUBQ_API_KEY_2",
+        )
+
+    def test_explicit_key_env_must_be_in_provider_allowlist(self) -> None:
+        config = load_config()
+        # _1/_17 discovery игнорирует: лимит ключу, которого нет в ёмкости,
+        # не выдаётся (fail-closed), а не молча принимается.
+        for garbage in ("SUBQ_API_KEY_1", "SUBQ_API_KEY_17"):
+            with self.subTest(name=garbage):
+                with self.assertRaises(StreamConfigError) as ctx:
+                    stream_key_limits(
+                        (
+                            ReviewStream(
+                                1, ("subq/subq-savant-1.4",), garbage
+                            ),
+                        ),
+                        config,
+                        env={},
+                    )
+                # В ошибке имя, а не значение ключа.
+                self.assertIn(garbage, str(ctx.exception))
+        # Канонические имена получают декларативный лимит своего провайдера.
+        self.assertEqual(
+            stream_key_limits(
+                (ReviewStream(1, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_2"),),
+                config,
+                env={},
+            ),
+            {"SUBQ_API_KEY_2": 5},
+        )
+        self.assertEqual(
+            stream_key_limits(
+                (ReviewStream(1, ("z-ai/glm-5.3-flash",), "NVIDIA_API_KEY_1"),),
+                config,
+                env={},
+            ),
+            {"NVIDIA_API_KEY_1": 1},
+        )
+        # Неизвестное семейство не получает лимит по маршруту потока.
+        with self.assertRaises(StreamConfigError):
+            stream_key_limits(
+                (ReviewStream(1, ("z-ai/glm-5.3-flash",), "FOO_API_KEY_2"),),
+                config,
+                env={},
+            )
+
+    def test_declared_key_index_start_raises_floor_for_explicit_key_env(
+        self,
+    ) -> None:
+        config = {
+            "providers": {
+                "subq": {
+                    "key_family": "SUBQ_API_KEY",
+                    "key_index_start": 3,
+                    "limit": 5,
+                }
+            }
+        }
+        # Декларативный старт 3: _2 discovery уже не увидит → отказ.
+        with self.assertRaises(StreamConfigError):
+            stream_key_limits(
+                (ReviewStream(1, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_2"),),
+                config,
+                env={},
+            )
+        self.assertEqual(
+            stream_key_limits(
+                (ReviewStream(1, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_3"),),
+                config,
+                env={},
+            ),
+            {"SUBQ_API_KEY_3": 5},
+        )
+        # Мусорный декларативный старт — fail-closed, как у discovery.
+        config["providers"]["subq"]["key_index_start"] = "3"
+        with self.assertRaises(StreamConfigError):
+            stream_key_limits(
+                (ReviewStream(1, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_3"),),
+                config,
+                env={},
+            )
+
+    def test_explicit_key_limit_agrees_with_discovery_capacity(self) -> None:
+        # Один и тот же allowlist у лимита и ёмкости: принятому явному ключу
+        # discovery даёт ровно один живой слот (лимит == ёмкость ключа).
+        config = load_config()
+        env = {"SUBQ_API_KEY_2": self.SECRET}
+        streams = (
+            ReviewStream(1, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_2"),
+        )
+        limits = stream_key_limits(streams, config, env=env)
+        self.assertEqual(limits, {"SUBQ_API_KEY_2": 5})
+        self.assertEqual(provider_capacity(env, config)["subq"], 5)
 
     def test_key_failover_chain_and_next_live_key(self) -> None:
         streams = default_streams()
