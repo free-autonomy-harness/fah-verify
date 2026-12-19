@@ -466,6 +466,43 @@ class PostStatusTest(unittest.TestCase):
                 report_path=None, token="tok", fallback_target_repo=REPO
             )
 
+    def test_report_coordinates_cannot_address_status(self) -> None:
+        # Report создан недоверенным кодом target'а: без координат события он
+        # не должен ни адресовать статус, ни вообще приводить к публикации.
+        captured, fake = self._capture()
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._report(tmp)
+            with mock.patch("urllib.request.urlopen", fake):
+                with self.assertRaisesRegex(RuntimeError, "not trusted"):
+                    verify.post_verify_status(
+                        report_path=report, token="tok", checks_result="success"
+                    )
+        self.assertEqual(captured, {})
+
+    def test_forged_report_cannot_redirect_status(self) -> None:
+        # Подделка: отчёт указывает на чужой SHA/репозиторий и ok=true.
+        # Статус обязан уйти на доверенные координаты события и быть failure.
+        captured, fake = self._capture()
+        other_sha = "d" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            report = self._report(
+                tmp, head_sha=other_sha, target_repo=f"{OWNER}/other-repo"
+            )
+            with mock.patch("urllib.request.urlopen", fake):
+                verify.post_verify_status(
+                    report_path=report,
+                    token="tok",
+                    fallback_head_sha=HEAD_SHA,
+                    fallback_target_repo=REPO,
+                    checks_result="success",
+                )
+        self.assertEqual(
+            captured["url"],
+            f"https://api.github.com/repos/{REPO}/statuses/{HEAD_SHA}",
+        )
+        self.assertEqual(captured["payload"]["state"], "failure")
+        self.assertNotIn(other_sha, captured["url"])
+
     def test_sha_file_with_garbage_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sha"

@@ -315,6 +315,8 @@ class VerifyWorkflowTest(unittest.TestCase):
         post = _step(status, "Post external/verify status")
         self.assertIn("post-status", post["run"])
         self.assertIn('--fallback-head-sha-file "$RUNNER_TEMP/head-sha"', post["run"])
+        # Координаты статуса идут только из доверенного env job'а.
+        self.assertIn('--fallback-target-repo "$TARGET_REPO_FULL"', post["run"])
         # Только файл fallback: обычного --head-sha argv нет.
         self.assertNotIn("--head-sha", post["run"])
         self.assertEqual(

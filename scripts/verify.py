@@ -578,16 +578,19 @@ def post_verify_status(
     """Фаза 3: поставить external/verify.
 
     ``verify-report.json`` создан в НЕДОВЕРЕННОМ checks job (там исполняется
-    код target'а), поэтому success разрешён только при совпадении трёх
-    независимых условий:
+    код target'а), поэтому он не участвует в адресации статуса: repo и head
+    SHA берутся ТОЛЬКО из доверенных координат события (env job'а / файл,
+    записанный доверенным шагом). Отчёт даёт максимум вердикт и детали
+    failure. Success дополнительно требует:
 
     - ``checks_result == "success"`` — результат job'а от GitHub, а не
       содержимое файла (упавший job не может стать success подделкой отчёта);
-    - ``report.head_sha`` равен head SHA события (файл, не argv);
-    - ``report.target_repo`` равен координатам job'а.
+    - ``report.head_sha`` равен head SHA события;
+    - ``report.target_repo`` равен координатам события.
 
-    Отсутствие/битый/несовпадающий отчёт, любой чужой SHA или репозиторий —
-    только failure (fail-closed).
+    Отсутствие доверенных координат, битый/несовпадающий отчёт, любой чужой
+    SHA или репозиторий в отчёте — только failure (fail-closed); без
+    доверенных координат статус не публикуется вовсе.
     """
     if not token:
         raise RuntimeError("TARGET_TOKEN is required for post-status")
@@ -609,16 +612,21 @@ def post_verify_status(
     report_head = str(report.get("head_sha") or "")
     report_repo = str(report.get("target_repo") or "")
 
-    # Для публикации failure координаты события приоритетнее отчёта; success
-    # ниже потребует их точного совпадения.
-    head_sha = expected_head or report_head
-    if not _EXACT_SHA_RE.fullmatch(head_sha):
+    # Адресация статуса — только доверенные координаты события. Report из
+    # checks job недоверенный: подделка не должна переадресовать статус на
+    # чужой SHA/репозиторий.
+    if not _EXACT_SHA_RE.fullmatch(expected_head):
         raise RuntimeError(
-            "cannot set status: no exact head SHA (report and fallback are empty)"
+            "cannot set status: no trusted exact head SHA "
+            "(report coordinates are not trusted)"
         )
-    repo = expected_repo or normalize_target_repo(
-        report_repo, default_owner=default_owner
-    )
+    if not expected_repo:
+        raise RuntimeError(
+            "cannot set status: no trusted target repo "
+            "(report coordinates are not trusted)"
+        )
+    head_sha = expected_head
+    repo = expected_repo
 
     ok = bool(report) and bool(report.get("ok"))
     problem = ""
@@ -726,8 +734,10 @@ def _add_status_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore
         "post-status",
         help="поставить external/verify по report (нужен TARGET_TOKEN)",
         description=(
-            "Публикует commit status external/verify. Head SHA берётся из "
-            "report или из файла --fallback-head-sha-file (не argv)."
+            "Публикует commit status external/verify. Координаты (repo/head "
+            "SHA) берутся только из доверенных --fallback-target-repo и "
+            "--fallback-head-sha-file (не из report и не из argv); report из "
+            "checks job даёт лишь вердикт и детали failure."
         ),
     )
     parser.add_argument("--report", default="")
