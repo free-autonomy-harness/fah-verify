@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import base64
 import http.client
 import io
 import json
@@ -85,11 +86,23 @@ class FakeGH:
         issues: dict[int, dict] | None = None,
         issues_by_repo: dict[tuple[str, int], dict] | None = None,
         missing_patch_files: set[str] | list[str] | None = None,
+        file_statuses: dict[str, str] | None = None,
+        file_shas: dict[str, str] | None = None,
+        blob_texts: dict[str, str] | None = None,
+        head_blob_texts: dict[str, str] | None = None,
+        blob_errors: dict[str, Exception] | None = None,
     ) -> None:
         self.pr = pr if pr is not None else make_pr()
         self.files = files if files is not None else ["scripts/prompt.md"]
         # Имена файлов, для которых files API «не отдал» patch (binary/too large).
         self.missing_patch_files = set(missing_patch_files or ())
+        # status/sha из files API и blob-контент для blob-fallback ревьюера.
+        self.file_statuses = dict(file_statuses or {})
+        self.file_shas = dict(file_shas or {})
+        self.blob_texts = dict(blob_texts or {})
+        self.head_blob_texts = dict(head_blob_texts or {})
+        self.blob_errors = dict(blob_errors or {})
+        self.blob_calls: list[tuple[str, str, str]] = []
         self.diff = diff
         self.snapshot = snapshot if snapshot is not None else SNAPSHOT
         self.comment_error = comment_error
@@ -112,8 +125,32 @@ class FakeGH:
             item: dict = {"filename": name}
             if name not in self.missing_patch_files:
                 item["patch"] = "@@ -1 +1 @@\n+patch"
+            if name in self.file_statuses:
+                item["status"] = self.file_statuses[name]
+            if name in self.file_shas:
+                item["sha"] = self.file_shas[name]
             out.append(item)
         return out
+
+    def get_blob_text(self, repo: str, path: str, ref: str) -> str:
+        self.blob_calls.append((repo, path, ref))
+        error = self.blob_errors.get(path)
+        if error is not None:
+            raise error
+        head_sha = str((self.pr.get("head") or {}).get("sha") or "")
+        if ref == head_sha:
+            if path in self.head_blob_texts:
+                return self.head_blob_texts[path]
+            raise meta_review.ReviewError(f"no head blob for {path}")
+        if path in self.blob_texts:
+            return self.blob_texts[path]
+        raise meta_review.ReviewError(f"no base blob for {path}")
+
+    def get_blob_text_by_sha(self, repo: str, path: str, sha: str) -> str:
+        self.blob_calls.append((repo, path, f"sha:{sha}"))
+        if path in self.blob_texts:
+            return self.blob_texts[path]
+        raise meta_review.ReviewError(f"no blob by sha for {path}")
 
     def get_pull_diff(self, repo: str, number: int) -> str:
         return self.diff
@@ -3833,6 +3870,138 @@ class FinalizeVerdictTest(unittest.TestCase):
         )
 
 
+class FinalizeCoverageVerdictTest(unittest.TestCase):
+    """finalize_coverage_verdict: approve только при доказанном покрытии."""
+
+    def test_incomplete_coverage_blocks_approve(self) -> None:
+        self.assertEqual(
+            meta_review.finalize_coverage_verdict(
+                "approve", content_complete=False
+            ),
+            "reject",
+        )
+
+    def test_complete_coverage_keeps_approve(self) -> None:
+        self.assertEqual(
+            meta_review.finalize_coverage_verdict(
+                "approve", content_complete=True
+            ),
+            "approve",
+        )
+
+    def test_truncated_still_blocks_approve(self) -> None:
+        self.assertEqual(
+            meta_review.finalize_coverage_verdict(
+                "approve", truncated=True, content_complete=True
+            ),
+            "reject",
+        )
+
+    def test_non_approve_verdicts_unchanged(self) -> None:
+        self.assertEqual(
+            meta_review.finalize_coverage_verdict(
+                "reject", content_complete=False
+            ),
+            "reject",
+        )
+        self.assertEqual(
+            meta_review.finalize_coverage_verdict(
+                "unavailable", content_complete=False
+            ),
+            "unavailable",
+        )
+
+    def test_default_matches_finalize_verdict(self) -> None:
+        for verdict in ("approve", "reject", "unavailable"):
+            for truncated in (False, True):
+                self.assertEqual(
+                    meta_review.finalize_coverage_verdict(
+                        verdict, truncated=truncated
+                    ),
+                    meta_review.finalize_verdict(
+                        verdict, truncated=truncated
+                    ),
+                )
+
+
+class ManifestFilesOutsideSourceTest(unittest.TestCase):
+    """manifest_files_outside_source: файл манифеста без секции в diff'е."""
+
+    def _diff(self, *paths: str) -> str:
+        return "".join(make_diff_section(path, 400) for path in paths)
+
+    def test_all_manifest_files_present(self) -> None:
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(
+                ["a.py", "b.py"], self._diff("a.py", "b.py")
+            ),
+            [],
+        )
+
+    def test_missing_manifest_file_is_named(self) -> None:
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(
+                ["a.py", "b.py"], self._diff("a.py")
+            ),
+            ["b.py"],
+        )
+
+    def test_non_git_legacy_text_is_not_a_false_reject(self) -> None:
+        # GitHub PR diff всегда git-формата; legacy-текст без заголовков
+        # нельзя сопоставить с манифестом — не отвергаем наугад.
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(
+                ["a.py"], "--- a/a.py\n+++ b/a.py\n@@\n+x\n"
+            ),
+            [],
+        )
+
+    def test_rename_section_matches_new_manifest_name(self) -> None:
+        section = (
+            "diff --git a/old.py b/new.py\n"
+            "rename from old.py\n"
+            "rename to new.py\n"
+        )
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(["new.py"], section), []
+        )
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(["old.py"], section),
+            ["old.py"],
+        )
+
+    def test_removed_section_matches_header_path(self) -> None:
+        section = (
+            "diff --git a/docs/gone.md b/docs/gone.md\n"
+            "deleted file mode 100644\n"
+            "--- a/docs/gone.md\n"
+            "+++ /dev/null\n"
+        )
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(
+                ["docs/gone.md"], section
+            ),
+            [],
+        )
+
+    def test_quoted_non_ascii_section_matches_manifest(self) -> None:
+        # git (core.quotePath=true) квотирует не-ASCII пути octal-escape'ами:
+        # без раскрытия манифест-проверка ложно блокировала бы approve.
+        name = "docs/файл.md"
+        escaped = "".join(
+            f"\\{byte:03o}" for byte in name.encode("utf-8")
+        )
+        section = (
+            f'diff --git "a/{escaped}" "b/{escaped}"\n'
+            f"--- a/{name}\n"
+            f'+++ "b/{escaped}"\n'
+            "@@ -1 +1 @@\n-x\n+y\n"
+        )
+        self.assertEqual(
+            meta_review.manifest_files_outside_source([name], section), []
+        )
+
+
 class DiffChunkingFlowTest(unittest.TestCase):
     """review_pull: чанкинг, агрегация, бюджет и один check-run."""
 
@@ -3843,8 +4012,17 @@ class DiffChunkingFlowTest(unittest.TestCase):
             make_diff_section(self.FILES[i], size) for i in range(count)
         )
 
-    def _gh(self, diff: str) -> FakeGH:
-        return FakeGH(pr=make_kernel_pr(), files=list(self.FILES), diff=diff)
+    def _gh(self, diff: str, *, files: list[str] | None = None) -> FakeGH:
+        # Манифест по умолчанию совпадает с секциями diff'а: файл манифеста
+        # без секции теперь честно блокирует approve (content_complete),
+        # а синтетические diff'и без лишних файлов проверяют чанкинг, не
+        # покрытие. Тест манифеста передаёт files=self.FILES явно.
+        manifest = (
+            list(files)
+            if files is not None
+            else [path for path, _segment in meta_review.split_diff_files(diff)]
+        )
+        return FakeGH(pr=make_kernel_pr(), files=manifest, diff=diff)
 
     def _review(self, gh: FakeGH, llm, **kwargs):
         return meta_review.review_pull(
@@ -4039,7 +4217,7 @@ class DiffChunkingFlowTest(unittest.TestCase):
             make_diff_section(name, 25_000, marker=markers[name])
             for name in self.FILES[:3]
         )
-        gh = self._gh(diff)
+        gh = self._gh(diff, files=self.FILES)
         prompts: list[str] = []
 
         def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
@@ -4579,6 +4757,858 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             result["model_attempts"][0]["error_kind"], "parse_error"
         )
         self.assertEqual(result["verdict"], "approve")
+
+
+class DecodeBlobTextTest(unittest.TestCase):
+    """_decode_blob_text: base64 → текст; NUL-байт — бинарный (fail-closed)."""
+
+    def test_text_blob_decodes(self) -> None:
+        raw = base64.b64encode("привет мир\n".encode()).decode()
+        self.assertEqual(
+            meta_review._decode_blob_text("docs/x.md", raw), "привет мир\n"
+        )
+
+    def test_binary_blob_fails_closed_with_filename(self) -> None:
+        raw = base64.b64encode(b"\x00\x01\x02binary").decode()
+        with self.assertRaises(meta_review.ReviewError) as ctx:
+            meta_review._decode_blob_text("assets/logo.png", raw)
+        self.assertIn("assets/logo.png", str(ctx.exception))
+        self.assertIn("binary", str(ctx.exception))
+
+    def test_invalid_base64_fails_closed(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review._decode_blob_text("docs/x.md", "!!!not-base64!!!")
+
+
+class GitHubBlobFetchTest(unittest.TestCase):
+    """get_blob_text/get_blob_text_by_sha: пустой файл, размеры, fail-closed."""
+
+    @staticmethod
+    def _response(payload: dict) -> object:
+        class Response:
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return json.dumps(payload).encode("utf-8")
+
+        return Response()
+
+    def _urlopen(self, payload: dict, urls: list[str] | None = None):
+        def fake(req: object, timeout: int = 0) -> object:
+            if urls is not None:
+                urls.append(req.full_url)  # type: ignore[attr-defined]
+            return self._response(payload)
+
+        return fake
+
+    def test_empty_file_content_is_valid_empty_blob(self) -> None:
+        # content == "" при encoding base64 — пустой файл, а не «too large»:
+        # blobs API по sha не запрашивается.
+        urls: list[str] = []
+        payload = {
+            "sha": "a" * 40,
+            "size": 0,
+            "encoding": "base64",
+            "content": "",
+        }
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload, urls)):
+            text = meta_review.GitHub("token").get_blob_text(
+                REPO, "docs/empty.md", BASE_SHA
+            )
+        self.assertEqual(text, "")
+        self.assertEqual(len(urls), 1)
+        self.assertIn("/contents/docs/empty.md", urls[0])
+
+    def test_absent_content_without_sha_still_fails_closed(self) -> None:
+        payload = {"size": 10, "encoding": "none"}
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload)):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.GitHub("token").get_blob_text(
+                    REPO, "docs/big.md", BASE_SHA
+                )
+        self.assertIn("docs/big.md", str(ctx.exception))
+
+    def test_empty_sha_blob_is_valid_empty_blob(self) -> None:
+        payload = {"size": 0, "encoding": "base64", "content": ""}
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload)):
+            text = meta_review.GitHub("token").get_blob_text_by_sha(
+                REPO, "docs/empty.md", "a" * 40
+            )
+        self.assertEqual(text, "")
+
+    def test_oversized_sha_blob_fails_closed_before_decode(self) -> None:
+        # size из API больше капа: ошибка до decode (контент заведомо не base64).
+        payload = {
+            "size": meta_review.BLOB_FETCH_MAX_BYTES + 1,
+            "encoding": "base64",
+            "content": "!!!not-base64!!!",
+        }
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload)):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.GitHub("token").get_blob_text_by_sha(
+                    REPO, "docs/big.md", "a" * 40
+                )
+        self.assertIn("docs/big.md", str(ctx.exception))
+        self.assertIn("too large", str(ctx.exception))
+
+    def test_oversized_sha_blob_without_size_fails_closed_after_decode(self) -> None:
+        # size отсутствует: гард по фактической длине декодированных байт.
+        raw = b"x" * (meta_review.BLOB_FETCH_MAX_BYTES + 1)
+        payload = {
+            "encoding": "base64",
+            "content": base64.b64encode(raw).decode(),
+        }
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload)):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.GitHub("token").get_blob_text_by_sha(
+                    REPO, "docs/big.md", "a" * 40
+                )
+        self.assertIn("docs/big.md", str(ctx.exception))
+        self.assertIn("too large", str(ctx.exception))
+
+
+class RemovedFileSectionsTest(unittest.TestCase):
+    """_removed_file_sections: батчи строк с честными номерами hunk'ов."""
+
+    def test_batches_cover_all_lines_with_honest_ranges(self) -> None:
+        lines = [f"capability line {i:04d} " + "x" * 180 for i in range(450)]
+        text = "\n".join(lines)
+        sections = meta_review._removed_file_sections("docs/big.md", text)
+        self.assertGreater(len(sections), 1)
+        seen: list[str] = []
+        for section in sections:
+            self.assertTrue(
+                section.startswith("diff --git a/docs/big.md b/docs/big.md\n")
+            )
+            self.assertIn("deleted file mode 100644\n", section)
+            self.assertIn("+++ /dev/null", section)
+            self.assertLessEqual(
+                len(section), meta_review.BLOB_SECTION_MAX_CHARS + 200
+            )
+            match = re.search(r"@@ -(\d+),(\d+) \+0,0 @@", section)
+            self.assertIsNotNone(match)
+            assert match is not None
+            start, count = int(match.group(1)), int(match.group(2))
+            body = section.split("@@ ", 1)[1].split("\n", 1)[1]
+            body_lines = [line[1:] for line in body.split("\n") if line.startswith("-")]
+            self.assertEqual(len(body_lines), count)
+            self.assertEqual(body_lines[0], lines[start - 1])
+            seen.extend(body_lines)
+        self.assertEqual(seen, lines)
+
+    def test_sections_are_chunk_coverable_with_force_full(self) -> None:
+        content = "\n".join(
+            f"capability line {i:04d} " + "x" * 180 for i in range(450)
+        )
+        sections = meta_review._removed_file_sections(
+            "docs/CAPABILITIES.md", content
+        )
+        for section in sections:
+            self.assertLessEqual(len(section), meta_review.MAX_DIFF_CHARS)
+        diff = make_diff_section("a.py", 100_000) + "\n".join(sections) + "\n"
+        chunks = meta_review.plan_diff_chunks(
+            diff,
+            truncated=True,
+            force_full=True,
+            max_chunks=meta_review.MAX_FORCED_CHUNKS,
+        )
+        self.assertIsNotNone(chunks)
+        assert chunks is not None
+        joined = "\n".join(chunk.text for chunk in chunks)
+        for marker in (
+            "-capability line 0000",
+            "-capability line 0225",
+            "-capability line 0449",
+        ):
+            self.assertIn(marker, joined)
+
+    def test_empty_removed_file_is_header_only_section(self) -> None:
+        sections = meta_review._removed_file_sections("docs/empty.md", "")
+        self.assertEqual(
+            sections,
+            [
+                "diff --git a/docs/empty.md b/docs/empty.md\n"
+                "deleted file mode 100644\n"
+                "--- a/docs/empty.md\n"
+                "+++ /dev/null"
+            ],
+        )
+        self.assertEqual(
+            meta_review.split_diff_files(sections[0]),
+            [("docs/empty.md", sections[0])],
+        )
+
+
+class ModifiedFileSectionsTest(unittest.TestCase):
+    """_modified_file_sections: base-vs-head diff или секция-информация."""
+
+    def test_head_available_yields_unified_diff_section(self) -> None:
+        base_text = "\n".join(["alpha", "beta", "gamma"])
+        head_text = "\n".join(["alpha", "beta!", "gamma"])
+        sections, complete = meta_review._modified_file_sections(
+            "docs/guide.md", base_text, head_text
+        )
+        self.assertTrue(complete)
+        self.assertEqual(len(sections), 1)
+        section = sections[0]
+        self.assertTrue(section.startswith("diff --git a/docs/guide.md b/docs/guide.md\n"))
+        self.assertIn("-beta\n", section)
+        self.assertIn("+beta!\n", section)
+        self.assertEqual(
+            meta_review.split_diff_files(section), [("docs/guide.md", section)]
+        )
+
+    def test_head_unavailable_yields_info_section_with_base_preview(self) -> None:
+        base_text = "\n".join(f"base line {i:03d}" for i in range(200))
+        sections, complete = meta_review._modified_file_sections(
+            "docs/guide.md", base_text, None
+        )
+        self.assertFalse(complete)  # info-секция не покрывает файл
+        section = sections[0]
+        self.assertIn("file too large for patch", section)
+        self.assertIn("head blob unavailable", section)
+        self.assertIn(" base line 000", section)
+        self.assertIn(" base line 199", section)
+        self.assertNotIn("head content preview", section)
+
+    def test_oversized_base_head_diff_falls_back_to_info_section(self) -> None:
+        base_text = "\n".join(
+            f"old line {i:05d} " + "y" * 100 for i in range(2000)
+        )
+        head_text = base_text.replace("old", "new")
+        sections, complete = meta_review._modified_file_sections(
+            "docs/huge.md", base_text, head_text
+        )
+        self.assertFalse(complete)
+        self.assertEqual(len(sections), 1)
+        section = sections[0]
+        self.assertIn("file too large for patch", section)
+        self.assertIn("head blob", section)
+        self.assertIn(" old line 00000", section)
+        self.assertIn(" new line 01999", section)
+
+
+class PlanDiffChunksForceFullTest(unittest.TestCase):
+    """force_full: планирование по полному diff'у без MAX-гейта (fah-core#282)."""
+
+    def test_forced_chunk_cap_constant(self) -> None:
+        self.assertEqual(meta_review.MAX_FORCED_CHUNKS, 32)
+
+    def test_beyond_max_diff_plans_chunks_when_forced(self) -> None:
+        diff = make_diff_section("a.py", 100_000) + make_diff_section(
+            "b.py", 100_001
+        )
+        # Без force_full — прежний путь: None (усечение/single-call).
+        self.assertIsNone(meta_review.plan_diff_chunks(diff))
+        chunks = meta_review.plan_diff_chunks(
+            diff,
+            truncated=True,
+            force_full=True,
+            max_chunks=meta_review.MAX_FORCED_CHUNKS,
+        )
+        self.assertIsNotNone(chunks)
+        assert chunks is not None
+        self.assertEqual([chunk.files for chunk in chunks], [("a.py",), ("b.py",)])
+        # Полное покрытие: склейка чанков воспроизводит diff без потерь.
+        self.assertEqual("".join(chunk.text for chunk in chunks), diff)
+
+    def test_truncated_with_force_full_is_not_blocked(self) -> None:
+        diff = make_diff_section("a.py", 40_000) + make_diff_section(
+            "b.py", 40_000
+        )
+        self.assertIsNone(meta_review.plan_diff_chunks(diff, truncated=True))
+        chunks = meta_review.plan_diff_chunks(
+            diff, truncated=True, force_full=True
+        )
+        self.assertIsNotNone(chunks)
+        assert chunks is not None
+        self.assertEqual(len(chunks), 2)
+
+    def test_oversized_section_fails_closed_with_filename(self) -> None:
+        big = make_diff_section("big.py", meta_review.MAX_DIFF_CHARS + 1)
+        with self.assertRaises(meta_review.ReviewError) as ctx:
+            meta_review.plan_diff_chunks(
+                big + make_diff_section("b.py", 15_000),
+                truncated=True,
+                force_full=True,
+            )
+        self.assertIn("big.py", str(ctx.exception))
+
+    def test_too_many_chunks_fails_closed_when_forced(self) -> None:
+        diff = "".join(make_diff_section(f"f{i}.py", 21_000) for i in range(9))
+        self.assertIsNone(meta_review.plan_diff_chunks(diff))
+        with self.assertRaises(meta_review.ReviewError) as ctx:
+            meta_review.plan_diff_chunks(
+                diff, force_full=True, max_chunks=4
+            )
+        self.assertIn("chunks exceed the limit", str(ctx.exception))
+
+
+class SynthesizeMissingPatchSectionsTest(unittest.TestCase):
+    """synthesize_missing_patch_sections: покрытие файлов и cap'ы."""
+
+    def _call(self, gh: FakeGH, files_raw: list[dict]) -> meta_review.BlobSections:
+        return meta_review.synthesize_missing_patch_sections(
+            gh,
+            repo=KERNEL_REPO,
+            base_ref=BASE_SHA,
+            head_ref=HEAD_SHA,
+            files_raw=files_raw,
+        )
+
+    def test_removed_file_is_fully_covered(self) -> None:
+        gh = FakeGH(blob_texts={"docs/gone.md": "alpha\nbeta\n"})
+        result = self._call(
+            gh, [{"filename": "docs/gone.md", "status": "removed"}]
+        )
+        self.assertEqual(result.covered, ("docs/gone.md",))
+        self.assertEqual(result.incomplete, ())
+        self.assertIn("-alpha", result.text)
+        self.assertIn("-beta", result.text)
+
+    def test_modified_with_head_is_fully_covered(self) -> None:
+        gh = FakeGH(
+            blob_texts={"docs/guide.md": "old\nkeep\n"},
+            head_blob_texts={"docs/guide.md": "new\nkeep\n"},
+        )
+        result = self._call(
+            gh, [{"filename": "docs/guide.md", "status": "modified"}]
+        )
+        self.assertEqual(result.covered, ("docs/guide.md",))
+        self.assertEqual(result.incomplete, ())
+        self.assertIn("-old", result.text)
+        self.assertIn("+new", result.text)
+
+    def test_modified_without_head_is_incomplete_not_covered(self) -> None:
+        gh = FakeGH(blob_texts={"docs/guide.md": "base line\n" * 10})
+        result = self._call(
+            gh, [{"filename": "docs/guide.md", "status": "modified"}]
+        )
+        # Info-секция показана, но покрытием файла не считается.
+        self.assertEqual(result.covered, ())
+        self.assertEqual(result.incomplete, ("docs/guide.md",))
+        self.assertIn("file too large for patch", result.text)
+
+    def test_added_without_patch_is_skipped(self) -> None:
+        gh = FakeGH()
+        result = self._call(gh, [{"filename": "new.md", "status": "added"}])
+        self.assertEqual(result, meta_review.BlobSections())
+        self.assertEqual(gh.blob_calls, [])
+
+    def test_file_with_patch_is_skipped_without_blob_calls(self) -> None:
+        gh = FakeGH()
+        result = self._call(
+            gh, [{"filename": "a.py", "status": "modified", "patch": "+x\n"}]
+        )
+        self.assertEqual(result.text, "")
+        self.assertEqual(gh.blob_calls, [])
+
+    def test_modified_copy_limit_fails_closed_with_filename(self) -> None:
+        names = [f"docs/m{i}.md" for i in range(5)]
+        gh = FakeGH(
+            blob_texts={name: "base\n" for name in names},
+            head_blob_texts={name: "head\n" for name in names},
+        )
+        with self.assertRaises(meta_review.ReviewError) as ctx:
+            self._call(
+                gh,
+                [{"filename": name, "status": "modified"} for name in names],
+            )
+        message = str(ctx.exception)
+        self.assertIn("too many modified files", message)
+        self.assertIn(names[4], message)
+        # Пятый файл не скачивался: лимит проверяется до fetch.
+        self.assertNotIn(names[4], [call[1] for call in gh.blob_calls])
+
+    def test_total_copied_cap_fails_closed_with_filename(self) -> None:
+        gh = FakeGH(blob_texts={"docs/gone.md": "line\n" * 40})
+        with mock.patch.object(meta_review, "BLOB_TOTAL_MAX_CHARS", 100):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                self._call(
+                    gh, [{"filename": "docs/gone.md", "status": "removed"}]
+                )
+        message = str(ctx.exception)
+        self.assertIn("total cap", message)
+        self.assertIn("docs/gone.md", message)
+
+    def test_total_cap_accumulates_across_files(self) -> None:
+        first = "docs/first.md"
+        second = "docs/second.md"
+        gh = FakeGH(blob_texts={first: "x\n" * 5, second: "y\n" * 5})
+        with mock.patch.object(meta_review, "BLOB_TOTAL_MAX_CHARS", 200):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                self._call(
+                    gh,
+                    [
+                        {"filename": first, "status": "removed"},
+                        {"filename": second, "status": "removed"},
+                    ],
+                )
+        self.assertIn(second, str(ctx.exception))
+
+
+class BlobFallbackFlowTest(unittest.TestCase):
+    """Blob-fallback (fah-core#282): ревьюер видит содержимое без patch."""
+
+    REMOVED_PATH = "docs/CAPABILITIES.md"
+
+    def _removed_content(self, lines: int = 450) -> str:
+        return "\n".join(
+            f"capability line {i:04d} " + "x" * 180 for i in range(lines)
+        )
+
+    def _removed_stub(self) -> str:
+        return (
+            f"diff --git a/{self.REMOVED_PATH} b/{self.REMOVED_PATH}\n"
+            "deleted file mode 100644\n"
+            f"--- a/{self.REMOVED_PATH}\n"
+            "+++ /dev/null\n"
+        )
+
+    def _big_raw_diff(self, *, tail: str = "") -> str:
+        # 6 × 35 000 = 210 000 > MAX_DIFF_CHARS: raw diff усечён.
+        diff = "".join(
+            make_diff_section(f"publish/f{i}.py", 35_000) for i in range(6)
+        )
+        return diff + tail
+
+    def _approve_llm(self, prompts: list[str]):
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        return llm
+
+    def test_removed_large_file_without_patch_is_chunk_covered(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=[f"publish/f{i}.py" for i in range(6)] + [self.REMOVED_PATH],
+            diff=self._big_raw_diff(tail=self._removed_stub()),
+            file_statuses={self.REMOVED_PATH: "removed"},
+            missing_patch_files={self.REMOVED_PATH},
+            blob_texts={self.REMOVED_PATH: self._removed_content()},
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        # Reject до LLM заменён чанковым review по полному diff'у.
+        self.assertIs(result["diff_truncated"], True)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["blob_fallback_files"], [self.REMOVED_PATH])
+        self.assertIs(result["content_complete"], True)
+        self.assertEqual(result["chunks"], len(prompts))
+        self.assertGreater(result["chunks"], 1)
+        # Чанки покрывают удалённый контент: первая, средняя и последняя строки.
+        joined = "\n".join(prompts)
+        self.assertIn("-capability line 0000", joined)
+        self.assertIn("-capability line 0225", joined)
+        self.assertIn("-capability line 0449", joined)
+        # Ни один chunk-prompt не выглядит как усечённый diff.
+        for prompt in prompts:
+            self.assertNotIn(meta_review.DIFF_TRUNCATED_HEADER, prompt)
+        summary = gh.check_runs[0]["summary"]
+        self.assertIn(f"blob_fallback: {self.REMOVED_PATH}", summary)
+        self.assertIn("diff_truncated: true", summary)
+
+    def test_modified_without_patch_synthesizes_base_vs_head(self) -> None:
+        raw = make_diff_section("publish/a.py", 90_000) + (
+            "diff --git a/docs/guide.md b/docs/guide.md\n"
+            "--- a/docs/guide.md\n"
+            "+++ b/docs/guide.md\n"
+        )
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py", "docs/guide.md"],
+            diff=raw,
+            file_statuses={"docs/guide.md": "modified"},
+            missing_patch_files={"docs/guide.md"},
+            blob_texts={"docs/guide.md": "guide v1 line\n" * 200},
+            head_blob_texts={"docs/guide.md": "guide v2 line\n" * 200},
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertIs(result["diff_truncated"], False)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["blob_fallback_files"], ["docs/guide.md"])
+        self.assertIs(result["content_complete"], True)
+        joined = "\n".join(prompts)
+        self.assertIn("-guide v1 line", joined)
+        self.assertIn("+guide v2 line", joined)
+
+    def test_modified_without_head_blob_gets_info_section(self) -> None:
+        raw = make_diff_section("publish/a.py", 90_000) + (
+            "diff --git a/docs/guide.md b/docs/guide.md\n"
+            "--- a/docs/guide.md\n"
+            "+++ b/docs/guide.md\n"
+        )
+        base_text = "\n".join(f"base line {i:03d}" for i in range(200))
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py", "docs/guide.md"],
+            diff=raw,
+            file_statuses={"docs/guide.md": "modified"},
+            missing_patch_files={"docs/guide.md"},
+            blob_texts={"docs/guide.md": base_text},
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        # Info-секция не покрывает файл: модель её видит, но approve запрещён.
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertNotIn("blob_fallback_files", result)
+        self.assertEqual(result["blob_fallback_incomplete"], ["docs/guide.md"])
+        self.assertIs(result["content_complete"], False)
+        self.assertIn("approve blocked", " ".join(result["reasons"]))
+        self.assertIn("docs/guide.md", " ".join(result["reasons"]))
+        joined = "\n".join(prompts)
+        self.assertIn("file too large for patch", joined)
+        self.assertIn("head blob unavailable", joined)
+        # Причина недоступности head сохранена в info-секции.
+        self.assertIn("no head blob for docs/guide.md", joined)
+        self.assertIn(" base line 000", joined)
+        self.assertIn(" base line 199", joined)
+
+    def test_blob_fetch_failure_fails_closed_before_llm(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/f0.py", self.REMOVED_PATH],
+            diff=self._big_raw_diff(tail=self._removed_stub()),
+            file_statuses={self.REMOVED_PATH: "removed"},
+            missing_patch_files={self.REMOVED_PATH},
+            blob_errors={
+                self.REMOVED_PATH: meta_review.GitHubError(404, "not found")
+            },
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertEqual(prompts, [])  # LLM не вызывался
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("diff truncated", result["reasons"][0])
+        self.assertIn(self.REMOVED_PATH, result["reasons"][0])
+        self.assertIn("blob fallback failed", result["reasons"][0])
+        self.assertNotIn("blob_fallback", gh.check_runs[0]["summary"])
+
+    def test_added_file_without_patch_still_rejected_when_truncated(self) -> None:
+        # Blob-fallback покрывает только removed/modified: added без patch
+        # при усечении — прежний детерминированный reject (fail-closed).
+        added_stub = (
+            "diff --git a/new/big.md b/new/big.md\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/new/big.md\n"
+        )
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/f0.py", "new/big.md"],
+            diff=self._big_raw_diff(tail=added_stub),
+            file_statuses={"new/big.md": "added"},
+            missing_patch_files={"new/big.md"},
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertEqual(prompts, [])
+        self.assertEqual(result["verdict"], "reject")
+        self.assertIn("diff truncated", result["reasons"][0])
+        self.assertIn("new/big.md", result["reasons"][0])
+
+    def test_small_diff_keeps_legacy_behavior_on_blob_error(self) -> None:
+        # Малый diff без усечения: blob-ошибка не превращается в reject —
+        # файловая секция («Binary files differ») и манифест видны модели.
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/run.py", "assets/logo.png"],
+            diff="--- a/assets/logo.png\n+++ b/assets/logo.png\nBinary files differ\n",
+            file_statuses={"assets/logo.png": "removed"},
+            missing_patch_files={"assets/logo.png"},
+            blob_errors={
+                "assets/logo.png": meta_review.GitHubError(500, "boom")
+            },
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertEqual(len(prompts), 1)
+        self.assertIs(result["diff_truncated"], False)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertNotIn("blob_fallback_files", result)
+        self.assertIn("blob_fallback_error", result)
+
+    def test_base_blob_fallback_uses_contents_api_with_base_ref(self) -> None:
+        content = self._removed_content()
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=[self.REMOVED_PATH],
+            diff=self._removed_stub(),
+            file_statuses={self.REMOVED_PATH: "removed"},
+            missing_patch_files={self.REMOVED_PATH},
+            blob_texts={self.REMOVED_PATH: content},
+        )
+        prompts: list[str] = []
+        meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        # Содержимое тянется из base (BASE_SHA), не из head.
+        self.assertIn(
+            (KERNEL_REPO, self.REMOVED_PATH, BASE_SHA), gh.blob_calls
+        )
+
+    def test_modified_404_does_not_use_sha_fallback(self) -> None:
+        # files API sha у modified — blob HEAD, не base: sha-подстановка дала
+        # бы пустой difflib и тихую потерю содержимого. 404 → fail-closed.
+        sha = "c" * 40
+        raw = self._big_raw_diff(
+            tail=(
+                "diff --git a/docs/guide.md b/docs/guide.md\n"
+                "--- a/docs/guide.md\n"
+                "+++ b/docs/guide.md\n"
+            )
+        )
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py", "docs/guide.md"],
+            diff=raw,
+            file_statuses={"docs/guide.md": "modified"},
+            file_shas={"docs/guide.md": sha},
+            missing_patch_files={"docs/guide.md"},
+            # Если бы sha-fallback вызвался, он бы «успешно» вернул этот текст.
+            blob_texts={"docs/guide.md": "guide v2 line\n" * 10},
+            blob_errors={
+                "docs/guide.md": meta_review.GitHubError(404, "not found")
+            },
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertEqual(prompts, [])  # LLM не вызывался
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("diff truncated", result["reasons"][0])
+        self.assertIn("docs/guide.md", result["reasons"][0])
+        # sha-fallback не вызывался: sha — blob HEAD, а не base.
+        self.assertNotIn(f"sha:{sha}", [call[2] for call in gh.blob_calls])
+
+    def test_removed_404_uses_sha_fallback(self) -> None:
+        sha = "d" * 40
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=[f"publish/f{i}.py" for i in range(6)] + [self.REMOVED_PATH],
+            diff=self._big_raw_diff(tail=self._removed_stub()),
+            file_statuses={self.REMOVED_PATH: "removed"},
+            file_shas={self.REMOVED_PATH: sha},
+            missing_patch_files={self.REMOVED_PATH},
+            blob_texts={self.REMOVED_PATH: self._removed_content()},
+            blob_errors={
+                self.REMOVED_PATH: meta_review.GitHubError(404, "not found")
+            },
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        # Removed-путь (#282) не изменён: 404 contents API → blobs API по sha.
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["blob_fallback_files"], [self.REMOVED_PATH])
+        self.assertIn(
+            (KERNEL_REPO, self.REMOVED_PATH, f"sha:{sha}"), gh.blob_calls
+        )
+
+    def test_single_call_info_section_blocks_approve(self) -> None:
+        raw = make_diff_section("publish/a.py", 10_000) + (
+            "diff --git a/docs/guide.md b/docs/guide.md\n"
+            "--- a/docs/guide.md\n"
+            "+++ b/docs/guide.md\n"
+        )
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py", "docs/guide.md"],
+            diff=raw,
+            file_statuses={"docs/guide.md": "modified"},
+            missing_patch_files={"docs/guide.md"},
+            blob_texts={"docs/guide.md": "base line\n" * 20},
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        # Малый diff: info-секция видна модели, но approve fail-closed.
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIs(result["content_complete"], False)
+        self.assertIn("content incomplete", result["reasons"][0])
+
+    def test_manifest_file_outside_source_blocks_approve(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py", "docs/ghost.md"],
+            diff=make_diff_section("publish/a.py", 10_000),
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertEqual(result["verdict"], "reject")
+        self.assertIs(result["content_complete"], False)
+        self.assertEqual(
+            result["manifest_files_outside_source"], ["docs/ghost.md"]
+        )
+        self.assertIn("content incomplete", result["reasons"][0])
+
+    def test_chunk_manifest_file_outside_source_blocks_approve(self) -> None:
+        # Чанк-путь: манифест обещает файл, которого нет в источнике, а все
+        # чанки approve — approve всё равно запрещён (не голый aggregate).
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=[f"publish/f{i}.py" for i in range(3)] + ["docs/ghost.md"],
+            diff="".join(
+                make_diff_section(f"publish/f{i}.py", 25_000) for i in range(3)
+            ),
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertGreater(len(prompts), 1)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("approve blocked", " ".join(result["reasons"]))
+        self.assertIn("docs/ghost.md", " ".join(result["reasons"]))
+
+    def test_head_push_during_review_blocks_approve_and_moves_check(self) -> None:
+        new_sha = "e" * 40
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py"],
+            diff=make_diff_section("publish/a.py", 1_000),
+        )
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            # Перезапуш head, пока идёт ревью (TOCTOU).
+            gh.pr["head"]["sha"] = new_sha
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=llm,
+        )
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(
+            result["head_recheck"], {"reviewed": HEAD_SHA, "current": new_sha}
+        )
+        self.assertIn("head changed during review", result["reasons"][0])
+        # Failure опубликован на актуальный head, а не на отревьюенный.
+        self.assertEqual(gh.check_runs[-1]["head_sha"], new_sha)
+        self.assertEqual(gh.check_runs[-1]["conclusion"], "failure")
+
+    def test_head_recheck_fetch_failure_is_fail_closed(self) -> None:
+        new_sha = "e" * 40
+
+        class FlakyGH(FakeGH):
+            def __init__(self, **kwargs) -> None:
+                super().__init__(**kwargs)
+                self.pull_calls = 0
+
+            def get_pull(self, repo: str, number: int) -> dict:
+                self.pull_calls += 1
+                if self.pull_calls > 1:
+                    raise meta_review.ReviewError("network down")
+                return super().get_pull(repo, number)
+
+        gh = FlakyGH(
+            pr=make_kernel_pr(),
+            files=["publish/a.py"],
+            diff=make_diff_section("publish/a.py", 1_000),
+        )
+        calls: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=llm,
+        )
+        # Head не подтверждён повторно → approve невозможен.
+        self.assertEqual(result["verdict"], "reject")
+        self.assertIn("head_recheck_error", result)
+        self.assertEqual(gh.check_runs[-1]["head_sha"], HEAD_SHA)
+        self.assertNotEqual(gh.check_runs[-1]["conclusion"], "success")
+        self.assertNotEqual(new_sha, HEAD_SHA)
 
 
 if __name__ == "__main__":
