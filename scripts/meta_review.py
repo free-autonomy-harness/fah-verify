@@ -21,8 +21,10 @@
 
 Fail-closed по всем фронтам:
 
-- нет ``REVIEW_API_KEY`` → conclusion ``failure`` + комментарий
-  «reviewer unavailable»; approve без ключа невозможен;
+- нет ни одного ключа reviewer-цепочки (``REVIEW_API_KEY`` explicit,
+  SubQ family ``SUBQ_API_KEY.._16``, NVIDIA Q2) → conclusion ``failure`` +
+  комментарий «reviewer unavailable»; approve без ключа невозможен;
+  ключ одного провайдера никогда не отправляется на endpoint другого;
 - непарсимый/пустой ответ LLM → ``failure``;
 - guard- провал (label, allow-list, immune-пути, lesson/issue) → ``failure``
   с причиной;
@@ -73,8 +75,9 @@ TARGET_REGISTER_PROMPT_PATH = ROOT / "review" / "target_register_review_prompt.m
 MANUAL_CHANNEL_PROMPT_PATH = ROOT / "review" / "manual_channel_review_prompt.md"
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-# Прямой провайдер SubQ (OpenAI-compatible Chat Completions; ключ —
-# env SUBQ_API_KEY, ставится секретом workflow, значения в коде нет).
+# Прямой провайдер SubQ (OpenAI-compatible Chat Completions; ключи —
+# env SUBQ_API_KEY (ключ 1) и SUBQ_API_KEY_2..16 (service-очередь),
+# ставятся секретами workflow, значений в коде нет).
 # Модель с префиксом "subq/" в streams маршрутизируется сюда вместо
 # NVIDIA (upstream model id — без префикса: subq-savant-1.4).
 SUBQ_URL = "https://api.subq.ai/v1/chat/completions"
@@ -1495,19 +1498,35 @@ def call_nvidia(
     timeout, переданный в urlopen.
     """
     is_subq = model.startswith(SUBQ_MODEL_PREFIX)
+    # Живые имена SubQ-семейства (base + _2..16) из явного allowlist env:
+    # нужны и маршруту SubQ, и guard'у NVIDIA (чужой ключ не подставляется).
+    subq_family = review_streams.discover_key_envs(
+        os.environ, "SUBQ_API_KEY", start_index=2
+    )
+    subq_values = {
+        str(os.environ.get(name) or "").strip() for name in subq_family
+    }
     if is_subq:
-        # SubQ: ключ только из env SUBQ_API_KEY (секрет workflow);
-        # api_key параметра — NVIDIA-ключ прогона, для SubQ не используется.
-        # Нет ключа — быстрая ошибка попытки (failover на NVIDIA-потоки
-        # продолжается по цепочке), а не вызов с пустым/чужим ключом.
-        api_key = os.environ.get("SUBQ_API_KEY", "")
-        if not api_key:
-            raise ReviewError("SUBQ_API_KEY is not set")
+        # SubQ: explicit reviewer key приоритетен, если это ключ SubQ-
+        # семейства; иначе первый живой ключ семейства (base -> _2..16).
+        # api_key параметра для SubQ не используется, если он чужой
+        # (NVIDIA): ключ одного провайдера не уходит на endpoint другого.
+        if not (str(api_key or "").strip() and str(api_key).strip() in subq_values):
+            if subq_family:
+                api_key = str(os.environ.get(subq_family[0]) or "")
+            else:
+                raise ReviewError("SUBQ_API_KEY is not set")
         upstream_model = model[len(SUBQ_MODEL_PREFIX):]
         url = SUBQ_URL
     else:
         if not api_key:
             raise ReviewError("REVIEW_API_KEY is not set")
+        if str(api_key).strip() in subq_values:
+            # Fail-closed: SubQ-секрет не отправляется на NVIDIA-endpoint.
+            raise ReviewError(
+                "REVIEW_API_KEY is a SubQ key; refusing to send it to the "
+                "NVIDIA endpoint (cross-provider key substitution is forbidden)"
+            )
         upstream_model = model
         url = NVIDIA_URL
     if clock is not None and not callable(clock):

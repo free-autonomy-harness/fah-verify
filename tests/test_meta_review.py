@@ -394,7 +394,10 @@ class NvidiaCallTest(unittest.TestCase):
                 {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}
             ))
 
-        with mock.patch.dict(os.environ, {"SUBQ_API_KEY": "subq-key"}):
+        with mock.patch.dict(
+            os.environ,
+            {"SUBQ_API_KEY": "subq-key", "SUBQ_API_KEY_2": "", "SUBQ_API_KEY_3": ""},
+        ):
             with mock.patch("urllib.request.urlopen", fake_urlopen):
                 meta_review.call_nvidia(
                     "nvidia-key", prompt="p", model="subq/subq-savant-1.4"
@@ -416,13 +419,85 @@ class NvidiaCallTest(unittest.TestCase):
             called.append(req)
             raise AssertionError("urlopen must not be called without SUBQ_API_KEY")
 
-        with mock.patch.dict(os.environ, {"SUBQ_API_KEY": ""}):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SUBQ_API_KEY": "",
+                "SUBQ_API_KEY_2": "",
+                "SUBQ_API_KEY_3": "",
+                "SUBQ_API_KEY_4": "",
+            },
+        ):
             with mock.patch("urllib.request.urlopen", fake_urlopen):
                 with self.assertRaises(meta_review.ReviewError) as ctx:
                     meta_review.call_nvidia(
                         "nvidia-key", prompt="p", model="subq/subq-savant-1.4"
                     )
         self.assertIn("SUBQ_API_KEY", str(ctx.exception))
+        self.assertEqual(called, [])
+
+    def test_subq_uses_numbered_family_key_when_base_missing(self) -> None:
+        # Service-очередь SubQ: base пуст, но SUBQ_API_KEY_2 жив -> он и
+        # используется; чужой (NVIDIA) api_key не подставляется.
+        captured: dict[str, object] = {}
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            captured["auth"] = req.get_header("Authorization")  # type: ignore[attr-defined]
+            captured["url"] = req.full_url  # type: ignore[attr-defined]
+            return self._sse_response(self._sse(
+                {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}
+            ))
+
+        with mock.patch.dict(
+            os.environ,
+            {"SUBQ_API_KEY": "", "SUBQ_API_KEY_2": "subq-two", "SUBQ_API_KEY_3": ""},
+        ):
+            with mock.patch("urllib.request.urlopen", fake_urlopen):
+                meta_review.call_nvidia(
+                    "nvidia-key", prompt="p", model="subq/subq-savant-1.4"
+                )
+        self.assertEqual(captured["url"], meta_review.SUBQ_URL)
+        self.assertEqual(captured["auth"], "Bearer subq-two")
+
+    def test_subq_prefers_explicit_key_when_it_belongs_to_family(self) -> None:
+        # Explicit REVIEW_API_KEY приоритетнее, если это ключ SubQ-семейства.
+        captured: dict[str, object] = {}
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            captured["auth"] = req.get_header("Authorization")  # type: ignore[attr-defined]
+            return self._sse_response(self._sse(
+                {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}
+            ))
+
+        with mock.patch.dict(
+            os.environ,
+            {"SUBQ_API_KEY": "subq-base", "SUBQ_API_KEY_2": "subq-two"},
+        ):
+            with mock.patch("urllib.request.urlopen", fake_urlopen):
+                meta_review.call_nvidia(
+                    "subq-two", prompt="p", model="subq/subq-savant-1.4"
+                )
+        self.assertEqual(captured["auth"], "Bearer subq-two")
+
+    def test_nvidia_refuses_subq_key_without_calling_endpoint(self) -> None:
+        # Fail-closed: SubQ-секрет никогда не уходит на NVIDIA-endpoint,
+        # и значение не попадает в ошибку.
+        called: list[object] = []
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            called.append(req)
+            raise AssertionError("SubQ key must not reach the NVIDIA endpoint")
+
+        with mock.patch.dict(
+            os.environ, {"SUBQ_API_KEY": "subq-secret-value", "SUBQ_API_KEY_2": ""}
+        ):
+            with mock.patch("urllib.request.urlopen", fake_urlopen):
+                with self.assertRaises(meta_review.ReviewError) as ctx:
+                    meta_review.call_nvidia(
+                        "subq-secret-value", prompt="p", model="z-ai/glm-5.3-flash"
+                    )
+        self.assertIn("SubQ", str(ctx.exception))
+        self.assertNotIn("subq-secret-value", str(ctx.exception))
         self.assertEqual(called, [])
 
     def test_stream_completion_sees_subq_reasoning_delta(self) -> None:
