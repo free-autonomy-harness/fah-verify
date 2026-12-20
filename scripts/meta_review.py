@@ -31,8 +31,12 @@ Fail-closed по всем фронтам:
 - любой сбой до вердикта → ``failure`` (никаких «мягких» success);
 - вердикт LLM — единственный путь к ``success``;
 - усечённый diff (``prepare_diff`` > ``MAX_DIFF_CHARS``): approve запрещён
-  (``diff truncated``), а файл без ``patch`` по files API при усечении —
-  детерминированный reject до LLM независимо от модели.
+  (``diff truncated``); файл без ``patch`` по files API при усечении
+  сначала пробуется покрыть blob-fallback'ом (содержимое removed/modified
+  тянется blob-ами из base и синтезируется в обычные diff-секции,
+  kernel-PR#282), после чего review идёт чанками по ПОЛНОМУ diff'у;
+  если fallback не удался (404, бинарный, слишком большой blob) —
+  детерминированный reject до LLM независимо от модели, имя файла в причине.
 
 Контракт с доверенным merger'ом (``fah-manage-settings``): merger требует, чтобы
 check run ``meta-review`` на том же head SHA был ``success`` и создан строго
@@ -43,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import difflib
 import http.client
 import inspect
 import json
@@ -153,6 +158,33 @@ MAX_CHUNKS = 8
 _MAX_CHUNK_THRESHOLD = MAX_DIFF_CHARS
 _MAX_CHUNK_CHARS = MAX_DIFF_CHARS
 _MAX_CHUNKS_CAP = 32
+# Blob-fallback файлов без patch (kernel-PR#282): files API опускает patch
+# у слишком больших файлов; содержимое тянется blob-ами из base и
+# синтезируется в обычные diff-секции, чтобы ревьюер видел содержимое,
+# а не реджектил вслепую.
+# BLOB_FETCH_MAX_BYTES: blob больше этого размера не может быть полностью
+# покрыт чанками ревьюера — ReviewError с именем файла (fail-closed),
+# а не тихая потеря содержимого.
+# BLOB_SECTION_MAX_CHARS: синтезированные секции удалённых файлов нарезаются
+# батчами строк до этого размера (hunk нельзя резать, но удаление — это
+# сплошные диапазоны строк с корректными номерами, поэтому батчи честны).
+# BLOB_INFO_CONTEXT_LINES: крайние строки в секции-информации для modified
+# файлов, чей полный base-vs-head diff не помещается в MAX_DIFF_CHARS.
+# MAX_FORCED_CHUNKS: лимит чанков force_full-планирования (планирование по
+# полному diff'у после успешного blob-fallback); превышение — fail-closed
+# ReviewError, а не молчаливый возврат к усечённому single-call'у.
+BLOB_FETCH_MAX_BYTES = 1_000_000
+# BLOB_TOTAL_MAX_CHARS: общий cap скопированного blob-fallback контента на
+# весь PR (per-blob cap BLOB_FETCH_MAX_BYTES остаётся): несколько файлов по
+# ~1MB не должны собирать много-MB prompt. Превышение — fail-closed
+# ReviewError с именем файла.
+# BLOB_MODIFIED_MAX_FILES: modified-файл без patch копируется целиком
+# (base+head) и дороже removed (только base) — не больше 4 на PR.
+BLOB_TOTAL_MAX_CHARS = 2_000_000
+BLOB_MODIFIED_MAX_FILES = 4
+BLOB_SECTION_MAX_CHARS = CHUNK_MAX_CHARS
+BLOB_INFO_CONTEXT_LINES = 40
+MAX_FORCED_CHUNKS = _MAX_CHUNKS_CAP
 # Файловая секция unified diff'а начинается строкой ``diff --git ``. Якорь
 # на начало строки обязателен: в hunk-контенте такая строка всегда имеет
 # префикс ' ', '+' или '-'.
@@ -197,6 +229,15 @@ _IMMUNE_PATH_PREFIXES = ("manage-settings/", "verify/")
 
 class ReviewError(RuntimeError):
     """Ошибка ревьюера: вердикт fail-closed (failure)."""
+
+
+class BlobContentError(ReviewError):
+    """Blob есть, но его контент непригоден для ревью (невалидный UTF-8).
+
+    Отличается от прочих сбоев blob-fetch (404/5xx/сеть): контент не
+    станет пригодным при повторе, поэтому файл остаётся НЕ покрытым и в
+    неусечённом diff-пути (approve запрещён), а не только на truncation.
+    """
 
 
 class NvidiaHTTPError(ReviewError):
@@ -340,6 +381,73 @@ class GitHub:
             except (ValueError, TypeError) as exc:
                 raise ReviewError(f"cannot decode {path}: {exc}") from exc
         return content
+
+    def get_blob_text(self, repo: str, path: str, ref: str) -> str:
+        """Содержимое файла на ref: contents API, для больших файлов — blobs API.
+
+        Blob-fallback ревьюера (kernel-PR#282): files API опускает patch у
+        слишком больших файлов. Contents API отдаёт inline-контент только
+        до ~1 МиБ; при пустом content (encoding ``none``) содержимое
+        тянется git blobs API по sha из ответа. BLOB_FETCH_MAX_BYTES
+        ограничивает размер: больший blob не покрывается чанками ревьюера —
+        ReviewError с именем файла (fail-closed). NUL-байт в содержимом —
+        бинарный файл: ReviewError с именем файла.
+        """
+        quoted = urllib.parse.quote(path, safe="/")
+        data = self.get(
+            f"/repos/{repo}/contents/{quoted}?ref={urllib.parse.quote(ref, safe='')}"
+        )
+        if not isinstance(data, dict):
+            raise ReviewError(f"unexpected contents payload for {path}")
+        size = data.get("size")
+        if (
+            isinstance(size, int)
+            and not isinstance(size, bool)
+            and size > BLOB_FETCH_MAX_BYTES
+        ):
+            raise ReviewError(
+                f"blob for {path} is too large to review: {size} bytes"
+            )
+        content = data.get("content")
+        encoding = str(data.get("encoding") or "")
+        if isinstance(content, str) and encoding == "base64":
+            # content == "" при encoding base64 — валидный пустой файл:
+            # это значение поля, а не его отсутствие (encoding none у
+            # слишком больших файлов сюда не попадает).
+            return _decode_blob_text(path, content)
+        sha = data.get("sha")
+        if isinstance(sha, str) and sha.strip():
+            return self.get_blob_text_by_sha(repo, path, sha.strip())
+        raise ReviewError(f"file {path} has no inline content (too large?)")
+
+    def get_blob_text_by_sha(self, repo: str, path: str, sha: str) -> str:
+        """Содержимое blob'а по точному git sha (blobs API).
+
+        Размер ограничен BLOB_FETCH_MAX_BYTES дважды: по ``size`` из ответа
+        API до decode и по фактической длине декодированных байт. Больший
+        blob не покрывается чанками ревьюера — ReviewError с именем файла
+        (fail-closed), а не тихая потеря содержимого.
+        """
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ReviewError(f"invalid blob sha for {path}")
+        data = self.get(f"/repos/{repo}/git/blobs/{sha}")
+        if not isinstance(data, dict):
+            raise ReviewError(f"unexpected blob payload for {path}")
+        size = data.get("size")
+        if (
+            isinstance(size, int)
+            and not isinstance(size, bool)
+            and size > BLOB_FETCH_MAX_BYTES
+        ):
+            raise ReviewError(
+                f"blob for {path} is too large to review: {size} bytes"
+            )
+        content = data.get("content")
+        if str(data.get("encoding") or "") != "base64" or not isinstance(
+            content, str
+        ):
+            raise ReviewError(f"blob for {path} has no base64 content")
+        return _decode_blob_text(path, content, max_bytes=BLOB_FETCH_MAX_BYTES)
 
     def create_check_run(
         self,
@@ -788,19 +896,63 @@ def _join_segments(segments: Iterable[str]) -> str:
     return text
 
 
+_C_ESCAPES = {
+    "a": 7,
+    "b": 8,
+    "t": 9,
+    "n": 10,
+    "v": 11,
+    "f": 12,
+    "r": 13,
+    '"': 34,
+    "\\": 92,
+}
+
+
+def _unescape_git_path(raw: str) -> str:
+    """Раскрыть git-кавычки пути: ``"b/\\320\\260.md"`` → ``b/а.md``.
+
+    git (core.quotePath=true) квотирует не-ASCII байты octal-escape'ами и
+    экранирует спецсимволы. Без раскрытия путь секции не совпал бы с путём
+    files API, и проверка манифеста ложно блокировала бы approve.
+    Нераспознанные escape'ы остаются как есть (fail-closed, не теряем байты).
+    """
+    text = str(raw)
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        text = text[1:-1]
+    out = bytearray()
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text):
+            nxt = text[index + 1]
+            if nxt in _C_ESCAPES:
+                out.append(_C_ESCAPES[nxt])
+                index += 2
+                continue
+            octal = text[index + 1: index + 4]
+            if len(octal) == 3 and all(c in "01234567" for c in octal):
+                out.append(int(octal, 8) & 0xFF)
+                index += 4
+                continue
+        out.extend(char.encode("utf-8"))
+        index += 1
+    return out.decode("utf-8", "replace")
+
+
 def _section_path(header: str, segment: str) -> str:
     """Имя файла секции: ``+++ b/...`` → ``rename to`` → заголовок ``diff --git``."""
     for line in segment.splitlines():
         if line.startswith("@@"):
             break
         if line.startswith("+++ "):
-            target = line[4:].strip()
+            target = _unescape_git_path(line[4:].strip())
             if target.startswith("b/"):
                 return target[2:]
             if target == "/dev/null":
                 break
         if line.startswith("rename to "):
-            return line[len("rename to "):].strip()
+            return _unescape_git_path(line[len("rename to "):].strip())
     content = header.strip()
     if content.startswith("diff --git "):
         content = content[len("diff --git "):]
@@ -809,7 +961,7 @@ def _section_path(header: str, segment: str) -> str:
         parts = content.split('" "')
         if len(parts) == 2:
             content = parts[1]
-        content = content.strip('"')
+        content = _unescape_git_path(content.strip('"'))
     if content.startswith("b/"):
         return content[2:]
     marker = content.rfind(" b/")
@@ -844,6 +996,29 @@ def split_diff_files(diff: str) -> list[tuple[str, str]]:
         header = segment.splitlines()[0] if segment.splitlines() else ""
         sections.append((_section_path(header, segment), segment))
     return sections
+
+
+def manifest_files_outside_source(
+    manifest: Iterable[str], diff: str
+) -> list[str]:
+    """Файлы манифеста, которых нет ни одной секции в diff-источнике.
+
+    Манифест — полный список файлов PR из files API; diff-источник — текст,
+    который реально уйдёт ревьюеру (после blob-fallback). Файл манифеста без
+    секции не ревьюится вообще, поэтому approve при непустом результате
+    запрещён (fail-closed). Имена сопоставляются literal: ``_section_path``
+    уже приводит ``+++ b/<path>``/rename к пути files API.
+
+    Пустой diff или не-git текст (нет ни одной ``diff --git`` секции,
+    sentinel ``<diff>``) не даёт сопоставить манифест с источником: ни один
+    файл манифеста не доказан покрытым, поэтому возвращается весь манифест
+    (fail-closed). Иначе approve проходил бы без покрытия ни одного файла.
+    """
+    names = [str(name) for name in manifest]
+    present = {path for path, _segment in split_diff_files(diff)}
+    if not present or present == {"<diff>"}:
+        return names
+    return [name for name in names if name not in present]
 
 
 def group_diff_chunks(
@@ -892,6 +1067,7 @@ def plan_diff_chunks(
     threshold: int = CHUNK_THRESHOLD_CHARS,
     max_chars: int = CHUNK_MAX_CHARS,
     max_chunks: int = MAX_CHUNKS,
+    force_full: bool = False,
 ) -> list[DiffChunk] | None:
     """Спланировать чанки или вернуть None (прежний single-call путь).
 
@@ -902,20 +1078,43 @@ def plan_diff_chunks(
     контракт: при переполнении cap'а файлы не отбрасываются и чанк не
     раздувается сверх MAX_DIFF_CHARS, а review идёт прежним single-call
     путём (он тоже fail-closed: approve без разобранного вердикта невозможен).
+
+    ``force_full`` (blob-fallback, kernel-PR#282): планирование по ПОЛНОМУ
+    diff'у без жёсткого MAX-гейта. После успешного blob-fallback усечённого
+    diff'а все файлы без patch покрыты синтезированными секциями, поэтому
+    чанки по полному тексту дают полное покрытие и approve не блокируется
+    лимитом single-call'а. Per-chunk cap сохраняется: сегмент больше
+    MAX_DIFF_CHARS — fail-closed ReviewError с именем файла (не тихая
+    потеря), превышение ``max_chunks`` — тоже fail-closed ReviewError.
+    Не-чанкованный путь (≤ threshold) не меняется.
     """
-    if truncated:
+    if truncated and not force_full:
         return None
     text = diff or ""
     if not text.strip():
         return None
-    if len(text) <= threshold or len(text) > MAX_DIFF_CHARS:
+    if not force_full and (len(text) <= threshold or len(text) > MAX_DIFF_CHARS):
         return None
     sections = split_diff_files(text)
-    if any(len(segment) > MAX_DIFF_CHARS for _path, segment in sections):
-        return None
+    oversized = sorted(
+        {path for path, segment in sections if len(segment) > MAX_DIFF_CHARS}
+    )
+    if oversized:
+        if not force_full:
+            return None
+        raise ReviewError(
+            "chunk plan: file section exceeds the hard cap "
+            f"({MAX_DIFF_CHARS} chars): " + ", ".join(oversized)
+        )
     groups = group_diff_chunks(sections, max_chars=max_chars)
-    if len(groups) <= 1 or len(groups) > max_chunks:
+    if len(groups) <= 1:
         return None
+    if len(groups) > max_chunks:
+        if not force_full:
+            return None
+        raise ReviewError(
+            f"chunk plan: {len(groups)} chunks exceed the limit ({max_chunks})"
+        )
     total = len(groups)
     return [
         DiffChunk(
@@ -1047,6 +1246,25 @@ def finalize_verdict(verdict: str, *, truncated: bool = False) -> str:
     return value
 
 
+def finalize_coverage_verdict(
+    verdict: str,
+    *,
+    truncated: bool = False,
+    content_complete: bool = True,
+) -> str:
+    """Финальный вердикт с fail-closed покрытием контента.
+
+    Прежний контракт усечения (``finalize_verdict``) сохраняется, плюс
+    approve запрещён, если ``content_complete`` не доказан: info-секция
+    modified-файла не покрывает файл, файл манифеста отсутствует в
+    источнике diff'а и т.п. Reject/unavailable не переписываются.
+    """
+    value = finalize_verdict(verdict, truncated=truncated)
+    if value == "approve" and not content_complete:
+        return "reject"
+    return value
+
+
 def files_without_patch(files_raw: list[dict[str, Any]]) -> list[str]:
     """Файлы, для которых files API не отдал ``patch`` (binary / too large).
 
@@ -1061,6 +1279,364 @@ def files_without_patch(files_raw: list[dict[str, Any]]) -> list[str]:
         if not isinstance(patch, str) or not patch.strip():
             missing.append(str(item.get("filename") or ""))
     return missing
+
+
+# ------------------------------------------------------------ blob-fallback
+# kernel-PR#282: diff 482 993 симв. > MAX_DIFF_CHARS → усечение; files API
+# без patch у двух удалённых файлов (206 803 и 125 323 байта в base) →
+# прежний код бросал ReviewError до LLM (prompt_chars=0): ревьюер реджектил
+# вслепую. Fallback тянет содержимое blob-ами из base и синтезирует
+# обычные diff-секции, которые чанкуются на общих основаниях.
+def _decode_blob_text(
+    path: str, content_b64: str, *, max_bytes: int | None = None
+) -> str:
+    """Декодировать base64 blob'а; NUL-байт — бинарный файл (fail-closed).
+
+    UTF-8 строгий: невалидные байты НЕ заменяются на U+FFFD. Иначе разные
+    невалидные байты base/head дают одинаковый текст, пустой difflib и
+    ложное покрытие файла (approve без показа изменения). Ошибка
+    декодирования — BlobContentError с именем файла: контент недоступен
+    для ревью, файл не покрыт.
+
+    ``max_bytes`` (если задан) ограничивает размер декодированного blob'а:
+    больший blob не покрывается чанками ревьюера — ReviewError с именем
+    файла.
+    """
+    try:
+        raw = base64.b64decode(content_b64)
+    except (ValueError, TypeError) as exc:
+        raise ReviewError(f"cannot decode blob for {path}: {exc}") from exc
+    if max_bytes is not None and len(raw) > max_bytes:
+        raise ReviewError(
+            f"blob for {path} is too large to review: {len(raw)} bytes"
+        )
+    if b"\x00" in raw:
+        raise ReviewError(
+            f"file {path} appears to be binary; its patch is not available"
+        )
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BlobContentError(
+            f"file {path} is not valid UTF-8 (invalid byte at offset "
+            f"{exc.start}); its content cannot be reviewed"
+        ) from exc
+
+
+@dataclass(frozen=True)
+class BlobSections:
+    """Итог blob-fallback: синтезированный текст и покрытие файлов.
+
+    ``covered`` — файлы, чей контент полностью попал в секции (removed:
+    весь base; modified: честный полный base-vs-head diff). ``incomplete``
+    — modified-файлы, для которых показана только info-секция (размеры,
+    причина недоступности head и крайние строки): info-секция НЕ считается
+    покрытием файла, approve при непустом ``incomplete`` запрещён
+    (fail-closed).
+    """
+
+    text: str = ""
+    covered: tuple[str, ...] = ()
+    incomplete: tuple[str, ...] = ()
+
+
+def _split_content_lines(text: str) -> list[str]:
+    """Строки контента без хвостового пустого элемента (после финального \\n)."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _removed_line_batches(
+    lines: list[str], *, max_chars: int = BLOB_SECTION_MAX_CHARS
+) -> list[tuple[int, list[str]]]:
+    """Нарезать строки удалённого файла на батчи ≤ ``max_chars``.
+
+    Каждый батч — сплошной диапазон строк с корректным стартовым номером:
+    заголовок hunk'а ``@@ -start,count +0,0 @@`` остаётся честным. Одиночная
+    строка длиннее лимита идёт собственным батчем (её нельзя резать).
+    """
+    batches: list[tuple[int, list[str]]] = []
+    current: list[str] = []
+    current_len = 0
+    start = 1
+    for number, line in enumerate(lines, start=1):
+        piece = len(line) + 2  # префикс '-' + перевод строки
+        if current and current_len + piece > max_chars:
+            batches.append((start, current))
+            current, current_len, start = [], 0, number
+        current.append(line)
+        current_len += piece
+    if current:
+        batches.append((start, current))
+    return batches
+
+
+def _removed_file_sections(path: str, text: str) -> list[str]:
+    """Diff-секции удалённого файла: весь контент как удаляемые строки.
+
+    Файл без patch слишком велик для одной секции: контент нарезается
+    батчами строк, каждая секция ≤ ~BLOB_SECTION_MAX_CHARS и проходит
+    группировку чанков как обычная файловая секция.
+    """
+    header = (
+        f"diff --git a/{path} b/{path}\n"
+        "deleted file mode 100644\n"
+        f"--- a/{path}\n"
+        "+++ /dev/null\n"
+    )
+    lines = _split_content_lines(text)
+    if not lines:
+        return [header.rstrip("\n")]
+    sections: list[str] = []
+    for start, batch in _removed_line_batches(lines):
+        hunk = f"@@ -{start},{len(batch)} +0,0 @@\n"
+        body = "".join(f"-{line}\n" for line in batch)
+        sections.append(header + hunk + body.rstrip("\n"))
+    return sections
+
+
+def _oversized_file_info_section(
+    path: str, base_text: str, head_text: str | None, *, head_error: str = ""
+) -> str:
+    """Явная секция «файл слишком велик для patch»: размеры + крайние строки.
+
+    Ревьюер не остаётся слепым: он видит размеры blob'ов обеих сторон и
+    крайние строки контента; полная построчная сверка для такого файла
+    невозможна, что честно указано в тексте секции. ``head_error`` сохраняет
+    причину недоступности head-blob'а (404/too large/network).
+    """
+    base_lines = _split_content_lines(base_text)
+    head_lines = (
+        _split_content_lines(head_text) if head_text is not None else None
+    )
+    if head_lines is not None:
+        head_info = (
+            f"head blob {len(head_text)} bytes, {len(head_lines)} lines"
+        )
+    else:
+        head_info = "head blob unavailable" + (
+            f" ({head_error})" if head_error else ""
+        )
+    out = [
+        f"diff --git a/{path} b/{path}",
+        f"--- a/{path}",
+        f"+++ b/{path}",
+        (
+            f"NOTE: file too large for patch: base blob {len(base_text)} bytes, "
+            f"{len(base_lines)} lines; {head_info}. Показаны первые и последние "
+            "строки контента, середина опущена."
+        ),
+    ]
+    if len(base_lines) > 2 * BLOB_INFO_CONTEXT_LINES:
+        preview = (
+            base_lines[:BLOB_INFO_CONTEXT_LINES]
+            + ["... (середина base-контента не показана) ..."]
+            + base_lines[-BLOB_INFO_CONTEXT_LINES:]
+        )
+    else:
+        preview = base_lines
+    out.extend(" " + line for line in preview)
+    if head_lines is not None:
+        out.append("head content preview:")
+        if len(head_lines) > 2 * BLOB_INFO_CONTEXT_LINES:
+            head_preview = (
+                head_lines[:BLOB_INFO_CONTEXT_LINES]
+                + ["... (середина head-контента не показана) ..."]
+                + head_lines[-BLOB_INFO_CONTEXT_LINES:]
+            )
+        else:
+            head_preview = head_lines
+        out.extend(" " + line for line in head_preview)
+    return "\n".join(out)
+
+
+def _modified_file_sections(
+    path: str,
+    base_text: str,
+    head_text: str | None,
+    *,
+    head_error: str = "",
+) -> tuple[list[str], bool]:
+    """Diff-секции изменённого файла: base-vs-head, иначе секция-информация.
+
+    Если head-blob доступен и полный unified diff помещается в
+    MAX_DIFF_CHARS — честный diff base vs head (одна секция; чанковая
+    группировка сделает её oversized-чанком при необходимости), ``complete
+    = True``. Иначе — секция-информация с размерами, причиной недоступности
+    head (``head_error``) и крайними строками; это НЕ покрытие файла:
+    ``complete = False`` (fail-closed, approve при таком файле запрещён).
+    """
+    if head_text is None:
+        return [
+            _oversized_file_info_section(
+                path, base_text, None, head_error=head_error
+            )
+        ], False
+    base_lines = _split_content_lines(base_text)
+    head_lines = _split_content_lines(head_text)
+    unified = list(
+        difflib.unified_diff(
+            base_lines,
+            head_lines,
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            lineterm="",
+        )
+    )
+    section = f"diff --git a/{path} b/{path}\n" + "\n".join(unified)
+    if len(section) <= MAX_DIFF_CHARS:
+        return [section], True
+    return [_oversized_file_info_section(path, base_text, head_text)], False
+
+
+def _fetch_base_blob_text(
+    gh: GitHub, *, repo: str, path: str, ref: str, item: dict[str, Any]
+) -> str:
+    """Контент blob'а из base: contents API, при 404 removed-файла — blobs API.
+
+    Files API ``sha`` — blob HEAD-версии файла, а не base: для modified
+    подстановка дала бы пустой difflib и тихую потерю содержимого. Поэтому
+    sha-fallback разрешён только для ``removed`` (файла нет в head, sha
+    указывает на base blob). Для не-removed 404 contents API ReviewError с
+    именем файла всплывает в прежнюю формулировку «diff truncated …»
+    (fail-closed, как reject «no patch»), sha-fallback не вызывается.
+    Любой сбой — ReviewError с именем файла, а не тихий пропуск.
+    """
+    try:
+        return gh.get_blob_text(repo, path, ref)
+    except GitHubError as exc:
+        if exc.status != 404:
+            raise ReviewError(
+                f"blob fallback failed for {path}: GitHub API {exc.status}"
+            ) from exc
+    except ReviewError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — любой сбой fetch: fail-closed
+        raise ReviewError(
+            f"blob fallback failed for {path}: {type(exc).__name__}: {exc}"
+        ) from exc
+    status = str(item.get("status") or "").strip()
+    if status != "removed":
+        raise ReviewError(
+            f"no base blob for {path} (contents API 404; sha fallback is "
+            f"only valid for removed files, this is {status or 'unknown'})"
+        )
+    # 404 по ref у removed: пробуем точный blob sha из files API (позиция в base).
+    sha = item.get("sha")
+    if isinstance(sha, str) and sha.strip():
+        try:
+            return gh.get_blob_text_by_sha(repo, path, sha.strip())
+        except GitHubError as exc:
+            raise ReviewError(
+                f"blob fallback failed for {path}: GitHub API {exc.status}"
+            ) from exc
+        except ReviewError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ReviewError(
+                f"blob fallback failed for {path}: {type(exc).__name__}: {exc}"
+            ) from exc
+    raise ReviewError(f"blob fallback failed for {path}: blob not found in base")
+
+
+def _fetch_optional_head_blob_text(
+    gh: GitHub, *, repo: str, path: str, ref: str
+) -> tuple[str | None, str]:
+    """Контент head-blob'а для modified файла и причина недоступности.
+
+    Возвращает ``(text, "")`` при успехе и ``(None, reason)`` при сбое:
+    reason (404 / too large / network / binary) одной строкой попадает в
+    info-секцию, чтобы ревьюер видел, почему head-сторона не показана.
+    """
+    try:
+        return gh.get_blob_text(repo, path, ref), ""
+    except GitHubError as exc:
+        return None, f"GitHub API {exc.status}"
+    except ReviewError as exc:
+        return None, _one_line_reason(str(exc))
+    except Exception as exc:  # noqa: BLE001 — head недоступен → info-секция
+        return None, _one_line_reason(f"{type(exc).__name__}: {exc}")
+
+
+def _one_line_reason(text: str, limit: int = 160) -> str:
+    """Причина недоступности blob'а одной строкой (для info-секции prompt'а)."""
+    return " ".join(str(text).split())[:limit]
+
+
+def synthesize_missing_patch_sections(
+    gh: GitHub,
+    *,
+    repo: str,
+    base_ref: str,
+    head_ref: str,
+    files_raw: list[dict[str, Any]],
+) -> BlobSections:
+    """Синтезировать diff-секции для removed/modified файлов без patch.
+
+    Возвращает ``BlobSections``: текст секций, полностью покрытые файлы
+    (``covered``) и modified-файлы с info-секцией (``incomplete``). Пустой
+    текст — синтезировать нечего (missing только added/renamed/binary-
+    статусы, которые обрабатывает прежний fail-closed путь). Ошибка
+    fetch/декодирования, бинарный removed/modified файл, превышение общего
+    cap'а скопированного контента (``BLOB_TOTAL_MAX_CHARS``) или лимита
+    modified-файлов (``BLOB_MODIFIED_MAX_FILES``) — ReviewError с именем
+    файла.
+    """
+    sections: list[str] = []
+    covered: list[str] = []
+    incomplete: list[str] = []
+    copied_chars = 0
+    modified_count = 0
+    for item in files_raw:
+        if not isinstance(item, dict):
+            continue
+        patch = item.get("patch")
+        if isinstance(patch, str) and patch.strip():
+            continue
+        path = str(item.get("filename") or "").strip()
+        status = str(item.get("status") or "").strip()
+        if status == "removed":
+            base_text = _fetch_base_blob_text(
+                gh, repo=repo, path=path, ref=base_ref, item=item
+            )
+            file_sections = _removed_file_sections(path, base_text)
+            file_complete = True
+        elif status == "modified":
+            modified_count += 1
+            if modified_count > BLOB_MODIFIED_MAX_FILES:
+                raise ReviewError(
+                    "blob fallback copies too many modified files "
+                    f"(limit {BLOB_MODIFIED_MAX_FILES}): {path}"
+                )
+            base_text = _fetch_base_blob_text(
+                gh, repo=repo, path=path, ref=base_ref, item=item
+            )
+            head_text, head_error = _fetch_optional_head_blob_text(
+                gh, repo=repo, path=path, ref=head_ref
+            )
+            file_sections, file_complete = _modified_file_sections(
+                path, base_text, head_text, head_error=head_error
+            )
+        else:
+            continue
+        copied_chars += sum(len(section) for section in file_sections)
+        if copied_chars > BLOB_TOTAL_MAX_CHARS:
+            raise ReviewError(
+                "blob fallback copied content exceeds the total cap "
+                f"({BLOB_TOTAL_MAX_CHARS} chars) at {path}"
+            )
+        sections.extend(file_sections)
+        if file_complete:
+            covered.append(path)
+        else:
+            incomplete.append(path)
+    return BlobSections(
+        text="\n".join(section for section in sections if section),
+        covered=tuple(covered),
+        incomplete=tuple(incomplete),
+    )
 
 
 def build_prompt(
@@ -2415,6 +2991,27 @@ def _publish(
         stream_line = (
             f"stream: {result['stream']} (failover chain {chain_text})\n\n"
         )
+    # Диагностика blob-fallback (kernel-PR#282): какие файлы без patch были
+    # покрыты синтезированными секциями (только имена, без содержимого), и
+    # какие остались непокрытыми info-секцией (approve при них запрещён).
+    fallback_files = result.get("blob_fallback_files")
+    fallback_line = ""
+    if isinstance(fallback_files, list) and fallback_files:
+        fallback_line = (
+            "blob_fallback: "
+            + ", ".join(str(name) for name in fallback_files)
+            + "\n\n"
+        )
+    incomplete_files = result.get("blob_fallback_incomplete")
+    if isinstance(incomplete_files, list) and incomplete_files:
+        fallback_line += (
+            "blob_fallback_incomplete: "
+            + ", ".join(str(name) for name in incomplete_files)
+            + "\n\n"
+        )
+    fallback_error = result.get("blob_fallback_error")
+    if isinstance(fallback_error, str) and fallback_error:
+        fallback_line += f"blob_fallback_error: {fallback_error}\n\n"
     gh.create_check_run(
         repo,
         head_sha,
@@ -2429,6 +3026,7 @@ def _publish(
             f"Verdict: `{verdict}`\n\n"
             f"{stream_line}"
             f"diff_truncated: {str(bool(result.get('diff_truncated'))).lower()}\n\n"
+            f"{fallback_line}"
             f"prompt_chars: {result.get('prompt_chars') if isinstance(result.get('prompt_chars'), int) else 0}\n\n"
             f"model_attempts:\n{_format_attempts_summary(result)}\n\n"
             f"{summary}"
@@ -2633,25 +3231,116 @@ def review_pull(
         result["previous_files"] = previous_names
         body = str(pr.get("body") or "")
 
-        def _prepare_review_diff(raw_diff: str) -> tuple[str, bool]:
-            """prepare_diff + детерминированный reject без patch при усечении.
+        # Blob-fallback (kernel-PR#282): файлы без patch (removed/modified)
+        # тянутся blob-ами из base и синтезируются в обычные diff-секции.
+        # После успешного fallback усечённый diff чанкуется по ПОЛНОМУ
+        # тексту (force_full), вместо детерминированного reject'а до LLM.
+        # content_complete — доказательство, что источник ревью покрывает
+        # весь манифест: без него approve в chunk-пути запрещён.
+        blob_fallback_applied = False
+        blob_fallback_resolved: frozenset[str] = frozenset()
+        blob_fallback_incomplete: frozenset[str] = frozenset()
+        content_complete = False
+        chunk_diff_source = ""
 
-            Флаг пишется в result JSON (и дальше в summary check run) сразу,
-            до вызова LLM. Если diff усечён, а files API не отдал ``patch``
-            для какого-то файла (binary/too large), содержимое этого файла
-            ревьюер не увидит в принципе — reject здесь, независимо от модели.
+        def _prepare_review_diff(raw_diff: str) -> tuple[str, bool]:
+            """prepare_diff + blob-fallback + детерминированный reject без patch.
+
+            Флаг усечения пишется в result JSON (и дальше в summary check
+            run) сразу, до вызова LLM. Если diff усечён, а files API не
+            отдал ``patch`` для какого-то файла (binary/too large),
+            содержимое removed/modified файла сначала пробуется достать
+            blob-ами из base и синтезировать в diff-секции; если fallback
+            не удался (404, бинарный, слишком большой blob, cap) — reject
+            здесь, независимо от модели (fail-closed, имя файла в причине).
+            Малый diff без усечения: blob-fallback тоже пробуется, но его
+            ошибка не становится reject'ом (legacy: секция «Binary files
+            differ» и манифест видны модели, причина пишется в
+            blob_fallback_error); успешный fallback добавляет
+            синтезированные секции к diff'у.
+            ``content_complete`` вычисляется здесь же: modified info-секция
+            (incomplete) не покрывает файл, файл манифеста вне источника
+            diff'а тоже; approve при неполном покрытии запрещён.
             """
             nonlocal diff_truncated
+            nonlocal blob_fallback_applied
+            nonlocal blob_fallback_resolved
+            nonlocal blob_fallback_incomplete
+            nonlocal content_complete
+            nonlocal chunk_diff_source
+            missing = files_without_patch(files_raw)
+            if missing and not blob_fallback_applied:
+                try:
+                    synthesized = synthesize_missing_patch_sections(
+                        gh,
+                        repo=repo,
+                        base_ref=str(result.get("base_sha") or ""),
+                        head_ref=head_sha,
+                        files_raw=files_raw,
+                    )
+                except ReviewError as exc:
+                    if len(raw_diff) > MAX_DIFF_CHARS:
+                        # Усечённый diff + недоступное содержимое: прежний
+                        # детерминированный reject, имя файла в причине.
+                        raise ReviewError(
+                            "diff truncated: files API returned no patch "
+                            "(binary/too large) for: " + ", ".join(missing)
+                            + f"; blob fallback failed: {exc}"
+                        ) from exc
+                    # Малый diff: файловая секция (например «Binary files
+                    # differ») и манифест видны модели; legacy-поведение.
+                    result["blob_fallback_error"] = str(exc)[:300]
+                    if isinstance(exc, BlobContentError):
+                        # Невалидный UTF-8 не маскируется replace'ом: контент
+                        # непригоден для ревью и при повторе не появится,
+                        # поэтому файлы остаются НЕ покрытыми, а approve
+                        # запрещён (fail-closed) даже без усечения diff'а.
+                        blob_fallback_incomplete = frozenset(missing)
+                        result["blob_fallback_incomplete"] = sorted(
+                            blob_fallback_incomplete
+                        )
+                else:
+                    if synthesized.text:
+                        raw_diff = raw_diff + "\n" + synthesized.text
+                        blob_fallback_applied = True
+                        blob_fallback_resolved = frozenset(synthesized.covered)
+                        blob_fallback_incomplete = frozenset(
+                            synthesized.incomplete
+                        )
+                        if synthesized.covered:
+                            result["blob_fallback_files"] = list(
+                                synthesized.covered
+                            )
+                        if synthesized.incomplete:
+                            result["blob_fallback_incomplete"] = list(
+                                synthesized.incomplete
+                            )
             prepared, truncated = prepare_diff(raw_diff)
             diff_truncated = truncated
             result["diff_truncated"] = truncated
+            chunk_diff_source = raw_diff
             if truncated:
-                missing = files_without_patch(files_raw)
-                if missing:
+                unresolved = [
+                    name
+                    for name in files_without_patch(files_raw)
+                    if name not in blob_fallback_resolved
+                ]
+                if unresolved:
                     raise ReviewError(
                         "diff truncated: files API returned no patch "
-                        "(binary/too large) for: " + ", ".join(missing)
+                        "(binary/too large) for: " + ", ".join(unresolved)
                     )
+            # Манифест против источника: файл files API без секции в
+            # diff'е не ревьюится вообще. info-секция modified-файла
+            # (incomplete) покрытием не считается. Оба случая запрещают
+            # approve (fail-closed), даже если модель его выдала.
+            outside_source = manifest_files_outside_source(file_names, raw_diff)
+            if outside_source:
+                result["manifest_files_outside_source"] = outside_source
+            content_complete = (
+                not blob_fallback_incomplete and not outside_source
+            )
+            result["content_complete"] = content_complete
             return prepared, truncated
 
         # Сборщик chunk-prompt'ов того же режима: чанкинг не меняет ни
@@ -2920,13 +3609,22 @@ def review_pull(
                 # План чанков зависит от env-настроек (REVIEW_CHUNK_*),
                 # поэтому считается в том же try, что и конфиг: мусорный env
                 # → unavailable, а не reject. None = прежний single-call путь.
+                # Blob-fallback (kernel-PR#282): после успешного покрытия
+                # файлов без patch усечённый diff чанкуется по полному
+                # тексту (force_full) — approve не блокируется лимитом
+                # single-call'а; лимит чанков этого пути — MAX_FORCED_CHUNKS
+                # с fail-closed ошибкой при превышении.
+                force_chunks = diff_truncated and blob_fallback_applied
                 planned_chunks = (
                     plan_diff_chunks(
-                        diff,
+                        chunk_diff_source or diff,
                         truncated=diff_truncated,
                         threshold=cfg.chunk_threshold_chars,
                         max_chars=cfg.chunk_max_chars,
-                        max_chunks=cfg.max_chunks,
+                        max_chunks=(
+                            MAX_FORCED_CHUNKS if force_chunks else cfg.max_chunks
+                        ),
+                        force_full=force_chunks,
                     )
                     if chunk_builder is not None
                     else None
@@ -3056,12 +3754,40 @@ def review_pull(
                             + ("; ".join(details[:MAX_REASONS]) or "no chunk verdict"),
                         ]
                     else:
-                        result["verdict"] = "approve"
-                        result["conclusion"] = "success"
-                        result["reasons"] = [
-                            table,
-                            f"diff chunking: all {total} chunks approve",
-                        ]
+                        if not content_complete:
+                            # Риск 1: approve в chunk-пути требует
+                            # доказанного content_complete, а не голого
+                            # aggregate/finalize: info-секция modified-
+                            # файла или файл манифеста вне источника не
+                            # покрыты ревью. Removed-кейс (полный base
+                            # контент) content_complete не ломает.
+                            blocked = sorted(
+                                set(blob_fallback_incomplete)
+                                | set(
+                                    result.get(
+                                        "manifest_files_outside_source"
+                                    ) or []
+                                )
+                            )
+                            result["verdict"] = "reject"
+                            result["conclusion"] = "failure"
+                            result["reasons"] = [
+                                table,
+                                "diff chunking: approve blocked: incomplete "
+                                "content coverage"
+                                + (
+                                    ": " + ", ".join(blocked)
+                                    if blocked
+                                    else ""
+                                ),
+                            ]
+                        else:
+                            result["verdict"] = "approve"
+                            result["conclusion"] = "success"
+                            result["reasons"] = [
+                                table,
+                                f"diff chunking: all {total} chunks approve",
+                            ]
                 else:
                     unit = _run_review_unit(
                         prompt,
@@ -3087,19 +3813,42 @@ def review_pull(
                         result["model"] = str(unit["model"]) or result["model"]
                         result["verdict_stream"] = unit["stream"]
                         verdict = str(unit["verdict"])
-                        finalized = finalize_verdict(
-                            verdict, truncated=diff_truncated
+                        finalized = finalize_coverage_verdict(
+                            verdict,
+                            truncated=diff_truncated,
+                            content_complete=content_complete,
                         )
                         if finalized != verdict:
-                            # Fail-closed контракт усечения: approve запрещён,
-                            # даже если модель его всё равно выдала
-                            # (prompt-инжекция или ошибка модели не должны
-                            # открывать непоказанный хвост).
+                            # Fail-closed контракт покрытия: approve запрещён
+                            # при усечённом diff или неполном покрытии, даже
+                            # если модель его всё равно выдала (prompt-
+                            # инжекция или ошибка модели не должны открывать
+                            # непоказанный хвост).
+                            blocked = sorted(
+                                set(blob_fallback_incomplete)
+                                | set(
+                                    result.get(
+                                        "manifest_files_outside_source"
+                                    )
+                                    or []
+                                )
+                            )
+                            if diff_truncated:
+                                reason = (
+                                    "diff truncated: approve запрещён при "
+                                    "усечённом diff"
+                                )
+                            else:
+                                reason = (
+                                    "content incomplete: approve запрещён "
+                                    "(info-section не покрывает файл или "
+                                    "файл манифеста вне diff-источника)"
+                                )
+                                if blocked:
+                                    reason += ": " + ", ".join(blocked)
                             result["verdict"] = "reject"
                             result["conclusion"] = "failure"
-                            result["reasons"] = [
-                                "diff truncated: approve запрещён при усечённом diff"
-                            ]
+                            result["reasons"] = [reason]
                         else:
                             result["verdict"] = verdict
                             result["reasons"] = list(unit["reasons"])
@@ -3111,6 +3860,30 @@ def review_pull(
         result["verdict"] = "reject"
         result["conclusion"] = "failure"
         result["reasons"] = [str(exc)]
+
+    # Re-check exact head непосредственно перед публикацией: между чтением
+    # PR и публикацией вердикта head мог измениться (TOCTOU) — approve/reject
+    # относятся только к отревьюенному head. При расхождении вердикт
+    # инвалидируется (failure), а legacy-публикация идёт на актуальный head,
+    # чтобы stale success не мог закрыть гейт; manual-channel по контракту
+    # публикует failure на dispatched snapshot.
+    try:
+        fresh_pr = gh.get_pull(repo, pr_number)
+        fresh_sha = str((fresh_pr.get("head") or {}).get("sha") or "")
+    except Exception as exc:  # noqa: BLE001 — head не подтверждён: fail-closed
+        fresh_sha = ""
+        result["head_recheck_error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    if fresh_sha != head_sha:
+        result["head_recheck"] = {"reviewed": head_sha, "current": fresh_sha}
+        result["verdict"] = "reject"
+        result["conclusion"] = "failure"
+        result["reasons"] = [
+            "head changed during review: "
+            f"reviewed {head_sha[:12]}, current {fresh_sha[:12] or 'unavailable'}; "
+            "the verdict is not valid for the current head"
+        ]
+        if requested_mode != MODE_MANUAL_CHANNEL and fresh_sha:
+            publication_sha = fresh_sha
 
     return _publish(
         gh,
