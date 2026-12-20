@@ -80,7 +80,12 @@ class FakeGH:
         *,
         pr: dict | None = None,
         files: list[str] | None = None,
-        diff: str = "--- a/scripts/prompt.md\n+++ b/scripts/prompt.md\n@@\n+rule\n",
+        diff: str = (
+            "diff --git a/scripts/prompt.md b/scripts/prompt.md\n"
+            "--- a/scripts/prompt.md\n"
+            "+++ b/scripts/prompt.md\n"
+            "@@\n+rule\n"
+        ),
         snapshot: dict | None = None,
         comment_error: Exception | None = None,
         issues: dict[int, dict] | None = None,
@@ -2126,6 +2131,12 @@ class KernelModeTest(unittest.TestCase):
             "files",
             ["publish/run.py", "tests/test_publish.py", "guard/check.py"],
         )
+        # Манифест и diff-источник согласованы: иначе файл манифеста вне
+        # источника честно блокирует approve (content_complete).
+        kwargs.setdefault(
+            "diff",
+            "".join(make_diff_section(name, 400) for name in kwargs["files"]),
+        )
         return FakeGH(**kwargs)
 
     def test_kernel_pr_approve(self) -> None:
@@ -2151,6 +2162,7 @@ class KernelModeTest(unittest.TestCase):
         gh = NoSnapshotGH(
             pr=make_kernel_pr(),
             files=["publish/run.py"],
+            diff=make_diff_section("publish/run.py", 400),
         )
         llm, _ = self._llm("approve")
         result = meta_review.review_pull(
@@ -2392,7 +2404,13 @@ class DiffTruncationFlowTest(unittest.TestCase):
         gh = FakeGH(
             pr=make_kernel_pr(),
             files=["publish/run.py", "assets/logo.png"],
-            diff="--- a/assets/logo.png\n+++ b/assets/logo.png\nBinary files differ\n",
+            diff=(
+                make_diff_section("publish/run.py", 400)
+                + "diff --git a/assets/logo.png b/assets/logo.png\n"
+                "--- a/assets/logo.png\n"
+                "+++ b/assets/logo.png\n"
+                "Binary files differ\n"
+            ),
             missing_patch_files={"assets/logo.png"},
         )
         llm, calls = self._approve_llm()
@@ -3006,7 +3024,9 @@ class ManualChannelModeTest(unittest.TestCase):
         kwargs.setdefault("files", ["scripts/harness2_lab.sh", "tests/test_lab.py"])
         kwargs.setdefault(
             "diff",
-            "--- a/scripts/harness2_lab.sh\n+++ b/scripts/harness2_lab.sh\n@@\n+echo ok\n",
+            "".join(
+                make_diff_section(name, 400) for name in kwargs["files"]
+            ),
         )
         return FakeGH(**kwargs)
 
@@ -3946,15 +3966,28 @@ class ManifestFilesOutsideSourceTest(unittest.TestCase):
             ["b.py"],
         )
 
-    def test_non_git_legacy_text_is_not_a_false_reject(self) -> None:
-        # GitHub PR diff всегда git-формата; legacy-текст без заголовков
-        # нельзя сопоставить с манифестом — не отвергаем наугад.
+    def test_non_git_legacy_text_with_manifest_is_fail_closed(self) -> None:
+        # Не git-формат (нет ``diff --git`` секции): сопоставить имена
+        # манифеста с текстом нельзя, поэтому ни один файл не считается
+        # покрытым. Раньше возвращался [] → content_complete=True →
+        # возможен approve без покрытия (fail-open).
         self.assertEqual(
             meta_review.manifest_files_outside_source(
                 ["a.py"], "--- a/a.py\n+++ b/a.py\n@@\n+x\n"
             ),
-            [],
+            ["a.py"],
         )
+
+    def test_empty_diff_with_manifest_is_fail_closed(self) -> None:
+        # Пустой diff + непустой манифест: ни одного покрытого файла.
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(["a.py", "b.py"], ""),
+            ["a.py", "b.py"],
+        )
+
+    def test_empty_diff_with_empty_manifest_is_not_blocked(self) -> None:
+        # Нечего покрывать: пустой манифест не превращается в ложный reject.
+        self.assertEqual(meta_review.manifest_files_outside_source([], ""), [])
 
     def test_rename_section_matches_new_manifest_name(self) -> None:
         section = (
@@ -5353,7 +5386,13 @@ class BlobFallbackFlowTest(unittest.TestCase):
         gh = FakeGH(
             pr=make_kernel_pr(),
             files=["publish/run.py", "assets/logo.png"],
-            diff="--- a/assets/logo.png\n+++ b/assets/logo.png\nBinary files differ\n",
+            diff=(
+                make_diff_section("publish/run.py", 400)
+                + "diff --git a/assets/logo.png b/assets/logo.png\n"
+                "--- a/assets/logo.png\n"
+                "+++ b/assets/logo.png\n"
+                "Binary files differ\n"
+            ),
             file_statuses={"assets/logo.png": "removed"},
             missing_patch_files={"assets/logo.png"},
             blob_errors={
@@ -5516,6 +5555,28 @@ class BlobFallbackFlowTest(unittest.TestCase):
             result["manifest_files_outside_source"], ["docs/ghost.md"]
         )
         self.assertIn("content incomplete", result["reasons"][0])
+
+    def test_non_git_diff_with_manifest_blocks_approve(self) -> None:
+        # Не-git diff: имена манифеста не сопоставимы с текстом → покрытие
+        # не доказано, approve запрещён.
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["docs/guide.md"],
+            diff="--- a/docs/guide.md\n+++ b/docs/guide.md\n@@\n+text\n",
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertEqual(result["verdict"], "reject")
+        self.assertIs(result["content_complete"], False)
+        self.assertEqual(
+            result["manifest_files_outside_source"], ["docs/guide.md"]
+        )
 
     def test_chunk_manifest_file_outside_source_blocks_approve(self) -> None:
         # Чанк-путь: манифест обещает файл, которого нет в источнике, а все

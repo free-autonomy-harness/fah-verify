@@ -878,15 +878,17 @@ def manifest_files_outside_source(
     секции не ревьюится вообще, поэтому approve при непустом результате
     запрещён (fail-closed). Имена сопоставляются literal: ``_section_path``
     уже приводит ``+++ b/<path>``/rename к пути files API.
+
+    Пустой diff или не-git текст (нет ни одной ``diff --git`` секции,
+    sentinel ``<diff>``) не даёт сопоставить манифест с источником: ни один
+    файл манифеста не доказан покрытым, поэтому возвращается весь манифест
+    (fail-closed). Иначе approve проходил бы без покрытия ни одного файла.
     """
+    names = [str(name) for name in manifest]
     present = {path for path, _segment in split_diff_files(diff)}
     if not present or present == {"<diff>"}:
-        # Не git-формат (нет ни одной ``diff --git`` секции): сопоставить
-        # имена манифеста с текстом нельзя. GitHub PR diff всегда git-
-        # формата, поэтому legacy-текст без заголовков не превращаем в
-        # ложный reject.
-        return []
-    return [str(name) for name in manifest if str(name) not in present]
+        return names
+    return [name for name in names if name not in present]
 
 
 def group_diff_chunks(
