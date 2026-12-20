@@ -6484,5 +6484,399 @@ class BlobFallbackFlowTest(unittest.TestCase):
         self.assertNotEqual(new_sha, HEAD_SHA)
 
 
+class CodeMapTest(unittest.TestCase):
+    """e3: короткая карта file:line из hunk-заголовков diff'а."""
+
+    DIFF = (
+        "diff --git a/scripts/meta_review.py b/scripts/meta_review.py\n"
+        "--- a/scripts/meta_review.py\n"
+        "+++ b/scripts/meta_review.py\n"
+        "@@ -10,3 +10,5 @@ def guard_one(:\n"
+        "+x\n"
+        "@@ -20 +22,2 @@\n"
+        "+y\n"
+        "diff --git a/tests/test_meta_review.py b/tests/test_meta_review.py\n"
+        "--- a/tests/test_meta_review.py\n"
+        "+++ b/tests/test_meta_review.py\n"
+        "@@ -100,7 +100,8 @@ class FooTest(:\n"
+        "+z\n"
+    )
+
+    def test_hunk_anchors_use_new_line_ranges_and_context(self) -> None:
+        code_map = meta_review.format_code_map(self.DIFF)
+        self.assertIn("- scripts/meta_review.py:10-14 (def guard_one(:", code_map)
+        self.assertIn("- scripts/meta_review.py:22-23", code_map)
+        self.assertIn("- tests/test_meta_review.py:100-107 (class FooTest(:", code_map)
+
+    def test_limit_and_remaining_marker(self) -> None:
+        lines = [
+            "diff --git a/big.py b/big.py",
+            "--- a/big.py",
+            "+++ b/big.py",
+        ]
+        for number in range(1, 21):
+            lines.append(f"@@ -{number},1 +{number},2 @@ def g{number}(")
+            lines.append("+x")
+        code_map = meta_review.format_code_map("\n".join(lines) + "\n")
+        entries = code_map.splitlines()
+        # 12 записей по лимиту + маркер об остатке.
+        self.assertEqual(len(entries), meta_review.CODE_MAP_MAX_ENTRIES + 1)
+        self.assertIn("ещё 8 hunk(ов) не показано", entries[-1])
+
+    def test_empty_and_non_git_diff_have_no_map(self) -> None:
+        self.assertEqual(meta_review.format_code_map(""), "")
+        self.assertEqual(
+            meta_review.format_code_map("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"),
+            "",
+        )
+        # Явная пометка вместо пустой секции в prompt'е.
+        self.assertEqual(
+            meta_review._code_map_value(""), "- (hunk-заголовков нет)"
+        )
+
+    def test_removal_only_hunk_is_skipped(self) -> None:
+        diff = (
+            "diff --git a/old.py b/old.py\n"
+            "--- a/old.py\n"
+            "+++ /dev/null\n"
+            "@@ -1,5 +0,0 @@\n"
+            "-gone\n"
+        )
+        self.assertEqual(meta_review.format_code_map(diff), "")
+
+    def test_prompt_embeds_map_and_keeps_diff_verbatim(self) -> None:
+        prompt = meta_review.build_manual_channel_prompt(
+            "MAP:\n{{CODE_MAP}}\nDIFF:\n{{DIFF}}",
+            channel_id="ch-1",
+            issue_title="",
+            issue_body="",
+            issue_repo="",
+            issue_number=0,
+            head_sha=HEAD_SHA,
+            files=["scripts/meta_review.py"],
+            diff=self.DIFF,
+            title="t",
+            body="b",
+        )
+        self.assertIn("scripts/meta_review.py:10-14", prompt)
+        # Карта добавляется РЯДОМ с diff'ом, сам diff не переписывается.
+        self.assertIn(self.DIFF, prompt)
+
+
+class ArtifactDiagnosticsTest(unittest.TestCase):
+    """e3: finish_reason/error_detail только в artifact, не в check-run."""
+
+    MODEL = "z-ai/glm-5.3-flash"
+    API_KEY = "sk-TESTSECRET-12345"
+
+    def _run_review(
+        self, llm: Any, *, env: dict[str, str] | None = None
+    ) -> tuple[FakeGH, dict]:
+        gh = FakeGH()
+        with mock.patch.dict(os.environ, env or {}, clear=True):
+            result = meta_review.review_pull(
+                gh,
+                repo=REPO,
+                pr_number=7,
+                review_api_key=self.API_KEY,
+                model=self.MODEL,
+                llm=llm,
+                sleep=lambda seconds: None,
+                retry_backoff_seconds=lambda: 7.0,
+                stream=1,
+            )
+        return gh, result
+
+    def _review(
+        self, exc: BaseException, *, env: dict[str, str] | None = None
+    ) -> tuple[FakeGH, dict]:
+        def dead_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            raise exc
+
+        return self._run_review(dead_llm, env=env)
+
+    def _annotated(
+        self, text: str, finish_reason: str = ""
+    ) -> meta_review.ReviewError:
+        exc = meta_review.ReviewError(text)
+        if finish_reason:
+            exc.finish_reason = finish_reason
+        return exc
+
+    def test_error_attempt_has_finish_reason_and_gated_detail(self) -> None:
+        exc = self._annotated(
+            "NVIDIA API: модель не выдала финальный ответ "
+            "(finish_reason=length, есть reasoning_content) — "
+            "увеличьте max_tokens",
+            "length",
+        )
+        gh, result = self._review(exc, env={"REVIEW_ERROR_DETAIL": "1"})
+        attempt = result["model_attempts"][0]
+        self.assertEqual(attempt["error_kind"], "error")
+        self.assertEqual(attempt.get("finish_reason"), "length")
+        self.assertIn("модель не выдала финальный ответ", attempt["error_detail"])
+        self.assertLessEqual(
+            len(attempt["error_detail"]), meta_review.ERROR_DETAIL_MAX_CHARS
+        )
+        # Artifact ≠ публичный check-run: текст ошибки туда не попадает.
+        summary = gh.check_runs[0]["summary"]
+        self.assertNotIn("error_detail", summary)
+        self.assertNotIn("модель не выдала финальный ответ", summary)
+
+    def test_detail_absent_without_env_gate(self) -> None:
+        exc = self._annotated("NVIDIA stream ended before completion")
+        _gh, result = self._review(exc, env={})
+        attempt = result["model_attempts"][0]
+        self.assertEqual(attempt["error_kind"], "error")
+        self.assertNotIn("error_detail", attempt)
+        self.assertNotIn("finish_reason", attempt)
+
+    def test_detail_redacts_secrets_and_is_capped(self) -> None:
+        exc = self._annotated(
+            "NVIDIA SSE: invalid event payload: key=sk-TESTSECRET-12345 "
+            "Bearer sk-TESTSECRET-12345 " + "x" * 400
+        )
+        _gh, result = self._review(exc, env={"REVIEW_ERROR_DETAIL": "1"})
+        detail = result["model_attempts"][0]["error_detail"]
+        self.assertNotIn(self.API_KEY, detail)
+        self.assertNotIn("x" * 200, detail)
+        self.assertIn("[REDACTED]", detail)
+        self.assertLessEqual(len(detail), meta_review.ERROR_DETAIL_MAX_CHARS)
+        self.assertNotIn("\n", detail)
+
+    def test_timeout_attempt_keeps_finish_reason_without_detail(self) -> None:
+        exc = TimeoutError("NVIDIA stream deadline exceeded")
+        exc.finish_reason = "stop"
+        _gh, result = self._review(exc)
+        attempt = result["model_attempts"][0]
+        self.assertEqual(attempt["error_kind"], "timeout")
+        self.assertEqual(attempt.get("finish_reason"), "stop")
+        # Текст исключения — для kind=error, не для timeout.
+        self.assertNotIn("error_detail", attempt)
+
+    def test_eof_and_empty_answer_carry_finish_reason_from_stream(self) -> None:
+        eof_lines = [
+            b'data: {"choices": [{"delta": {"content": "partial"}}]}\n',
+            b"\n",
+        ]
+        with mock.patch(
+            "urllib.request.urlopen",
+            lambda req, timeout=0: FakeSSEResponse(eof_lines),
+        ):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        eof_exc = ctx.exception
+        self.assertIn("ended before completion", str(eof_exc))
+        _gh, result = self._review(eof_exc, env={"REVIEW_ERROR_DETAIL": "1"})
+        self.assertIn(
+            "ended before completion",
+            result["model_attempts"][0]["error_detail"],
+        )
+
+        length_lines = [
+            b'data: {"choices": [{"delta": {}, "finish_reason": "length"}]}\n',
+            b"\n",
+        ]
+        with mock.patch(
+            "urllib.request.urlopen",
+            lambda req, timeout=0: FakeSSEResponse(length_lines),
+        ):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("key", prompt="p", model="m")
+        self.assertEqual(getattr(ctx.exception, "finish_reason", ""), "length")
+
+    def test_successful_answer_carries_finish_reason_in_artifact(self) -> None:
+        # T1: проверка идёт до artifact (model_attempts), а не только до
+        # атрибута возвращённого ответа: удаление success-entry логики
+        # в _run_review_unit делает тест красным.
+        answer = meta_review.Completion(
+            json.dumps({"verdict": "approve", "reasons": ["ок"]})
+        )
+        answer.finish_reason = "stop"
+        self.assertIsInstance(answer, str)
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            return answer
+
+        gh, result = self._run_review(llm)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["model_attempts"][0].get("finish_reason"), "stop")
+        # Artifact ≠ публичный check-run.
+        self.assertNotIn("finish_reason", gh.check_runs[0]["summary"])
+
+    def test_transport_break_after_final_chunk_keeps_finish_reason(self) -> None:
+        # H1: обрыв транспорта ПОСЛЕ чанка с finish_reason не должен терять
+        # последний известный finish_reason.
+        lines = [
+            b'data: {"choices": [{"delta": {"content": "x"}, "finish_reason": "length"}]}\n',
+            b"\n",
+            http.client.IncompleteRead(b"cut"),
+        ]
+
+        def streamed_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            with mock.patch(
+                "urllib.request.urlopen",
+                lambda req, timeout=0: FakeSSEResponse(lines),
+            ):
+                return meta_review.call_nvidia(
+                    api_key, prompt=prompt, model=model, **kwargs
+                )
+
+        _gh, result = self._run_review(streamed_llm)
+        attempt = result["model_attempts"][0]
+        self.assertEqual(attempt["error_kind"], "stream_interrupted")
+        self.assertEqual(attempt.get("finish_reason"), "length")
+
+    def test_invalid_payload_after_final_chunk_keeps_finish_reason(self) -> None:
+        # H1 (вторая дыра): ReviewError из _iter_sse_events тоже аннотируется.
+        lines = [
+            b'data: {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}\n',
+            b"\n",
+            b"data: not-json\n",
+            b"\n",
+        ]
+
+        def streamed_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            with mock.patch(
+                "urllib.request.urlopen",
+                lambda req, timeout=0: FakeSSEResponse(lines),
+            ):
+                return meta_review.call_nvidia(
+                    api_key, prompt=prompt, model=model, **kwargs
+                )
+
+        _gh, result = self._run_review(streamed_llm)
+        attempt = result["model_attempts"][0]
+        self.assertEqual(attempt["error_kind"], "error")
+        self.assertEqual(attempt.get("finish_reason"), "stop")
+
+    def test_timeout_after_final_chunk_keeps_finish_reason(self) -> None:
+        # Обрыв по дедлайну ПОСЛЕ чанка с finish_reason: timeout-обёртка
+        # call_nvidia должна перенести аннотацию в новый ReviewError.
+        lines = [
+            b'data: {"choices": [{"delta": {"content": "x"}, "finish_reason": "length"}]}\n',
+            b"\n",
+        ]
+
+        class TickingResponse(FakeSSEResponse):
+            def __init__(self, rows: list[object], step: list[float]) -> None:
+                super().__init__(rows)
+                self.step = step
+
+            def readline(self) -> bytes:
+                # Каждый readline двигает часы за дедлайн (attempt timeout
+                # в _run_review_unit ≤ 900 с при дефолтном бюджете).
+                self.step[0] += 1000.0
+                return super().readline()
+
+        def streamed_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            step = [0.0]
+            with mock.patch(
+                "urllib.request.urlopen",
+                lambda req, timeout=0: TickingResponse(lines, step),
+            ):
+                return meta_review.call_nvidia(
+                    api_key, prompt=prompt, model=model, clock=lambda: step[0], **kwargs
+                )
+
+        _gh, result = self._run_review(streamed_llm)
+        attempt = result["model_attempts"][0]
+        self.assertEqual(attempt["error_kind"], "timeout")
+        self.assertEqual(attempt.get("finish_reason"), "length")
+
+    def test_urlerror_after_final_chunk_keeps_finish_reason(self) -> None:
+        # URLError уже после чанка с finish_reason: URLError-обёртка
+        # call_nvidia должна перенести аннотацию в новый ReviewError.
+        lines = [
+            b'data: {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}\n',
+            b"\n",
+            urllib.error.URLError("connection reset by peer"),
+        ]
+
+        def streamed_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            with mock.patch(
+                "urllib.request.urlopen",
+                lambda req, timeout=0: FakeSSEResponse(lines),
+            ):
+                return meta_review.call_nvidia(
+                    api_key, prompt=prompt, model=model, **kwargs
+                )
+
+        _gh, result = self._run_review(streamed_llm)
+        attempt = result["model_attempts"][0]
+        self.assertEqual(attempt["error_kind"], "error")
+        self.assertEqual(attempt.get("finish_reason"), "stop")
+
+    def test_parse_error_keeps_finish_reason_and_gated_detail(self) -> None:
+        # H2: самый частый кейс — finish_reason=length + обрезанный JSON.
+        answer = meta_review.Completion('{"verdict": "approve" "reasons": ["ок"]}')
+        answer.finish_reason = "length"
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            return answer
+
+        _gh, gated = self._run_review(llm, env={"REVIEW_ERROR_DETAIL": "1"})
+        attempt = gated["model_attempts"][0]
+        self.assertEqual(attempt["error_kind"], "parse_error")
+        self.assertEqual(attempt.get("finish_reason"), "length")
+        self.assertIn("not valid JSON", attempt.get("error_detail") or "")
+        self.assertLessEqual(
+            len(attempt["error_detail"]), meta_review.ERROR_DETAIL_MAX_CHARS
+        )
+
+        # Без гейта текст ошибки не пишется, finish_reason остаётся.
+        _gh, plain = self._run_review(llm, env={})
+        attempt = plain["model_attempts"][0]
+        self.assertEqual(attempt.get("finish_reason"), "length")
+        self.assertNotIn("error_detail", attempt)
+
+    def test_diff_source_remains_pull_diff(self) -> None:
+        # T2: счётчик реальных вызовов get_pull_diff, а не тавтология
+        # hasattr(FakeGH, "compare"): при переключении на compare счётчик
+        # станет 0 и тест упадёт.
+        marker = "+UNIQUE-PULL-DIFF-MARKER"
+
+        class CountingGH(FakeGH):
+            def __init__(self, **kwargs: object) -> None:
+                super().__init__(**kwargs)
+                self.diff_calls = 0
+
+            def get_pull_diff(self, repo: str, number: int) -> str:
+                self.diff_calls += 1
+                return super().get_pull_diff(repo, number)
+
+        gh = CountingGH(
+            diff=(
+                "diff --git a/scripts/prompt.md b/scripts/prompt.md\n"
+                "--- a/scripts/prompt.md\n"
+                "+++ b/scripts/prompt.md\n"
+                "@@ -1 +1 @@\n"
+                "-rule\n"
+                f"{marker}\n"
+            )
+        )
+        prompts: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            result = meta_review.review_pull(
+                gh,
+                repo=REPO,
+                pr_number=7,
+                review_api_key="secret",
+                model=self.MODEL,
+                llm=llm,
+                stream=1,
+            )
+        # e2 не включён: источник diff'а — прежний GET pulls/{n} (diff),
+        # ровно один вызов на ревью.
+        self.assertEqual(gh.diff_calls, 1)
+        self.assertIn(marker, prompts[0])
+        self.assertEqual(result["verdict"], "approve")
+
+
 if __name__ == "__main__":
     unittest.main()

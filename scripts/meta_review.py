@@ -194,6 +194,18 @@ MAX_TITLE_CHARS = 500
 MAX_BODY_CHARS = 4_000
 MAX_REASONS = 5
 MAX_REASON_CHARS = 300
+# Диагностика обрывов LLM (VERIFY17_TIMEOUT_ANALYSIS §3 e3): finish_reason
+# попытки и текст исключения для kind=error попадают ТОЛЬКО в artifact JSON
+# (model_attempts), не в публичный check-run/комментарий. Текст ошибки
+# включается явным env-флагом (REVIEW_ERROR_DETAIL=1/true/yes/on) и всегда
+# проходит redaction + обрезку до ERROR_DETAIL_MAX_CHARS.
+ERROR_DETAIL_ENV = "REVIEW_ERROR_DETAIL"
+ERROR_DETAIL_MAX_CHARS = 120
+# Короткая карта кода для prompt'а (e3): hunk-заголовки показанного diff'а
+# дают новые номера строк, на которые ревьюер ссылается в reasons как
+# path:line. Карта не заменяет diff и ничего из него не убирает.
+CODE_MAP_MAX_ENTRIES = 12
+CODE_MAP_CONTEXT_CHARS = 80
 API_TIMEOUT = 60
 # Большой kernel diff + reasoning-модель не укладывается в 180 с (живой факт
 # 2026-12-11, PR#59: read timeout и на minimax, и на glm). 10 минут в пределах
@@ -238,6 +250,19 @@ class BlobContentError(ReviewError):
     станет пригодным при повторе, поэтому файл остаётся НЕ покрытым и в
     неусечённом diff-пути (approve запрещён), а не только на truncation.
     """
+
+
+class Completion(str):
+    """Ответ LLM с finish_reason для artifact-диагностики (e3).
+
+    str-подкласс: все потребители (parse_verdict, форматирование, сравнения
+    в тестах) работают как с обычной строкой; ``_run_review_unit`` читает
+    ``finish_reason`` через getattr и пишет его в model_attempts (artifact),
+    а не в публичный check-run. Обычная строка от fake-LLM в тестах валидна:
+    атрибута нет → диагностика просто пустая.
+    """
+
+    finish_reason: str = ""
 
 
 class NvidiaHTTPError(ReviewError):
@@ -1002,6 +1027,52 @@ def split_diff_files(diff: str) -> list[tuple[str, str]]:
     return sections
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
+
+
+def format_code_map(diff: str, *, limit: int = CODE_MAP_MAX_ENTRIES) -> str:
+    """Короткая карта ``file:line`` по hunk-заголовкам показанного diff'а.
+
+    Новые номера строк (``+start,count`` из ``@@``) дают ревьюеру якоря для
+    ссылок в reasons: ``path:12-34 (контекст функции из заголовка)``.
+    Только показанная часть diff (при усечении карта честно неполная), не
+    больше ``limit`` записей + строка «ещё N». Пустой/не-git diff → "".
+    """
+    entries: list[str] = []
+    total = 0
+    for path, segment in split_diff_files(diff or ""):
+        if path in ("<preamble>", "<diff>"):
+            continue
+        for line in segment.splitlines():
+            match = _HUNK_HEADER_RE.match(line)
+            if match is None:
+                continue
+            start = int(match.group(1))
+            count = int(match.group(2) or "1")
+            if count <= 0:
+                # Чистое удаление: новых строк нет, якорь на пустой диапазон
+                # бесполезен (манифест файла и так виден в FILES).
+                continue
+            total += 1
+            if len(entries) >= limit:
+                continue
+            span = f"{start}" if count == 1 else f"{start}-{start + count - 1}"
+            context = re.sub(r"\s+", " ", match.group(3)).strip()
+            context = context[:CODE_MAP_CONTEXT_CHARS]
+            suffix = f" ({context})" if context else ""
+            entries.append(f"- {path}:{span}{suffix}")
+    if not entries:
+        return ""
+    if total > len(entries):
+        entries.append(f"- … ещё {total - len(entries)} hunk(ов) не показано")
+    return "\n".join(entries)
+
+
+def _code_map_value(diff_text: str) -> str:
+    """Значение ``{{CODE_MAP}}``: карта или явная пометка об отсутствии."""
+    return format_code_map(diff_text) or "- (hunk-заголовков нет)"
+
+
 def manifest_files_outside_source(
     manifest: Iterable[str], diff: str
 ) -> list[str]:
@@ -1669,6 +1740,7 @@ def build_prompt(
     values: dict[str, str] = {
         "LESSON_JSON": lesson_json,
         "DIFF": diff_text,
+        "CODE_MAP": _code_map_value(diff_text),
         "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
         "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
     }
@@ -1697,6 +1769,7 @@ def build_kernel_prompt(
     values: dict[str, str] = {
         "ISSUE": issue_text,
         "DIFF": diff_text,
+        "CODE_MAP": _code_map_value(diff_text),
         "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
         "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
     }
@@ -1724,6 +1797,7 @@ def build_target_register_prompt(
     values: dict[str, str] = {
         "ISSUE": issue_text,
         "DIFF": diff_text,
+        "CODE_MAP": _code_map_value(diff_text),
         "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
         "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
         "ALIAS": alias,
@@ -1773,6 +1847,7 @@ def build_manual_channel_prompt(
             "FILES": files_text,
             "ISSUE": issue_text,
             "DIFF": diff_text,
+            "CODE_MAP": _code_map_value(diff_text),
             "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
             "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
         },
@@ -1883,6 +1958,77 @@ def _sanitized_error(exc: BaseException, status: int | None, kind: str) -> str:
     if status is not None:
         return f"{type(exc).__name__} status={status} kind={kind}"
     return f"{type(exc).__name__} kind={kind}"
+
+
+# Секрет-подобные фрагменты, которые могли попасть в текст исключения из
+# upstream-ответа/URL/заголовков: вырезаются ДО обрезки до лимита.
+_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[^\s,;\"']+")
+_SECRET_PREFIX_RES = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{4,}"),
+    re.compile(r"\bnvapi-[A-Za-z0-9_-]{4,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{8,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"),
+)
+# Длинный непрерывный токен (base64/hex/ключ) без пробелов: даже без
+# известного префикса это не должно уехать в artifact.
+_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_+/=-]{32,}")
+
+
+def _error_detail_enabled() -> bool:
+    """Env-гейт artifact-диагностики: только явное истинное значение."""
+    return os.environ.get(ERROR_DETAIL_ENV, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _redact_error_text(text: object, *, secrets: Iterable[str] = ()) -> str:
+    """Текст исключения для artifact: redaction, одна строка, ≤ лимита.
+
+    Порядок: точные значения известных секретов → Bearer-заголовок →
+    известные префиксы ключей → длинные токены → control-символы/пробелы.
+    Только после redaction текст обрезается до ``ERROR_DETAIL_MAX_CHARS``,
+    иначе обрезка могла бы разрезать ключ на «безопасный» хвост.
+    """
+    out = str(text or "")
+    for secret in secrets:
+        value = str(secret or "")
+        if len(value) >= 8:
+            out = out.replace(value, "[REDACTED]")
+    out = _BEARER_RE.sub(r"\1 [REDACTED]", out)
+    for pattern in _SECRET_PREFIX_RES:
+        out = pattern.sub("[REDACTED]", out)
+    out = _LONG_TOKEN_RE.sub("[REDACTED]", out)
+    out = re.sub(r"[\x00-\x1f\x7f]+", " ", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    if len(out) > ERROR_DETAIL_MAX_CHARS:
+        out = out[: ERROR_DETAIL_MAX_CHARS - 1] + "…"
+    return out
+
+
+def _annotate_finish_reason(
+    exc: BaseException, finish_reason: str
+) -> BaseException:
+    """Приложить ``finish_reason`` к исключению для artifact-диагностики.
+
+    Атрибут читается в ``_run_review_unit``; текст ошибки не меняется, так
+    что поведение/сообщения прежние. Непустое значение ставится всегда,
+    даже для TimeoutError: обрыв ПОСЛЕ финального чанка важно отличить от
+    обрыва без единого финального чанка.
+    """
+    if finish_reason:
+        try:
+            exc.finish_reason = finish_reason  # type: ignore[attr-defined]
+        except (AttributeError, TypeError):
+            pass
+    return exc
+
+
+def _finish_reason_of(exc: BaseException) -> str:
+    value = getattr(exc, "finish_reason", "")
+    return value[:64] if isinstance(value, str) and value else ""
 
 
 def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
@@ -2009,8 +2155,22 @@ def _stream_completion(
     finish_reason = ""
     reasoning_seen = False
     if clock() >= deadline:
-        raise TimeoutError("NVIDIA stream deadline exceeded")
-    for event in _iter_sse_events(resp):
+        raise _annotate_finish_reason(
+            TimeoutError("NVIDIA stream deadline exceeded"), finish_reason
+        )
+
+    def _events() -> Iterable[dict[str, Any]]:
+        # H1: последний известный finish_reason не теряется, если поток
+        # оборвался (readline: IncompleteRead/reset) или payload невалиден
+        # ПОСЛЕ финального чанка: исключение аннотируется на выходе из
+        # итератора, а finish_reason читается из объемлющего scope.
+        try:
+            yield from _iter_sse_events(resp)
+        except Exception as exc:
+            _annotate_finish_reason(exc, finish_reason)
+            raise
+
+    for event in _events():
         name = str(event.get("event") or "message")
         data = event.get("data")
         if not isinstance(data, dict):
@@ -2034,13 +2194,21 @@ def _stream_completion(
                 message = data.get("message")
             message_text = str(message) if message is not None else ""
             if isinstance(code, int) and not isinstance(code, bool):
-                raise NvidiaHTTPError(code, message_text)
+                raise _annotate_finish_reason(
+                    NvidiaHTTPError(code, message_text), finish_reason
+                )
             if isinstance(code, str) and code.strip().isdigit():
                 # upstream иногда отдаёт code строкой ("504"): не терять
                 # http_5xx-классификацию и retry.
-                raise NvidiaHTTPError(int(code.strip()), message_text)
-            raise ReviewError(
-                f"NVIDIA stream error: {payload_type}: {message_text[:200]}"
+                raise _annotate_finish_reason(
+                    NvidiaHTTPError(int(code.strip()), message_text),
+                    finish_reason,
+                )
+            raise _annotate_finish_reason(
+                ReviewError(
+                    f"NVIDIA stream error: {payload_type}: {message_text[:200]}"
+                ),
+                finish_reason,
             )
         choices = data.get("choices")
         if choices:
@@ -2065,9 +2233,13 @@ def _stream_completion(
         # Пустые usage/keep-alive чанки тоже проверяются: дедлайн не должен
         # обходиться через continue.
         if clock() >= deadline:
-            raise TimeoutError("NVIDIA stream deadline exceeded")
+            raise _annotate_finish_reason(
+                TimeoutError("NVIDIA stream deadline exceeded"), finish_reason
+            )
     if not finish_reason:
-        raise ReviewError("NVIDIA stream ended before completion")
+        raise _annotate_finish_reason(
+            ReviewError("NVIDIA stream ended before completion"), finish_reason
+        )
     return "".join(parts).strip(), finish_reason, reasoning_seen
 
 
@@ -2174,39 +2346,63 @@ def call_nvidia(
         body = exc.read().decode("utf-8", "replace")
         raise NvidiaHTTPError(exc.code, body) from exc
     except (TimeoutError, socket.timeout) as exc:
-        raise ReviewError(f"NVIDIA API unavailable: timed out: {exc}") from exc
+        raise _annotate_finish_reason(
+            ReviewError(f"NVIDIA API unavailable: timed out: {exc}"),
+            _finish_reason_of(exc),
+        ) from exc
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-            raise ReviewError(
-                f"NVIDIA API unavailable: timed out: {exc.reason}"
+            raise _annotate_finish_reason(
+                ReviewError(f"NVIDIA API unavailable: timed out: {exc.reason}"),
+                _finish_reason_of(exc),
             ) from exc
         if isinstance(exc.reason, (http.client.HTTPException, ConnectionResetError)):
             # Обрыв на этапе urlopen/getresponse (urllib заворачивает его в
             # URLError.reason): та же retryable-классификация, что mid-stream.
-            raise ReviewError(
-                "NVIDIA API stream interrupted: "
-                f"{type(exc.reason).__name__}: {exc.reason}"
+            raise _annotate_finish_reason(
+                ReviewError(
+                    "NVIDIA API stream interrupted: "
+                    f"{type(exc.reason).__name__}: {exc.reason}"
+                ),
+                _finish_reason_of(exc),
             ) from exc
-        raise ReviewError(f"NVIDIA API unavailable: {exc.reason}") from exc
+        raise _annotate_finish_reason(
+            ReviewError(f"NVIDIA API unavailable: {exc.reason}"),
+            _finish_reason_of(exc),
+        ) from exc
     except json.JSONDecodeError as exc:
-        raise ReviewError(f"NVIDIA API returned invalid JSON: {exc}") from exc
+        raise _annotate_finish_reason(
+            ReviewError(f"NVIDIA API returned invalid JSON: {exc}"),
+            _finish_reason_of(exc),
+        ) from exc
     except (http.client.HTTPException, ConnectionResetError) as exc:
         # IncompleteRead/RemoteDisconnected и прочие обрывы потока: ReviewError
         # с префиксом, который _llm_error_diagnostic считает retryable
-        # (stream_interrupted) — один повтор той же модели.
-        raise ReviewError(
-            f"NVIDIA API stream interrupted: {type(exc).__name__}: {exc}"
+        # (stream_interrupted) — один повтор той же модели. H1: finish_reason,
+        # полученный до обрыва, переносится в новое исключение.
+        raise _annotate_finish_reason(
+            ReviewError(
+                f"NVIDIA API stream interrupted: {type(exc).__name__}: {exc}"
+            ),
+            _finish_reason_of(exc),
         ) from exc
     content = content.strip()
     if not content:
         if finish_reason == "length" or reasoning_seen:
-            raise ReviewError(
-                "NVIDIA API: модель не выдала финальный ответ "
-                f"(finish_reason={finish_reason or 'unknown'}, есть reasoning_content) — "
-                "увеличьте max_tokens или используйте модель без длинного рассуждения"
+            raise _annotate_finish_reason(
+                ReviewError(
+                    "NVIDIA API: модель не выдала финальный ответ "
+                    f"(finish_reason={finish_reason or 'unknown'}, есть reasoning_content) — "
+                    "увеличьте max_tokens или используйте модель без длинного рассуждения"
+                ),
+                finish_reason,
             )
-        raise ReviewError("NVIDIA API returned an empty answer")
-    return content
+        raise _annotate_finish_reason(
+            ReviewError("NVIDIA API returned an empty answer"), finish_reason
+        )
+    answer = Completion(content)
+    answer.finish_reason = finish_reason
+    return answer
 
 
 # Имя модели NVIDIA-маршрута: сегменты [A-Za-z0-9][A-Za-z0-9._-]* через "/".
@@ -2695,18 +2891,32 @@ def _run_review_unit(
                 sanitized = _sanitized_error(exc, status, kind)
                 last_exc = exc
                 last_detail = sanitized
-                attempts.append(
-                    {
-                        "model": attempt_model,
-                        "stream": attempt_stream,
-                        "attempt": model_attempt,
-                        "ok": False,
-                        "duration_ms": _duration_ms(attempt_started),
-                        "error": sanitized,
-                        "error_status": status,
-                        "error_kind": kind,
-                    }
-                )
+                attempt_entry: dict[str, Any] = {
+                    "model": attempt_model,
+                    "stream": attempt_stream,
+                    "attempt": model_attempt,
+                    "ok": False,
+                    "duration_ms": _duration_ms(attempt_started),
+                    "error": sanitized,
+                    "error_status": status,
+                    "error_kind": kind,
+                }
+                # e3: finish_reason и (env-gated) текст исключения для
+                # kind=error идут ТОЛЬКО в artifact JSON. _format_attempts_
+                # summary выбирает поля явно, поэтому в публичный check-run
+                # они не попадают.
+                finish_reason = _finish_reason_of(exc)
+                if finish_reason:
+                    attempt_entry["finish_reason"] = finish_reason
+                if kind == "error" and _error_detail_enabled():
+                    attempt_entry["error_detail"] = _redact_error_text(
+                        str(exc),
+                        secrets=(
+                            review_api_key,
+                            os.environ.get("SUBQ_API_KEY", ""),
+                        ),
+                    )
+                attempts.append(attempt_entry)
                 print(
                     f"meta_review: model {attempt_model} "
                     f"attempt={model_attempt} unavailable: {sanitized}",
@@ -2767,18 +2977,32 @@ def _run_review_unit(
                 sanitized = _sanitized_error(exc, None, "parse_error")
                 last_exc = exc
                 last_detail = sanitized
-                attempts.append(
-                    {
-                        "model": attempt_model,
-                        "stream": attempt_stream,
-                        "attempt": model_attempt,
-                        "ok": False,
-                        "duration_ms": _duration_ms(attempt_started),
-                        "error": sanitized,
-                        "error_status": None,
-                        "error_kind": "parse_error",
-                    }
-                )
+                parse_entry: dict[str, Any] = {
+                    "model": attempt_model,
+                    "stream": attempt_stream,
+                    "attempt": model_attempt,
+                    "ok": False,
+                    "duration_ms": _duration_ms(attempt_started),
+                    "error": sanitized,
+                    "error_status": None,
+                    "error_kind": "parse_error",
+                }
+                # H2: ответ получен, но не разобран. Самый частый случай —
+                # finish_reason=length + обрезанный JSON: finish_reason
+                # сохраняется в artifact, текст ошибки парсинга (в нём бывает
+                # фрагмент ответа модели) — только при env-гейте, redacted.
+                answer_finish = getattr(answer, "finish_reason", "")
+                if isinstance(answer_finish, str) and answer_finish:
+                    parse_entry["finish_reason"] = answer_finish[:64]
+                if _error_detail_enabled():
+                    parse_entry["error_detail"] = _redact_error_text(
+                        str(exc),
+                        secrets=(
+                            review_api_key,
+                            os.environ.get("SUBQ_API_KEY", ""),
+                        ),
+                    )
+                attempts.append(parse_entry)
                 print(
                     f"meta_review: model {attempt_model} "
                     f"attempt={model_attempt} returned an "
@@ -2786,15 +3010,19 @@ def _run_review_unit(
                     file=sys.stderr,
                 )
                 break
-            attempts.append(
-                {
-                    "model": attempt_model,
-                    "stream": attempt_stream,
-                    "attempt": model_attempt,
-                    "ok": True,
-                    "duration_ms": _duration_ms(attempt_started),
-                }
-            )
+            success_entry: dict[str, Any] = {
+                "model": attempt_model,
+                "stream": attempt_stream,
+                "attempt": model_attempt,
+                "ok": True,
+                "duration_ms": _duration_ms(attempt_started),
+            }
+            # e3: finish_reason успешного ответа — тоже artifact-диагностика
+            # (например, stop при пустом reasoning-ответе).
+            answer_finish = getattr(answer, "finish_reason", "")
+            if isinstance(answer_finish, str) and answer_finish:
+                success_entry["finish_reason"] = answer_finish[:64]
+            attempts.append(success_entry)
             return {
                 "verdict": verdict,
                 "reasons": reasons,

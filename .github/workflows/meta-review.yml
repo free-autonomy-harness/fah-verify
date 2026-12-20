@@ -483,6 +483,12 @@ jobs:
           REVIEW_BUDGET_SECONDS: '2100'
           REVIEW_LLM_TIMEOUT: '900'
           REVIEW_PUBLISH_RESERVE_SECONDS: '60'
+          # e3 (VERIFY17_TIMEOUT_ANALYSIS): текст исключения для kind=error
+          # и parse_error пишется в artifact JSON (model_attempts), не в
+          # check-run; redaction + ≤120 символов. Флаг действует во всех
+          # прогонах workflow, пока эта строка не убрана. finish_reason
+          # пишется всегда, без флага.
+          REVIEW_ERROR_DETAIL: '1'
           REPO: ${{ steps.pr.outputs.repo }}
           PR: ${{ steps.pr.outputs.pr }}
           HEAD_SHA: ${{ steps.pr.outputs.sha }}
