@@ -623,6 +623,69 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      # T130-wiring: reject meta-review порождает fix-задачу kind=meta-review
+      # (task-spec, fah-work#81) -- artifact'ом, БЕЗ создания issue/лейблов:
+      # спеку потребляет task-runner. approve/unavailable задачи не дают.
+      # Вердикт читается из result JSON, а не из conclusion check-run'а:
+      # reject и unavailable оба публикуют failure.
+      - name: Read meta-review verdict
+        id: verdict
+        if: always()
+        run: |
+          # base_sha перед записью в $GITHUB_OUTPUT валидируется как exact
+          # 40-hex: перевод строки из JSON подделал бы соседние outputs.
+          if [ -f meta-review-result.json ]; then
+            python3 - "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import re
+          import sys
+
+          try:
+              with open("meta-review-result.json", encoding="utf-8") as fh:
+                  data = json.load(fh)
+          except Exception:  # noqa: BLE001 -- битый отчёт не должен ронять job
+              data = {}
+          if not isinstance(data, dict):
+              data = {}
+          verdict = str(data.get("verdict") or "").strip().lower()
+          base_sha = str(data.get("base_sha") or "")
+          if re.fullmatch(r"[0-9a-f]{40}", base_sha) is None:
+              base_sha = ""
+          with open(sys.argv[1], "a", encoding="utf-8") as out:
+              out.write("reject=%s\n" % ("true" if verdict == "reject" else "false"))
+              out.write("base_sha=%s\n" % base_sha)
+          PY
+          else
+            printf 'reject=false\nbase_sha=\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build meta-review task-spec
+        id: task
+        if: always() && steps.verdict.outputs.reject == 'true'
+        env:
+          REPO: ${{ steps.pr.outputs.repo }}
+          PR: ${{ steps.pr.outputs.pr }}
+          BASE_SHA: ${{ steps.verdict.outputs.base_sha }}
+        run: |
+          # meta_review_task.py сам маскирует значения (секрет-формы и
+          # env-значения секрет-имён) и печатает только имена/причины без
+          # секретов. Секретов в env шага нет -- только координаты PR.
+          python scripts/meta_review_task.py \
+            --input meta-review-result.json \
+            --repo "$REPO" \
+            --pr "$PR" \
+            --base-sha "$BASE_SHA" \
+            --out out/meta-review-task.json
+
+      - name: Upload meta-review task
+        if: always() && steps.verdict.outputs.reject == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: meta-review-task
+          path: out/meta-review-task.json
+          if-no-files-found: ignore
+          retention-days: 30
+
       # Освобождение lease ПОСЛЕ всего ревью (в т.ч. при падении): lease
       # держится на время работы, а не до неё, иначе взаимного исключения
       # потоков нет. always() — release и при падении/отмене job; сбой

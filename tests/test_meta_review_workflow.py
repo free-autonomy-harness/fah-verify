@@ -841,5 +841,137 @@ class ResolveCoordinatesScriptTest(unittest.TestCase):
         self.assertIn("unsupported event", proc.stderr)
 
 
+class MetaReviewTaskArtifactTest(unittest.TestCase):
+    """T130-wiring: reject -> task-spec artifact, без issue и без секретов."""
+
+    VERDICT = "Read meta-review verdict"
+    BUILD = "Build meta-review task-spec"
+    UPLOAD = "Upload meta-review task"
+
+    def test_artifact_steps_run_only_on_reject(self) -> None:
+        doc = _workflow()
+        for name in (self.BUILD, self.UPLOAD):
+            condition = str(_step(doc, name).get("if") or "")
+            # always(): Review PR на reject завершается ненулевым кодом.
+            self.assertIn("always()", condition, name)
+            # Только reject: approve/unavailable шаг не запускают.
+            self.assertIn(
+                "steps.verdict.outputs.reject == 'true'", condition, name
+            )
+
+    def test_artifact_is_uploaded_with_contract_name(self) -> None:
+        upload = _step(_workflow(), self.UPLOAD)
+        with_values = upload["with"]
+        self.assertEqual(with_values["name"], "meta-review-task")
+        self.assertIn("out/meta-review-task.json", with_values["path"])
+        # Нет spec'а (reject без findings) -- upload не падает.
+        self.assertEqual(with_values["if-no-files-found"], "ignore")
+
+    def test_build_step_invokes_producer_with_result_and_pr(self) -> None:
+        build = _step(_workflow(), self.BUILD)
+        run = build["run"]
+        self.assertIn("python scripts/meta_review_task.py", run)
+        self.assertIn("--input meta-review-result.json", run)
+        self.assertIn('--repo "$REPO"', run)
+        self.assertIn('--pr "$PR"', run)
+        self.assertIn("--out out/meta-review-task.json", run)
+        env = build["env"]
+        self.assertEqual(env["REPO"], "${{ steps.pr.outputs.repo }}")
+        self.assertEqual(env["PR"], "${{ steps.pr.outputs.pr }}")
+
+    def test_base_sha_is_passed(self) -> None:
+        doc = _workflow()
+        verdict = _step(doc, self.VERDICT)
+        # base_sha берётся из result JSON (PR-объект уже прочитан ревьюером)...
+        self.assertIn("base_sha", verdict["run"])
+        build = _step(doc, self.BUILD)
+        # ...и передаётся producer'у явно: контракт work#81 требует base_sha.
+        self.assertEqual(
+            build["env"]["BASE_SHA"], "${{ steps.verdict.outputs.base_sha }}"
+        )
+        self.assertIn('--base-sha "$BASE_SHA"', build["run"])
+
+    def test_no_issue_creation_or_labels(self) -> None:
+        doc = _workflow()
+        for name in (self.VERDICT, self.BUILD, self.UPLOAD):
+            blob = json.dumps(_step(doc, name)).lower()
+            self.assertNotIn("gh issue", blob, name)
+            self.assertNotIn("/issues", blob, name)
+            self.assertNotIn("issues: write", blob, name)
+            self.assertNotIn("add-labels", blob, name)
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("issues: write", text)
+        self.assertNotIn("toJSON(secrets)", text)
+
+    def test_task_steps_take_no_secrets_only_names(self) -> None:
+        doc = _workflow()
+        for name in (self.VERDICT, self.BUILD, self.UPLOAD):
+            blob = json.dumps(_step(doc, name))
+            self.assertNotIn("secrets.", blob, name)
+            self.assertNotIn("${{ secrets", blob, name)
+
+
+class MetaReviewVerdictScriptTest(unittest.TestCase):
+    """Функциональный контракт verdict-шага: reject/base_sha в outputs."""
+
+    BASE_SHA = "b" * 40
+
+    def _run(self, result: object) -> dict[str, str]:
+        script = _step(_workflow(), "Read meta-review verdict")["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            if result is not None:
+                raw = result if isinstance(result, str) else json.dumps(result)
+                (tmp_path / "meta-review-result.json").write_text(
+                    raw, encoding="utf-8"
+                )
+            output = tmp_path / "output"
+            output.write_text("")
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GITHUB_OUTPUT": str(output),
+            }
+            proc = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script],
+                cwd=tmp_path,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return dict(
+                line.split("=", 1)
+                for line in output.read_text().splitlines()
+                if "=" in line
+            )
+
+    def test_reject_sets_reject_and_base_sha(self) -> None:
+        outputs = self._run(
+            {"verdict": "reject", "base_sha": self.BASE_SHA, "reasons": ["x"]}
+        )
+        self.assertEqual(outputs, {"reject": "true", "base_sha": self.BASE_SHA})
+
+    def test_approve_and_unavailable_do_not_trigger(self) -> None:
+        for verdict in ("approve", "unavailable", ""):
+            with self.subTest(verdict=verdict):
+                outputs = self._run(
+                    {"verdict": verdict, "base_sha": self.BASE_SHA}
+                )
+                self.assertEqual(outputs["reject"], "false")
+
+    def test_missing_or_broken_result_is_safe(self) -> None:
+        for result in (None, "not json", "[1, 2]"):
+            with self.subTest(result=result):
+                outputs = self._run(result)
+                self.assertEqual(outputs, {"reject": "false", "base_sha": ""})
+
+    def test_base_sha_injection_is_rejected(self) -> None:
+        outputs = self._run(
+            {"verdict": "reject", "base_sha": self.BASE_SHA + "\nreject=false"}
+        )
+        # Invalid base_sha отброшен целиком, подделанной строки в outputs нет.
+        self.assertEqual(outputs, {"reject": "true", "base_sha": ""})
+
+
 if __name__ == "__main__":
     unittest.main()
