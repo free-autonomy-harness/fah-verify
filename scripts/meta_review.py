@@ -413,8 +413,12 @@ class GitHub:
         if isinstance(content, str) and encoding == "base64":
             # content == "" при encoding base64 — валидный пустой файл:
             # это значение поля, а не его отсутствие (encoding none у
-            # слишком больших файлов сюда не попадает).
-            return _decode_blob_text(path, content)
+            # слишком больших файлов сюда не попадает). max_bytes
+            # проверяется и здесь: полагаться только на ``size`` ответа
+            # нельзя (его может не быть или он может врать).
+            return _decode_blob_text(
+                path, content, max_bytes=BLOB_FETCH_MAX_BYTES
+            )
         sha = data.get("sha")
         if isinstance(sha, str) and sha.strip():
             return self.get_blob_text_by_sha(repo, path, sha.strip())
@@ -1300,10 +1304,13 @@ def _decode_blob_text(
 
     ``max_bytes`` (если задан) ограничивает размер декодированного blob'а:
     больший blob не покрывается чанками ревьюера — ReviewError с именем
-    файла.
+    файла. Base64 декодируется строго (``validate=True``) после удаления
+    пробельных символов — GitHub вставляет переводы строк в content;
+    мусорные символы не игнорируются молча.
     """
+    compact = "".join(str(content_b64).split())
     try:
-        raw = base64.b64decode(content_b64)
+        raw = base64.b64decode(compact, validate=True)
     except (ValueError, TypeError) as exc:
         raise ReviewError(f"cannot decode blob for {path}: {exc}") from exc
     if max_bytes is not None and len(raw) > max_bytes:
@@ -1502,8 +1509,14 @@ def _fetch_base_blob_text(
     указывает на base blob). Для не-removed 404 contents API ReviewError с
     именем файла всплывает в прежнюю формулировку «diff truncated …»
     (fail-closed, как reject «no patch»), sha-fallback не вызывается.
-    Любой сбой — ReviewError с именем файла, а не тихий пропуск.
+    Любой сбой — ReviewError с именем файла, а не тихий пропуск. Пустой
+    ``ref`` запрещён: contents API с ``?ref=`` отдал бы контент дефолтной
+    ветки, и base-сторона молча оказалась бы не той версией файла.
     """
+    if not str(ref).strip():
+        raise ReviewError(
+            f"blob fallback failed for {path}: base ref is empty"
+        )
     try:
         return gh.get_blob_text(repo, path, ref)
     except GitHubError as exc:
