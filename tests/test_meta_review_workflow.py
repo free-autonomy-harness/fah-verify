@@ -587,6 +587,36 @@ class ResolveCoordinatesScriptTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertNotIn("sha=deadbeef", outputs)
 
+    def test_newline_in_stream_is_rejected(self) -> None:
+        # fah-verify#30 нит 1: stream тоже пишется в $GITHUB_OUTPUT, поэтому
+        # встроенный \n подделал бы соседние outputs (mode/channel_id).
+        proc, outputs = self._run(DISPATCH_STREAM="1\nmode=manual-channel")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("invalid stream", proc.stderr)
+        self.assertNotIn("mode=manual-channel", outputs)
+
+    def test_newline_in_fallback_streams_is_rejected(self) -> None:
+        proc, outputs = self._run(
+            DISPATCH_FALLBACK_STREAMS="2\nchannel_id=forged"
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("invalid fallback_streams", proc.stderr)
+        self.assertNotIn("channel_id=forged", outputs)
+
+    def test_newline_in_mode_is_rejected(self) -> None:
+        proc, outputs = self._run(DISPATCH_MODE="auto\nchannel_id=forged")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("invalid mode", proc.stderr)
+        self.assertNotIn("channel_id=forged", outputs)
+
+    def test_valid_stream_values_still_accepted(self) -> None:
+        proc, outputs = self._run(
+            DISPATCH_STREAM="1", DISPATCH_FALLBACK_STREAMS="2,3"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("stream=1", outputs)
+        self.assertIn("fallback_streams=2,3", outputs)
+
     def test_invalid_repo_and_sha_are_rejected(self) -> None:
         for overrides in (
             {"DISPATCH_REPO": "owner"},

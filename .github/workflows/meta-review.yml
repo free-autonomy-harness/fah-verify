@@ -217,9 +217,12 @@ jobs:
           reject_multiline "$repo" repo
           reject_multiline "$pr" pr
           reject_multiline "$sha" sha
+          reject_multiline "$mode" mode
           reject_multiline "$channel_id" channel_id
           reject_multiline "$issue_repo" issue_repo
           reject_multiline "$issue_number" issue_number
+          reject_multiline "$stream" stream
+          reject_multiline "$fallback_streams" fallback_streams
           case "$repo" in
             */*) ;;
             *) echo "repo must be owner/name, got $repo" >&2; exit 1 ;;
