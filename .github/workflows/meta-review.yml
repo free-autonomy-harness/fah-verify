@@ -346,6 +346,14 @@ jobs:
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
         run: python scripts/reviewer_app_identity.py
 
+      # stream_lease.py выбирает потоки через review_streams.load_config,
+      # а тот лениво импортирует PyYAML для чтения fah.config.yml (список
+      # потоков/моделей). Без установки Select review stream падал с
+      # exit 2 («PyYAML is required to read fah.config.yml»), и каждый
+      # meta-review уходил в unavailable. Пин версии — requirements.txt.
+      - name: Install review dependencies
+        run: python -m pip install -r requirements.txt
+
       # Резервирование потока ревью (канон T43/UVA-12): lowest-numbered
       # СВОБОДНЫЙ поток по ФАКТИЧЕСКИ занятым id из lease-check-runs на
       # закреплённом anchor-коммите fah-verify (без аппроксимаций по

@@ -260,6 +260,35 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn('--stream "$STREAM"', review["run"])
         self.assertIn('--fallback-streams "$FALLBACK_STREAMS"', review["run"])
 
+    def test_pyyaml_installed_before_stream_lease(self) -> None:
+        """P0 outage: stream_lease.py читает fah.config.yml через PyYAML.
+
+        review_streams.load_config импортирует yaml лениво; без установки
+        зависимости Select review stream падал с exit 2 («PyYAML is
+        required to read fah.config.yml»), и каждый meta-review уходил в
+        unavailable. Установка обязана идти ДО acquire-шага.
+        """
+        doc = _workflow()
+        steps = _steps(doc)
+        names = [step.get("name") for step in steps]
+        stream_index = names.index("Select review stream")
+        installs = [
+            (index, step)
+            for index, step in enumerate(steps)
+            if "pip install" in str(step.get("run") or "")
+        ]
+        self.assertTrue(installs, "meta-review: no pip install before stream lease")
+        install_index, install = installs[0]
+        self.assertLess(install_index, stream_index)
+        run = install["run"]
+        # Пин версии: либо requirements.txt (PyYAML>=6.0,<7), либо явный
+        # диапазон из текста ошибки.
+        if "requirements.txt" in run:
+            requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+            self.assertIn("PyYAML>=6.0,<7", requirements)
+        else:
+            self.assertIn("PyYAML>=6.0,<7", run)
+
     def test_release_stream_lease_runs_after_review(self) -> None:
         """Release lease — в КОНЦЕ job, после ревью и upload.
 
