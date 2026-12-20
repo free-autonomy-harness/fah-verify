@@ -6,6 +6,7 @@ Reviewer App отделён от App merger'а, а token остаётся repo-s
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -90,11 +91,17 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         )
 
     def test_review_key_and_model_do_not_fall_back(self) -> None:
-        # Второй M2: ключ ревьюера не подменяется ключом агента.
+        # Второй M2: ключ ревьюера не подменяется ключом агента. Q2-ключ
+        # приходит динамически из селектора (A-30), а не литералом.
         review = _step(_workflow(), "Review PR")
         env = review["env"]
-        self.assertEqual(env["REVIEW_API_KEY"], "${{ secrets.REVIEW_API_KEY }}")
+        self.assertEqual(
+            env["REVIEW_API_KEY"], "${{ secrets[steps.nvidia-key.outputs.name] }}"
+        )
         self.assertNotIn("NVIDIA_API_KEY", env["REVIEW_API_KEY"])
+        # Q1 (base/нечётные) не передаётся нигде: service-очередь без Q1-fallback.
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"secrets\.NVIDIA_API_KEY(?!_)")
         # M12: дефолт модели — из разрешённой цепочки main (MiniMax primary,
         # GLM fallback), не Kimi.
         self.assertEqual(
@@ -369,16 +376,82 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn("stream", inputs)
         self.assertIn("fallback_streams", inputs)
 
-    def test_single_shared_review_api_key_comment(self) -> None:
-        """Один общий REVIEW_API_KEY на все потоки: только секрет ревьюера."""
+    def test_q2_selector_uses_explicit_q2_allowlist(self) -> None:
+        """A-30: dynamic Q2 через nvidia_key.py, только явные имена секретов."""
+        selector = _step(_workflow(), "Select NVIDIA key (Q2 service queue)")
+        env = selector["env"]
+        # Никакого дампа секретов: только явные имена.
+        self.assertNotIn("ALL_SECRETS_JSON", env)
+        self.assertEqual(
+            env["VERIFY_NVIDIA_API_KEY"], "${{ secrets.VERIFY_NVIDIA_API_KEY }}"
+        )
+        # Чётные NVIDIA-имена 2..16: _4 становится видимым без правок workflow.
+        for index in range(2, 17, 2):
+            name = f"NVIDIA_API_KEY_{index}"
+            self.assertEqual(env[name], "${{ secrets.%s }}" % name)
+        # Q1 (base и нечётные) в шаг не попадает вовсе.
+        self.assertNotIn("NVIDIA_API_KEY", env)
+        for index in range(1, 17, 2):
+            self.assertNotIn(f"NVIDIA_API_KEY_{index}", env)
+        self.assertEqual(env["PR_NUMBER"], "${{ steps.pr.outputs.pr }}")
+
+    def test_q2_selector_reuses_nvidia_key_script(self) -> None:
+        selector = _step(_workflow(), "Select NVIDIA key (Q2 service queue)")
+        run = selector["run"]
+        # Единый selector-формат: тот же скрипт, что в fah-work/test-user,
+        # а не второй inline-разбор чёт/нечет.
+        self.assertIn("python scripts/nvidia_key.py", run)
+        self.assertIn("--queue service", run)
+        self.assertIn("--config fah.config.yml", run)
+        self.assertIn('--discriminator "$PR_NUMBER"', run)
+        self.assertNotIn("% 2", run)
+        self.assertNotIn("NVIDIA_API_KEY_4", run)
+
+    def test_q2_selector_emits_only_name_and_never_value(self) -> None:
+        selector = _step(_workflow(), "Select NVIDIA key (Q2 service queue)")
+        run = selector["run"]
+        self.assertIn('>> "$GITHUB_OUTPUT"', run)
+        # Значение не проходит через env-файл, не маскируется и не
+        # разыменовывается косвенно в shell: в output уходит только имя.
+        self.assertNotIn("$GITHUB_ENV", run)
+        self.assertNotIn("${!", run)
+        self.assertNotIn("::add-mask::", run)
         text = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("REVIEW_API_KEY", text)
-        # Ключ ревьюера не приходит из NVIDIA-пула: мёртвый шаг удалён,
-        # GITHUB_ENV больше не подмешивает второй источник.
-        self.assertNotIn("REVIEW_API_KEY=${!NAME}", text)
-        self.assertNotIn("nvidia-key", text)
-        self.assertNotIn('>> "$GITHUB_ENV"', text)
+        self.assertNotIn("toJSON(secrets)", text)
+        self.assertNotIn("ALL_SECRETS_JSON", text)
+
+    def test_q2_selector_runs_before_review_and_after_dependencies(self) -> None:
+        steps = _steps(_workflow())
+        names = [step.get("name") for step in steps]
+        selector = names.index("Select NVIDIA key (Q2 service queue)")
+        installs = [
+            index
+            for index, step in enumerate(steps)
+            if "pip install" in str(step.get("run") or "")
+        ]
+        self.assertTrue(installs)
+        self.assertLess(installs[0], selector)
+        self.assertLess(selector, names.index("Review PR"))
+
+    def test_q2_selector_failure_still_publishes_failure_check(self) -> None:
+        executed = _executed_after_failure(
+            _workflow(), "Select NVIDIA key (Q2 service queue)"
+        )
+        self.assertIn("Fallback failure check run", executed)
+
+    def test_secret_literals_confined_to_selector_allowlist(self) -> None:
+        # Литералы NVIDIA-имён допустимы только в allowlist-шаге селектора;
+        # остальные шаги берут ключ через secrets[steps.nvidia-key.outputs.name].
+        doc = _workflow()
+        for step in _steps(doc):
+            if step.get("id") == "nvidia-key":
+                continue
+            blob = json.dumps(step)
+            self.assertNotIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
+            for index in range(2, 17, 2):
+                self.assertNotIn(f"secrets.NVIDIA_API_KEY_{index}", blob)
         # Ключи агента/мерджера в ревьюере не используются.
+        text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("AGENT_API_KEY", text)
         self.assertNotIn("MANAGE_APP_PRIVATE_KEY", text)
 
@@ -572,6 +645,60 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(inputs["mode"]["options"], ["auto", "manual-channel"])
         self.assertEqual(inputs["mode"]["default"], "auto")
         self.assertEqual(inputs["channel_id"]["default"], "")
+
+
+class Q2SelectorScriptTest(unittest.TestCase):
+    """Функциональный контракт шага Q2-селектора: имя в output, не значение."""
+
+    STEP = "Select NVIDIA key (Q2 service queue)"
+    # Явный allowlist шага: остальные секреты в прогон не попадают.
+    ALLOWLIST = ["VERIFY_NVIDIA_API_KEY"] + [
+        f"NVIDIA_API_KEY_{index}" for index in range(2, 17, 2)
+    ]
+
+    def _run(self, **overrides: str) -> tuple[subprocess.CompletedProcess, str]:
+        script = _step(_workflow(), self.STEP)["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.write_text("")
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GITHUB_OUTPUT": str(output),
+                "PR_NUMBER": "1",
+                "REVIEW_API_KEY": "",
+                **{name: "" for name in self.ALLOWLIST},
+            }
+            env.update(overrides)
+            proc = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            return proc, output.read_text()
+
+    def test_dynamic_even_key_is_selected_without_workflow_edits(self) -> None:
+        proc, outputs = self._run(NVIDIA_API_KEY_4="secret-value-4")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(outputs, "name=NVIDIA_API_KEY_4\n")
+        self.assertNotIn("secret-value-4", proc.stdout + proc.stderr)
+
+    def test_explicit_override_wins_but_only_name_is_emitted(self) -> None:
+        proc, outputs = self._run(
+            REVIEW_API_KEY="override-value", VERIFY_NVIDIA_API_KEY="alias-value"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(outputs, "name=REVIEW_API_KEY\n")
+        self.assertNotIn("override-value", proc.stdout + proc.stderr)
+        self.assertNotIn("alias-value", proc.stdout + proc.stderr)
+
+    def test_missing_q2_fails_closed_without_value_leak(self) -> None:
+        proc, outputs = self._run()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(outputs, "")
+        self.assertIn("Q2", proc.stderr)
+        self.assertNotIn("Token", proc.stderr)  # никаких значений/токенов
 
 
 class ResolveCoordinatesScriptTest(unittest.TestCase):

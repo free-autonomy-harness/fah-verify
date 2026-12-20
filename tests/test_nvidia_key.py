@@ -79,21 +79,75 @@ class NvidiaKeyConfigTest(unittest.TestCase):
             self.assertEqual(main(), 0)
         self.assertEqual(stdout.getvalue().strip(), "VERIFY_NVIDIA_API_KEY")
 
+    def test_main_auto_adds_key_4_for_multi_key(self) -> None:
+        # Acceptance A-30: добавление NVIDIA_API_KEY_4 не требует правок
+        # кода/переменных — следующий run видит его в Q2-rotation.
+        env = {"NVIDIA_API_KEY_2": "two", "NVIDIA_API_KEY_4": "four"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+            "sys.argv",
+            ["nvidia_key.py", "--queue", "service", "--discriminator", "1"],
+        ), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main(), 0)
+        self.assertEqual(stdout.getvalue().strip(), "NVIDIA_API_KEY_4")
+
+    def test_malformed_numbered_names_are_ignored(self) -> None:
+        # Мусорные имена не становятся кандидатами: опрашивается только
+        # канонический allowlist NVIDIA_API_KEY_1..16 (без _0/_02/_18/чужих).
+        env = {
+            "NVIDIA_API_KEY": "q1-base",
+            "NVIDIA_API_KEY_0": "zero",
+            "NVIDIA_API_KEY_02": "leading-zero",
+            "NVIDIA_API_KEY_18": "out-of-range",
+            "NVIDIA_API_KEY_X": "not-numeric",
+            "FAIN_NVIDIA_API_KEY": "other-repo",
+            "NVIDIA_API_KEY_2": "two",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+            "sys.argv", ["nvidia_key.py", "--queue", "service"]
+        ), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main(), 0)
+        self.assertEqual(stdout.getvalue().strip(), "NVIDIA_API_KEY_2")
+
+    def test_non_canonical_names_are_ignored_by_selector(self) -> None:
+        secrets = {
+            "NVIDIA_API_KEY_X": "x",
+            "nvidia_api_key_2": "lower",
+            "FAIN_NVIDIA_API_KEY": "other",
+            "NVIDIA_API_KEY_4": "four",
+        }
+        self.assertEqual(
+            select_secret_name({}, secrets, "service"), "NVIDIA_API_KEY_4"
+        )
+
+    def test_main_empty_q2_fails_closed_without_q1_and_hides_values(self) -> None:
+        env = {"NVIDIA_API_KEY": "q1-value", "NVIDIA_API_KEY_1": "odd-value"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+            "sys.argv", ["nvidia_key.py", "--queue", "service"]
+        ), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError) as caught:
+                main()
+        self.assertIn("Q2", str(caught.exception))
+        self.assertNotIn("q1-value", str(caught.exception))
+        self.assertNotIn("odd-value", str(caught.exception))
+
 
 class WorkflowKeyContractTest(unittest.TestCase):
-    def test_meta_review_does_not_take_review_key_from_nvidia_pool(self) -> None:
-        # Двойной источник ключа разведён: Review PR берёт REVIEW_API_KEY
-        # только из секрета ревьюера, NVIDIA-пул в GITHUB_ENV не пишется
-        # (мёртвый шаг nvidia-key удалён), поэтому ключ агента сюда не
-        # попадает и подменить ревьюерский ключ нечем.
-        workflow = (Path(__file__).parents[1] / ".github" / "workflows" / "meta-review.yml").read_text()
+    def test_meta_review_uses_q2_selector_without_secret_dump(self) -> None:
+        # A-30: Q2 выбирается единым селектором nvidia_key.py, а значение
+        # приходит динамически по имени из outputs; полный toJSON(secrets)
+        # запрещён, Q1 для service-очереди не fallback.
+        workflow = (
+            Path(__file__).parents[1] / ".github" / "workflows" / "meta-review.yml"
+        ).read_text()
         self.assertNotIn("toJSON(secrets)", workflow)
         self.assertNotIn("ALL_SECRETS_JSON", workflow)
-        self.assertNotIn("secrets[steps.nvidia-key.outputs.name]", workflow)
-        self.assertNotIn("REVIEW_API_KEY=${!NAME}", workflow)
-        self.assertNotIn("nvidia_key.py", workflow)
-        self.assertNotIn(">> \"$GITHUB_ENV\"", workflow)
-        self.assertIn("REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}", workflow)
+        self.assertIn("python scripts/nvidia_key.py", workflow)
+        self.assertIn("secrets[steps.nvidia-key.outputs.name]", workflow)
+        # Base NVIDIA_API_KEY (Q1, без суффикса) не передаётся нигде.
+        self.assertNotRegex(workflow, r"secrets\.NVIDIA_API_KEY(?!_)")
+        # Значение не идёт через env-файл и не разыменовывается в shell.
+        self.assertNotIn('>> "$GITHUB_ENV"', workflow)
+        self.assertNotIn("REVIEW_API_KEY=${!", workflow)
 
     def test_config_is_declarative_and_has_no_values(self) -> None:
         config = (Path(__file__).parents[1] / "fah.config.yml").read_text()

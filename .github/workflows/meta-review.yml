@@ -10,7 +10,8 @@ name: verify / meta-review
 # выполняет `manage / kernel-merge`). Manual-channel включается только явным
 # payload mode=manual-channel и требует channel_id + exact head SHA.
 #
-# Fail-closed: нет REVIEW_API_KEY → conclusion failure + комментарий
+# Fail-closed: нет Q2 NVIDIA-ключа (repo-алиас из fah.config.yml или
+# динамический чётный ключ) → conclusion failure + комментарий
 # «reviewer unavailable»; approve без ключа невозможен. Доверенный merger
 # (manage-settings/scripts/harness_edit_merge.py) требует, чтобы check run
 # `meta-review` на head SHA был success.
@@ -354,6 +355,51 @@ jobs:
       - name: Install review dependencies
         run: python -m pip install -r requirements.txt
 
+      # Q2 (service) key selection: единый selector-формат scripts/nvidia_key.py
+      # по декларативному fah.config.yml (providers.nvidia.secret/queue).
+      # Repo-алиас VERIFY_NVIDIA_API_KEY приоритетен; если его нет, тот же
+      # скрипт перечисляет ЯВНЫЕ имена NVIDIA_API_KEY_2/4/…/16 и стабильно по
+      # номеру PR выбирает чётный ключ (добавление _4 не требует правок).
+      # В env шага попадают только явные имена Q2-секретов: полный дамп
+      # secrets-контекста запрещён, а Q1 (base/нечётные) сюда не передаётся
+      # вовсе — для service-очереди Q1 не fallback.
+      # Наружу отдаётся только ИМЯ ключа; значение не печатается и не
+      # попадает в env-файл: Review PR достаёт его динамически через
+      # secrets[steps.nvidia-key.outputs.name]. Нет ключа → шаг падает
+      # (fail-closed) → Fallback failure check run (unavailable), approve
+      # невозможен.
+      - name: Select NVIDIA key (Q2 service queue)
+        id: nvidia-key
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.pr }}
+          # Явный override ревьюера сохраняется (канон DYNAMIC_KEY_QUEUES):
+          # он приоритетнее динамического выбора, но тоже отдаётся только именем.
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          VERIFY_NVIDIA_API_KEY: ${{ secrets.VERIFY_NVIDIA_API_KEY }}
+          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
+          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
+          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
+          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
+          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
+          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
+          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
+          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
+        run: |
+          if [ -n "$REVIEW_API_KEY" ]; then
+            name=REVIEW_API_KEY
+          else
+            name=$(python scripts/nvidia_key.py \
+              --queue service \
+              --config fah.config.yml \
+              --discriminator "$PR_NUMBER")
+          fi
+          # В $GITHUB_OUTPUT пишется только имя; мусор/перевод строки от
+          # selector'а отвергается, значение ключа здесь не участвует.
+          case "$name" in
+            ''|*[!A-Z0-9_]*|[0-9]*) echo "error: selector returned an invalid key name" >&2; exit 1 ;;
+          esac
+          printf 'name=%s\n' "$name" >> "$GITHUB_OUTPUT"
+
       # Резервирование потока ревью (канон T43/UVA-12): lowest-numbered
       # СВОБОДНЫЙ поток по ФАКТИЧЕСКИ занятым id из lease-check-runs на
       # закреплённом anchor-коммите fah-verify (без аппроксимаций по
@@ -390,12 +436,11 @@ jobs:
         id: review
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
-          # Отдельный секрет ревьюера: ключ агента не должен попадать сюда.
-          # Fallback на NVIDIA_API_KEY запрещён: он смешивает ключи разных
-          # ролей, и ревьюер молча работал бы ключом агента. Один и тот же
-          # REVIEW_API_KEY работает для всех потоков/моделей; legacy-цепочка
-          # при пустом --stream совпадает с потоком 1 (scripts/review_streams.py).
-          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          # Q2 NVIDIA-ключ: имя выбрал Select NVIDIA key (repo-алиас из
+          # fah.config.yml, явный override или чётный динамический ключ);
+          # здесь только lookup по имени из outputs. Q1 (base/нечётные) и
+          # ключ агента не подставляются: service-очередь без Q1-fallback.
+          REVIEW_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
           REVIEW_FALLBACK_MODELS: z-ai/glm-5.3-flash
           # SubQ-поток 4: отдельный секрет провайдера; NVIDIA-пул его не
