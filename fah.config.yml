@@ -30,6 +30,15 @@ providers:
 # НИКОГДА не подменяется другим. Порядок моделей = приоритет failover
 # внутри потока, порядок потоков = приоритет между потоками.
 review:
+  # Декларативный порядок reviewer-ключа (только ИМЕНА, значения живут в
+  # GitHub secrets): subq = SUBQ_API_KEY (ключ 1), subq-2..16 =
+  # SUBQ_API_KEY_2..16 (канон allowlist'а), nvidia = service-очередь
+  # NVIDIA Q2 (repo-алиас/чётный динамический ключ). Порядок списка =
+  # приоритет владельца: 6 -> 5 -> NVIDIA. nvidia всегда резолвится
+  # последним fallback'ом; explicit REVIEW_API_KEY остаётся первым
+  # override'ом. Отсутствующий ключ пропускается к следующему, пустая
+  # цепочка = fail-closed.
+  key_chain: [subq-6, subq-5, nvidia]
   streams:
     - stream_id: 1
       models:

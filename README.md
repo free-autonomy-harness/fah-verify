@@ -177,7 +177,8 @@ lowest-numbered free); модели потоков перечислены выш
 4 — с ключом SubQ-семейства (`SUBQ_API_KEY`, затем `SUBQ_API_KEY_2..16`).
 Reviewer-ключ собирается декларативной цепочкой в шаге «Select reviewer
 key» (`scripts/nvidia_key.py --chain review`): explicit `REVIEW_API_KEY` →
-`SUBQ_API_KEY` → `SUBQ_API_KEY_2..16` → NVIDIA Q2. Значения не печатаются:
+порядок `review.key_chain` из `fah.config.yml` (сейчас `subq-6` → `subq-5` →
+`nvidia`; `nvidia` резолвится последним fallback'ом). Значения не печатаются:
 Review PR получает только имя через `secrets[steps.review-key.outputs.name]`.
 Ключ одного провайдера никогда не отправляется на endpoint другого
 (SubQ-ключ на NVIDIA и наоборот — fail-closed). Fallback срабатывает при

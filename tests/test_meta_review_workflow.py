@@ -703,22 +703,23 @@ class ReviewerKeySelectorScriptTest(unittest.TestCase):
         self.assertNotIn("override-value", proc.stdout + proc.stderr)
         self.assertNotIn("alias-value", proc.stdout + proc.stderr)
 
-    def test_subq_base_wins_over_nvidia_fallback(self) -> None:
+    def test_declared_subq_key_wins_over_nvidia_fallback(self) -> None:
         proc, outputs = self._run(
-            SUBQ_API_KEY="subq-base-value", NVIDIA_API_KEY_2="nvidia-value"
+            SUBQ_API_KEY_6="subq-six-value", NVIDIA_API_KEY_2="nvidia-value"
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(outputs, "name=SUBQ_API_KEY\n")
-        self.assertNotIn("subq-base-value", proc.stdout + proc.stderr)
+        self.assertEqual(outputs, "name=SUBQ_API_KEY_6\n")
+        self.assertNotIn("subq-six-value", proc.stdout + proc.stderr)
         self.assertNotIn("nvidia-value", proc.stdout + proc.stderr)
 
-    def test_subq_numbered_wins_when_base_missing(self) -> None:
+    def test_subq_five_wins_when_six_missing(self) -> None:
+        # Порядок владельца: subq-6 -> subq-5 -> nvidia (не ascending).
         proc, outputs = self._run(
-            SUBQ_API_KEY_2="subq-two-value", NVIDIA_API_KEY_2="nvidia-value"
+            SUBQ_API_KEY_5="subq-five-value", NVIDIA_API_KEY_2="nvidia-value"
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(outputs, "name=SUBQ_API_KEY_2\n")
-        self.assertNotIn("subq-two-value", proc.stdout + proc.stderr)
+        self.assertEqual(outputs, "name=SUBQ_API_KEY_5\n")
+        self.assertNotIn("subq-five-value", proc.stdout + proc.stderr)
 
     def test_missing_chain_fails_closed_without_value_leak(self) -> None:
         proc, outputs = self._run()
