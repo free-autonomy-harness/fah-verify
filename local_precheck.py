@@ -2,7 +2,7 @@
 """Run meta_review.review_pull locally WITHOUT publishing to GitHub.
 
 Reads (PR, files, diff, issues) go through the real GitHub API using
-GH_TOKEN; writes (check run, comment) are captured instead of posted.
+GH_TOKEN; writes are captured at the GitHub.post choke point instead of sent.
 
 Usage:
   local_precheck.py <owner/repo> <pr> [--stream N] [--fallback-streams X]
@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import sys
+from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "scripts"))
@@ -23,30 +24,20 @@ import meta_review as mr  # noqa: E402
 
 
 class NoPublishGitHub(mr.GitHub):
-    """Real read client; publication methods only record what would be sent."""
+    """Real read client; every write is captured at the ``post`` choke point.
+
+    ``meta_review.GitHub`` sends all publications (check run, comment and any
+    future write path) through ``post``. Overriding that one method keeps the
+    precheck fail-closed without enumerating individual publish methods.
+    """
 
     def __init__(self, token: str) -> None:
         super().__init__(token)
-        self.suppressed: list[dict] = []
+        self.suppressed: list[dict[str, Any]] = []
 
-    def create_check_run(self, repo, head_sha, *, conclusion, title, summary, details_url=""):
-        self.suppressed.append(
-            {
-                "type": "check_run",
-                "repo": repo,
-                "head_sha": head_sha,
-                "conclusion": conclusion,
-                "title": title,
-                "summary": summary,
-                "details_url": details_url,
-            }
-        )
+    def post(self, path: str, data: Any = None, **kwargs: Any) -> Any:
+        self.suppressed.append({"path": path, "payload": data})
         return {}
-
-    def comment(self, repo, number, body):
-        self.suppressed.append(
-            {"type": "comment", "repo": repo, "number": number, "body": body}
-        )
 
 
 def main(argv: list[str]) -> int:

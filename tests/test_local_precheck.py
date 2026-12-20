@@ -1,0 +1,117 @@
+"""Тесты локального precheck meta-review (fah-verify).
+
+Инварианты:
+- NoPublishGitHub перехватывает ЛЮБУЮ запись на choke point ``GitHub.post``
+  (check run, комментарий и будущие publish-пути), ничего не отправляя;
+- чтения остаются настоящими методами ``meta_review.GitHub``;
+- CLI (``main``) реально подключает NoPublishGitHub и печатает перехваченное.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import local_precheck  # noqa: E402
+
+
+class NoPublishGitHubTest(unittest.TestCase):
+    def test_every_post_is_captured_and_none_is_sent(self) -> None:
+        gh = local_precheck.NoPublishGitHub("dummy-token")
+        gh.post("/repos/o/r/check-runs", {"head_sha": "a" * 40})
+        gh.post("/repos/o/r/issues/1/comments", {"body": "x"})
+        # Будущий publish-путь с незнакомым URL и kwargs тоже не должен уйти.
+        gh.post("/repos/o/r/future-write", {"z": 1}, allow_invalid_json=True)
+        self.assertEqual(
+            [entry["path"] for entry in gh.suppressed],
+            [
+                "/repos/o/r/check-runs",
+                "/repos/o/r/issues/1/comments",
+                "/repos/o/r/future-write",
+            ],
+        )
+        self.assertEqual(gh.suppressed[1]["payload"], {"body": "x"})
+
+    def test_publish_helpers_go_through_post(self) -> None:
+        gh = local_precheck.NoPublishGitHub("dummy-token")
+        self.assertEqual(
+            gh.create_check_run(
+                "o/r",
+                "b" * 40,
+                conclusion="success",
+                title="meta-review: approve",
+                summary="s",
+            ),
+            {},
+        )
+        gh.comment("o/r", 3, "verdict body")
+        self.assertEqual(
+            [entry["path"] for entry in gh.suppressed],
+            ["/repos/o/r/check-runs", "/repos/o/r/issues/3/comments"],
+        )
+        check_payload = gh.suppressed[0]["payload"]
+        self.assertEqual(check_payload["name"], local_precheck.mr.CHECK_RUN_NAME)
+        self.assertEqual(check_payload["conclusion"], "success")
+        self.assertEqual(check_payload["output"]["title"], "meta-review: approve")
+
+    def test_read_methods_stay_real(self) -> None:
+        # Подавляются только записи: чтения наследуются от настоящего клиента.
+        self.assertIs(
+            local_precheck.NoPublishGitHub.get, local_precheck.mr.GitHub.get
+        )
+        self.assertIs(
+            local_precheck.NoPublishGitHub.get_pull,
+            local_precheck.mr.GitHub.get_pull,
+        )
+
+
+class MainWiringTest(unittest.TestCase):
+    def test_main_uses_no_publish_client_and_prints_suppressed(self) -> None:
+        seen: dict = {}
+
+        def fake_review_pull(gh, **kwargs):
+            seen["gh"] = gh
+            seen["kwargs"] = kwargs
+            gh.comment(kwargs["repo"], kwargs["pr_number"], "would-comment")
+            gh.create_check_run(
+                kwargs["repo"],
+                "c" * 40,
+                conclusion="success",
+                title="meta-review: approve",
+                summary="s",
+            )
+            return {"verdict": "approve", "stream": 2}
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(local_precheck.mr, "review_pull", fake_review_pull),
+            mock.patch.dict(os.environ, {"GH_TOKEN": "dummy-token"}),
+            redirect_stdout(out),
+        ):
+            rc = local_precheck.main(
+                ["free-autonomy-harness/fah-verify", "36", "--stream", "2"]
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertIsInstance(seen["gh"], local_precheck.NoPublishGitHub)
+        self.assertEqual(seen["kwargs"]["stream"], "2")
+        self.assertEqual(seen["kwargs"]["run_url"], "local://precheck")
+        doc = json.loads(out.getvalue())
+        self.assertEqual(doc["result"], {"verdict": "approve", "stream": 2})
+        self.assertEqual(
+            [entry["path"] for entry in doc["suppressed_publications"]],
+            ["/repos/free-autonomy-harness/fah-verify/issues/36/comments",
+             "/repos/free-autonomy-harness/fah-verify/check-runs"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
