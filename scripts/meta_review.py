@@ -228,6 +228,15 @@ class ReviewError(RuntimeError):
     """Ошибка ревьюера: вердикт fail-closed (failure)."""
 
 
+class BlobContentError(ReviewError):
+    """Blob есть, но его контент непригоден для ревью (невалидный UTF-8).
+
+    Отличается от прочих сбоев blob-fetch (404/5xx/сеть): контент не
+    станет пригодным при повторе, поэтому файл остаётся НЕ покрытым и в
+    неусечённом diff-пути (approve запрещён), а не только на truncation.
+    """
+
+
 class NvidiaHTTPError(ReviewError):
     """HTTP-ошибка NVIDIA-маршрута с машиночитаемым status.
 
@@ -1280,6 +1289,12 @@ def _decode_blob_text(
 ) -> str:
     """Декодировать base64 blob'а; NUL-байт — бинарный файл (fail-closed).
 
+    UTF-8 строгий: невалидные байты НЕ заменяются на U+FFFD. Иначе разные
+    невалидные байты base/head дают одинаковый текст, пустой difflib и
+    ложное покрытие файла (approve без показа изменения). Ошибка
+    декодирования — BlobContentError с именем файла: контент недоступен
+    для ревью, файл не покрыт.
+
     ``max_bytes`` (если задан) ограничивает размер декодированного blob'а:
     больший blob не покрывается чанками ревьюера — ReviewError с именем
     файла.
@@ -1296,7 +1311,13 @@ def _decode_blob_text(
         raise ReviewError(
             f"file {path} appears to be binary; its patch is not available"
         )
-    return raw.decode("utf-8", "replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BlobContentError(
+            f"file {path} is not valid UTF-8 (invalid byte at offset "
+            f"{exc.start}); its content cannot be reviewed"
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -2969,6 +2990,9 @@ def _publish(
             + ", ".join(str(name) for name in incomplete_files)
             + "\n\n"
         )
+    fallback_error = result.get("blob_fallback_error")
+    if isinstance(fallback_error, str) and fallback_error:
+        fallback_line += f"blob_fallback_error: {fallback_error}\n\n"
     gh.create_check_run(
         repo,
         head_sha,
@@ -3247,6 +3271,15 @@ def review_pull(
                     # Малый diff: файловая секция (например «Binary files
                     # differ») и манифест видны модели; legacy-поведение.
                     result["blob_fallback_error"] = str(exc)[:300]
+                    if isinstance(exc, BlobContentError):
+                        # Невалидный UTF-8 не маскируется replace'ом: контент
+                        # непригоден для ревью и при повторе не появится,
+                        # поэтому файлы остаются НЕ покрытыми, а approve
+                        # запрещён (fail-closed) даже без усечения diff'а.
+                        blob_fallback_incomplete = frozenset(missing)
+                        result["blob_fallback_incomplete"] = sorted(
+                            blob_fallback_incomplete
+                        )
                 else:
                     if synthesized.text:
                         raw_diff = raw_diff + "\n" + synthesized.text
@@ -3772,20 +3805,31 @@ def review_pull(
                             # если модель его всё равно выдала (prompt-
                             # инжекция или ошибка модели не должны открывать
                             # непоказанный хвост).
-                            result["verdict"] = "reject"
-                            result["conclusion"] = "failure"
-                            result["reasons"] = [
-                                (
+                            blocked = sorted(
+                                set(blob_fallback_incomplete)
+                                | set(
+                                    result.get(
+                                        "manifest_files_outside_source"
+                                    )
+                                    or []
+                                )
+                            )
+                            if diff_truncated:
+                                reason = (
                                     "diff truncated: approve запрещён при "
                                     "усечённом diff"
                                 )
-                                if diff_truncated
-                                else (
+                            else:
+                                reason = (
                                     "content incomplete: approve запрещён "
                                     "(info-section не покрывает файл или "
                                     "файл манифеста вне diff-источника)"
                                 )
-                            ]
+                                if blocked:
+                                    reason += ": " + ", ".join(blocked)
+                            result["verdict"] = "reject"
+                            result["conclusion"] = "failure"
+                            result["reasons"] = [reason]
                         else:
                             result["verdict"] = verdict
                             result["reasons"] = list(unit["reasons"])

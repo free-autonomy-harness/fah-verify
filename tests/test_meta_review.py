@@ -5396,6 +5396,25 @@ class DecodeBlobTextTest(unittest.TestCase):
         with self.assertRaises(meta_review.ReviewError):
             meta_review._decode_blob_text("docs/x.md", "!!!not-base64!!!")
 
+    def test_invalid_utf8_fails_closed_with_filename(self) -> None:
+        # errors='replace' маскировал разные невалидные байты одним U+FFFD:
+        # base/head выглядели одинаково → пустой difflib → complete=True.
+        raw = base64.b64encode(b"text \xff\xfe more\n").decode()
+        with self.assertRaises(meta_review.ReviewError) as ctx:
+            meta_review._decode_blob_text("docs/bad.md", raw)
+        message = str(ctx.exception)
+        self.assertIn("docs/bad.md", message)
+        self.assertIn("UTF-8", message)
+        self.assertNotIn("\ufffd", message)
+
+    def test_valid_utf8_diff_content_still_decodes(self) -> None:
+        # Валидный UTF-8 (в т.ч. кириллица) работает как раньше.
+        text = "первая строка\nвторая строка\n"
+        raw = base64.b64encode(text.encode()).decode()
+        self.assertEqual(
+            meta_review._decode_blob_text("docs/ok.md", raw), text
+        )
+
 
 class GitHubBlobFetchTest(unittest.TestCase):
     """get_blob_text/get_blob_text_by_sha: пустой файл, размеры, fail-closed."""
@@ -6118,6 +6137,93 @@ class BlobFallbackFlowTest(unittest.TestCase):
         self.assertEqual(result["conclusion"], "failure")
         self.assertIs(result["content_complete"], False)
         self.assertIn("content incomplete", result["reasons"][0])
+
+    class _StrictBlobGH(FakeGH):
+        """FakeGH, чей blob-контент реально проходит строгий decode."""
+
+        def __init__(
+            self,
+            *args,
+            base_bytes: bytes = b"",
+            head_bytes: bytes = b"",
+            **kwargs,
+        ) -> None:
+            super().__init__(*args, **kwargs)
+            self.base_bytes = base_bytes
+            self.head_bytes = head_bytes
+
+        def get_blob_text(self, repo: str, path: str, ref: str) -> str:
+            head_sha = str((self.pr.get("head") or {}).get("sha") or "")
+            raw = self.head_bytes if ref == head_sha else self.base_bytes
+            return meta_review._decode_blob_text(
+                path, base64.b64encode(raw).decode()
+            )
+
+    def _invalid_utf8_gh(self, *, base_bytes: bytes, head_bytes: bytes):
+        return self._StrictBlobGH(
+            pr=make_kernel_pr(),
+            files=["docs/bad.md"],
+            diff=(
+                "diff --git a/docs/bad.md b/docs/bad.md\n"
+                "--- a/docs/bad.md\n"
+                "+++ b/docs/bad.md\n"
+            ),
+            file_statuses={"docs/bad.md": "modified"},
+            missing_patch_files={"docs/bad.md"},
+            base_bytes=base_bytes,
+            head_bytes=head_bytes,
+        )
+
+    def test_different_invalid_utf8_base_and_head_block_approve(self) -> None:
+        # base и head невалидны по-разному: при errors='replace' оба текста
+        # становились одинаковыми U+FFFD-строками, difflib пустел, файл
+        # считался покрытым (complete=True) → возможен approve без показа
+        # изменения. Теперь строгий decode: файл не покрыт, approve запрещён.
+        gh = self._invalid_utf8_gh(
+            base_bytes=b"base \xfe\xff line\n",
+            head_bytes=b"head \xff\xfe line\n",
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIs(result["content_complete"], False)
+        self.assertEqual(result["blob_fallback_incomplete"], ["docs/bad.md"])
+        self.assertIn("UTF-8", result["blob_fallback_error"])
+        self.assertIn("docs/bad.md", result["blob_fallback_error"])
+        self.assertIn("docs/bad.md", result["reasons"][0])
+        summary = gh.check_runs[0]["summary"]
+        self.assertIn("blob_fallback_error:", summary)
+        self.assertIn("docs/bad.md", summary)
+
+    def test_invalid_utf8_head_gets_explicit_info_section(self) -> None:
+        # Валидный base + невалидный head: info-секция с явной причиной,
+        # файл incomplete, approve запрещён.
+        gh = self._invalid_utf8_gh(
+            base_bytes="base строка\n".encode(),
+            head_bytes=b"head \xff\xfe line\n",
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertEqual(result["verdict"], "reject")
+        self.assertIs(result["content_complete"], False)
+        self.assertEqual(result["blob_fallback_incomplete"], ["docs/bad.md"])
+        joined = "\n".join(prompts)
+        self.assertIn("head blob unavailable", joined)
+        self.assertIn("UTF-8", joined)
+        self.assertIn("docs/bad.md", joined)
 
     def test_manifest_file_outside_source_blocks_approve(self) -> None:
         gh = FakeGH(
