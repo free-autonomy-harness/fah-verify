@@ -6,6 +6,7 @@ capacity-ошибка, TTL умерших lease, release (и его fail-safe).
 """
 from __future__ import annotations
 
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -276,6 +277,54 @@ class AcquireTest(unittest.TestCase):
         # SubQ-поток при этом в приоритете выбора.
         self.assertEqual(selection["stream"], 4)
 
+    def test_stream_taken_between_listing_and_claim_is_reselected(self) -> None:
+        # Конкурент занимает выбранный поток между первым листингом и
+        # claim'ом: перечитка перед claim'ом обязана взять следующий
+        # свободный, а не создавать lease на уже занятом потоке.
+        gh = FakeLeaseGH()
+        original_list = gh.list_leases
+        calls = {"n": 0}
+
+        def list_with_interleaving(repo: str) -> list[dict]:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                # Между select и claim появилась чужая lease на SubQ-поток 4.
+                gh.leases.append((50, 4, ""))
+            return original_list(repo)
+
+        gh.list_leases = list_with_interleaving  # type: ignore[method-assign]
+        selection = self._acquire(gh)
+        self.assertEqual(selection["stream"], 1)
+        self.assertEqual([stream for _, stream in gh.created], [1])
+        # На потоке 4 только чужая lease, на потоке 1 только наша.
+        self.assertEqual(sorted(stream for _, stream, _ in gh.leases), [1, 4])
+
+    def test_garbage_lease_payload_fails_closed_without_retry(self) -> None:
+        import datetime as dt
+
+        class Garbage(FakeLeaseGH):
+            def list_leases(self, repo: str) -> list[dict]:
+                self.list_calls += 1
+                return [
+                    {
+                        "id": 1,
+                        "name": "meta-review-stream-lease",
+                        "status": "in_progress",
+                        "created_at": dt.datetime.now(dt.timezone.utc)
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "output": {"title": "stream=oops"},
+                        "external_id": "x",
+                    }
+                ]
+
+        gh = Garbage()
+        with self.assertRaises(review_streams.LeasePayloadError):
+            self._acquire(gh)
+        # Один листинг: мусорный payload не ретраится и не уводит в fallback.
+        self.assertEqual(gh.list_calls, 1)
+        self.assertEqual(gh.created, [])
+
 
 class LeaseGitHubValidationTest(unittest.TestCase):
     def test_missing_token_fails_closed(self) -> None:
@@ -306,8 +355,42 @@ class LeaseGitHubValidationTest(unittest.TestCase):
             self.assertIn("filter=all", path)
             self.assertIn("check_name=meta-review-stream-lease", path)
             self.assertIn("per_page=100", path)
+            self.assertIn("page=1", path)
         self.assertIn("status=in_progress", paths[0])
         self.assertIn("status=queued", paths[1])
+
+    def test_list_leases_reads_all_pages(self) -> None:
+        # >100 check runs: активная lease на второй странице не теряется.
+        gh = LeaseGitHub("token")
+        paths: list[str] = []
+        page_size = review_streams.LEASE_PER_PAGE
+
+        def fake_request(method: str, path: str, data: object = None) -> dict:
+            paths.append(path)
+            page = int(re.search(r"[&?]page=(\d+)", path).group(1))
+            if page == 1:
+                # Полная страница заставляет листинг читать следующую.
+                return {"check_runs": [{"id": i} for i in range(page_size)]}
+            # Вторая (неполная) страница: ровно она несёт активную lease.
+            return {"check_runs": [{"id": 999}]}
+
+        gh._request = fake_request  # type: ignore[method-assign]
+        runs = gh.list_leases("o/fah-verify")
+        self.assertEqual(len(runs), 2 * (page_size + 1))
+        self.assertEqual(runs[-1], {"id": 999})
+        self.assertEqual(len(paths), 4)  # 2 статуса × 2 страницы
+        for path in paths:
+            self.assertIn("filter=all", path)
+            self.assertIn("per_page=100", path)
+        self.assertIn("page=2", paths[1])
+        self.assertIn("status=queued", paths[2])
+
+    def test_list_leases_non_list_check_runs_fails_closed(self) -> None:
+        # Мусорный payload страницы не маскируется пустым списком.
+        gh = LeaseGitHub("token")
+        gh._request = lambda method, path, data=None: {"check_runs": "nope"}  # type: ignore[assignment]
+        with self.assertRaises(review_streams.LeasePayloadError):
+            gh.list_leases("o/fah-verify")
 
     def test_create_lease_title_carries_stream_and_key_env_name(self) -> None:
         # В заголовке lease только ИМЯ ключа (никогда значение): по нему

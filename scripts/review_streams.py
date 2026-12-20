@@ -89,6 +89,15 @@ class KeyUnavailableError(StreamConfigError):
     """Ключ потока отсутствует: fail-closed, чужой ключ не подставляется."""
 
 
+class LeasePayloadError(StreamConfigError):
+    """Мусорный payload lease check-runs: явный отказ вместо тихого выбора.
+
+    Наследуется от ``StreamConfigError``, чтобы CLI и вызывающие получали
+    документированный fail-closed отказ (exit 2 / verdict unavailable), а
+    не неожиданный ``TypeError``/``KeyError``.
+    """
+
+
 # Тот же синтаксис model id, что в meta_review._MODEL_NAME_RE: сегменты
 # [A-Za-z0-9][A-Za-z0-9._-]* через "/", пробелы/кавычки/shell-символы/".."
 # запрещены.
@@ -132,23 +141,91 @@ _SUBQ_MODEL_PREFIX = "subq/"
 _ROUTE_KEY_ENV = {"subq": SUBQ_KEY_ENV, "nvidia": REVIEW_KEY_ENV}
 
 # ---------------------------------------------------------------- leases
-# Check run-lease резервирует поток на время активного meta-review.
-LEASE_CHECK_NAME = "meta-review-stream-lease"
-# Закреплённый anchor: первый коммит fah-verify. Check run можно ставить
-# на любой существующий SHA; закрепление за несменяемым коммитом даёт
-# один стабильный список lease'ов без дрейфа при движении main.
-LEASE_ANCHOR_SHA = "886c68151da5851f26d4b49812c4dcaddc570253"
-# TTL lease: живой прогон укладывается в 25-минутный timeout workflow,
-# поэтому lease старше TTL — от умершего прогона (crash/cancel) и
-# capacity не держит. Строгий upper bound на «занятость» после сбоя.
-LEASE_TTL_SECONDS = 2700
-# Попыток разрешить гонку lease (каждая: select → create → resolve).
-LEASE_MAX_ATTEMPTS = 3
+# Единственный источник констант lease-схемы в этом репозитории. Значения
+# ниже берутся только из ``STREAM_ANCHOR``: второго литерала в коде нет.
+# ``anchor_sha`` задаёт ТОЛЬКО verify-копия (fah-verify); core/manage-копии
+# сверяются с ней и не меняют anchor (drift = несовместимый выбор потока).
+# Цепочка моделей/потоков у ревьюера декларативна (fah.config.yml
+# review.streams) и здесь не дублируется: у неё один источник —
+# ``stream_anchor_payload`` собирает полный снимок для кросс-репо сверки.
+STREAM_ANCHOR: dict[str, Any] = {
+    # Закреплённый anchor: первый (корневой) коммит fah-verify. Check run
+    # можно ставить на любой существующий SHA; закрепление за несменяемым
+    # коммитом даёт один стабильный список lease'ов без дрейфа при
+    # движении main.
+    "anchor_sha": "886c68151da5851f26d4b49812c4dcaddc570253",
+    # Check run-lease резервирует поток на время активного meta-review.
+    "lease_check_name": "meta-review-stream-lease",
+    # TTL lease: живой прогон укладывается в 25-минутный timeout workflow,
+    # поэтому lease старше TTL — от умершего прогона (crash/cancel) и
+    # capacity не держит. Строгий upper bound на «занятость» после сбоя.
+    "lease_ttl_seconds": 2700,
+    # Размер страницы листинга check-runs: листинг обязан читать все
+    # страницы, а не только первую.
+    "lease_per_page": 100,
+    # Попыток разрешить гонку lease (каждая: select → create → resolve).
+    "lease_max_attempts": 3,
+}
 
-_TITLE_STREAM_RE = re.compile(r"\bstream=(\d+)\b")
-# key_env в заголовке lease — только ИМЯ ключа (значение туда не попадает):
-# по нему считается занятость ключа без чтения секретов.
-_TITLE_KEY_ENV_RE = re.compile(r"\bkey_env=([A-Z][A-Z0-9_]*)\b")
+_ANCHOR_KEYS = frozenset(STREAM_ANCHOR)
+_ANCHOR_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def validate_stream_anchor(anchor: Any) -> None:
+    """Строгая валидация ``STREAM_ANCHOR``: отклонение — StreamConfigError.
+
+    Форма: ровно известные ключи; ``anchor_sha`` — 40 lowercase hex;
+    ``lease_check_name`` — непустая строка; ``lease_ttl_seconds``,
+    ``lease_per_page`` и ``lease_max_attempts`` — положительные int
+    (bool не число).
+    """
+    if not isinstance(anchor, dict):
+        raise StreamConfigError(f"STREAM_ANCHOR is not an object: {anchor!r}")
+    keys = set(anchor)
+    if keys != _ANCHOR_KEYS:
+        raise StreamConfigError(
+            f"STREAM_ANCHOR keys mismatch: missing={sorted(_ANCHOR_KEYS - keys)}, "
+            f"unknown={sorted(keys - _ANCHOR_KEYS)}"
+        )
+    anchor_sha = anchor["anchor_sha"]
+    if not isinstance(anchor_sha, str) or not _ANCHOR_SHA_RE.fullmatch(anchor_sha):
+        raise StreamConfigError(
+            f"anchor_sha must be 40 lowercase hex chars: {anchor_sha!r}"
+        )
+    check_name = anchor["lease_check_name"]
+    if not isinstance(check_name, str) or not check_name.strip():
+        raise StreamConfigError(
+            f"lease_check_name must be a non-empty string: {check_name!r}"
+        )
+    for field in ("lease_ttl_seconds", "lease_per_page", "lease_max_attempts"):
+        value = anchor[field]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise StreamConfigError(
+                f"{field} must be a positive integer: {value!r}"
+            )
+
+
+validate_stream_anchor(STREAM_ANCHOR)
+
+# Производные константы: значения берутся только из STREAM_ANCHOR, второй
+# копии литералов нет. Имена LEASE_* сохранены для существующих импортов.
+LEASE_CHECK_NAME: str = STREAM_ANCHOR["lease_check_name"]
+LEASE_ANCHOR_SHA: str = STREAM_ANCHOR["anchor_sha"]
+LEASE_TTL_SECONDS: int = STREAM_ANCHOR["lease_ttl_seconds"]
+LEASE_PER_PAGE: int = STREAM_ANCHOR["lease_per_page"]
+LEASE_MAX_ATTEMPTS: int = STREAM_ANCHOR["lease_max_attempts"]
+
+# Точная форма заголовка lease: live API отдаёт ``stream=<N>`` в
+# ``output.title``; ``key_env`` (только ИМЯ ключа) — опциональный суффикс.
+# Знак у числа допускается, чтобы мусорный ``stream=0``/отрицательный
+# отсеивался явно, а не парсился молча.
+_TITLE_STREAM_RE = re.compile(
+    r"stream=(-?\d+)(?: key_env=([A-Z][A-Z0-9_]*))?"
+)
+# Статусы, при которых check run считается активной lease. Ответ API с
+# любым другим статусом поток не занимает (серверный filter=status — не
+# гарантия).
+_ACTIVE_LEASE_STATUSES = ("queued", "in_progress")
 
 
 @dataclass(frozen=True)
@@ -855,6 +932,28 @@ def default_streams(
     return config_streams(load_config() if config is None else config)
 
 
+def stream_anchor_payload(
+    config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Полный снимок streams-схемы для кросс-репо сверки drift'а.
+
+    Lease-константы берутся из ``STREAM_ANCHOR`` (единственный источник),
+    цепочка моделей/потоков — из декларативного конфига (``review.streams``;
+    второй копии в коде нет). Форма совместима со ``STREAM_ANCHOR``
+    core/manage-копий: ``anchor_sha``, lease-поля и ``streams``
+    (``[{"stream", "models"}]``). Расхождение значений = drift, который
+    решается отчётом, а не молчаливым выбором «правильной» копии.
+    """
+    streams = default_streams(config)
+    return {
+        **STREAM_ANCHOR,
+        "streams": [
+            {"stream": stream.stream_id, "models": list(stream.models)}
+            for stream in streams
+        ],
+    }
+
+
 def validate_streams(
     streams: Sequence[ReviewStream],
     *,
@@ -1070,6 +1169,99 @@ def _parse_created_at(raw: object) -> float | None:
     return moment.timestamp()
 
 
+def _lease_timestamp(run: dict[str, Any], lease_id: int) -> float:
+    """Timestamp создания lease: ``created_at``, иначе live ``started_at``.
+
+    Check-runs API может не отдавать ``created_at`` у check run (live-ответ
+    содержит ``started_at``/``completed_at``); ``created_at`` поддерживается
+    для старых payload'ов и фейков. Мусор вместо timestamp у активной lease
+    — явная ошибка, а не тихий пропуск потока (иначе поток выглядел бы
+    свободным и его занял бы второй держатель).
+    """
+    created_raw = run.get("created_at")
+    if created_raw is not None:
+        created = _parse_created_at(created_raw)
+        if created is None:
+            raise LeasePayloadError(
+                f"lease {lease_id} has invalid created_at {created_raw!r}"
+            )
+        return created
+    started = _parse_created_at(run.get("started_at"))
+    if started is None:
+        raise LeasePayloadError(
+            f"lease {lease_id} has neither valid created_at nor started_at"
+        )
+    return started
+
+
+def _active_lease(
+    run: Any, *, now_ts: float, ttl_seconds: int
+) -> dict[str, Any] | None:
+    """Одна активная lease из check run; ``None`` = поток не держит.
+
+    Жёсткая валидация формы активной lease (мусорный payload → явный
+    ``LeasePayloadError``, без fallback и без тихого retry):
+
+    - объект, имя ``LEASE_CHECK_NAME``, положительный int ``id``;
+    - статус queued/in_progress: другой статус поток не занимает;
+    - timestamp (``created_at``/``started_at``) внутри TTL; старше TTL —
+      умерший прогон, поток не держит;
+    - вложенный ``output.title`` точной формы
+      ``stream=<N>[ key_env=<ENV>]``;
+    - ``stream < 1`` не занимает поток (мусорный 0/отрицательный).
+
+    Возвращает ``{"lease_id", "stream", "key_env", "created_at", "run_id"}``.
+    """
+    if not isinstance(run, dict):
+        raise LeasePayloadError(f"check-run is not an object: {run!r}")
+    if str(run.get("status") or "") not in _ACTIVE_LEASE_STATUSES:
+        # Ответ API с другим статусом не делает поток занятым.
+        return None
+    if str(run.get("name") or "") != LEASE_CHECK_NAME:
+        raise LeasePayloadError(
+            f"check-run {run.get('id')!r} has unexpected name "
+            f"{run.get('name')!r}; expected {LEASE_CHECK_NAME!r}"
+        )
+    lease_id = run.get("id")
+    if isinstance(lease_id, bool) or not isinstance(lease_id, int) or lease_id <= 0:
+        raise LeasePayloadError(f"lease check-run has invalid id {lease_id!r}")
+    created = _lease_timestamp(run, lease_id)
+    if (now_ts - created) > ttl_seconds:
+        return None
+    output = run.get("output")
+    if not isinstance(output, dict):
+        raise LeasePayloadError(
+            f"lease {lease_id} output is not an object: {output!r}"
+        )
+    title = output.get("title")
+    if not isinstance(title, str):
+        raise LeasePayloadError(
+            f"lease {lease_id} output.title is not a string: {title!r}"
+        )
+    match = _TITLE_STREAM_RE.fullmatch(title)
+    if match is None:
+        raise LeasePayloadError(
+            f"lease {lease_id} output.title {title!r} is not exactly "
+            "'stream=<N>[ key_env=<ENV>]'"
+        )
+    sid = int(match.group(1))
+    if sid < 1:
+        return None
+    key_env = match.group(2) or ""
+    if key_env:
+        try:
+            key_env = _validate_key_env(key_env, field="lease key_env")
+        except StreamConfigError as exc:
+            raise LeasePayloadError(str(exc)) from exc
+    return {
+        "lease_id": lease_id,
+        "stream": sid,
+        "key_env": key_env,
+        "created_at": created,
+        "run_id": str(run.get("external_id") or ""),
+    }
+
+
 def parse_leases(
     check_runs: Iterable[Any],
     *,
@@ -1079,46 +1271,31 @@ def parse_leases(
     """Активные lease'и из списка check runs — по ФАКТИЧЕСКИ занятым потокам.
 
     Активная lease: check run с именем ``LEASE_CHECK_NAME``, статус
-    queued/in_progress, ``created_at`` внутри TTL (lease старше TTL — от
-    умершего прогона: capacity не держит) и валидным ``stream=<N>`` в
-    ``output.title`` (так заголовок отдаёт live API check-runs). Всё
-    остальное (completed, просроченное, мусорный title) lease
-    не резервирует. Возвращает
-    ``[{"lease_id", "stream", "created_at", "run_id"}]``.
+    queued/in_progress, timestamp внутри TTL (lease старше TTL — от
+    умершего прогона: capacity не держит) и валидным
+    ``stream=<N>[ key_env=<ENV>]`` в ``output.title`` (так заголовок отдаёт
+    live API check-runs). Completed/просроченные lease'и пропускаются.
+
+    Мусорный payload активной lease (не объект, чужое имя, битый id,
+    невалидный timestamp, non-object ``output``, нестроковый/неверный
+    ``title``, обрезанный или лишний мусор) НЕ маскируется: явный
+    ``LeasePayloadError`` с причиной. Молчаливый пропуск сделал бы поток
+    «свободным» и допустил бы второго держателя.
+
+    Возвращает ``[{"lease_id", "stream", "key_env", "created_at",
+    "run_id"}]``.
     """
     leases: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
     for run in check_runs:
-        if not isinstance(run, dict):
+        lease = _active_lease(run, now_ts=now_ts, ttl_seconds=ttl_seconds)
+        if lease is None or lease["lease_id"] in seen_ids:
+            # Одна lease может прийти дважды при сдвиге границы страниц
+            # пагинации: id учитывается один раз (иначе ёмкость ключа
+            # удвоилась бы).
             continue
-        if str(run.get("name") or "") != LEASE_CHECK_NAME:
-            continue
-        if str(run.get("status") or "") not in ("queued", "in_progress"):
-            continue
-        created = _parse_created_at(run.get("created_at"))
-        if created is None or (now_ts - created) > ttl_seconds:
-            continue
-        raw_id = run.get("id")
-        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
-            continue
-        output = run.get("output")
-        title = output.get("title") if isinstance(output, dict) else None
-        match = _TITLE_STREAM_RE.search(str(title or ""))
-        if match is None:
-            continue
-        sid = int(match.group(1))
-        if sid < 1:
-            continue
-        external_id = str(run.get("external_id") or "")
-        key_match = _TITLE_KEY_ENV_RE.search(str(title or ""))
-        leases.append(
-            {
-                "lease_id": raw_id,
-                "stream": sid,
-                "key_env": key_match.group(1) if key_match else "",
-                "created_at": created,
-                "run_id": external_id,
-            }
-        )
+        seen_ids.add(lease["lease_id"])
+        leases.append(lease)
     return leases
 
 
