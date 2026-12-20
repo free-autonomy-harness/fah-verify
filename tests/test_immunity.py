@@ -63,6 +63,8 @@ class VerifyImmunityTest(unittest.TestCase):
         )
         self.assertEqual(token_with["permission-contents"], "read")
         self.assertEqual(token_with["permission-checks"], "write")
+        # issues: read достаточно для чтения issue; комментарий к PR идёт
+        # через pull-requests: write.
         self.assertEqual(token_with["permission-issues"], "read")
         self.assertEqual(token_with["permission-pull-requests"], "write")
 

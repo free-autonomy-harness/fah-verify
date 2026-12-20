@@ -12,7 +12,7 @@
 | `scripts/meta_review.py` | независимый LLM-ревьюер (meta-edit и kernel режимы) |
 | `scripts/static_site.py`, `scripts/node_vite.py`, `scripts/profiles.py` | профили проверок |
 | `scripts/node_vite_smoke.cjs` | доверенный браузерный smoke (Playwright) |
-| `scripts/post_verify_status.py` | публикация commit status |
+| `scripts/post_verify_status.py` | last-resort failure status (fallback шага `status`) |
 | `review/meta_review_prompt.md`, `review/kernel_review_prompt.md`, `review/target_register_review_prompt.md`, `review/manual_channel_review_prompt.md` | промпты ревьюера (все четыре — с манифестом файлов и правилом усечения) |
 | `.github/workflows/verify.yml` | `verify-patch`, `verify-ref`, `verify-live` |
 | `.github/workflows/meta-review.yml` | `verify / meta-review` |
@@ -44,8 +44,7 @@
 Секция `modes:` в `checks.yml` (контракт, общий с `core`):
 `sandbox/lab: app`, `fain: site`, `console: app`, `core: python`
 (`console`/`core` добавляют GLM). Актуальное состояние — см. `checks.yml`:
-после `git pull` объявлены `sandbox`, `lab`, `fain`; `console`/`core`
-вносятся по мере подключения целевых репозиториев.
+объявлены `sandbox`, `lab`, `fain`, `console` и `core`.
 
 Live-прогон нового контракта на целевых репозиториях ещё впереди: после
 коммита `5ece43e` прогонялся только нативный CI репозитория `verify`; целевые
@@ -65,8 +64,9 @@ Immunity: `verify.py` импортирует только собственные
   ставит `external/verify` на `head_sha`.
 
 Verifier всегда выставляет `external/verify` (success/failure), даже при
-падении clone/fetch/apply. Шаг `if: always()` ставит failure, если
-`verify.py` не запустился.
+падении clone/fetch/apply. Проверки идут в отдельном job без токена, а
+отдельный job `status` (`if: always()`) создаёт токен и ставит failure, если
+prepare/checks упали, пропущены или истекли по таймауту.
 
 ## Meta-review (AI-ревьюер)
 
@@ -76,6 +76,8 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   `manage-settings/` и `verify/` → reject до LLM.
 - Маршрут LLM: обычные модели — NVIDIA; модель с префиксом `subq/` — прямой
   провайдер SubQ (`https://api.subq.ai/v1`, ключ `SUBQ_API_KEY`), не NVIDIA.
+  Ключ ревьюера `REVIEW_API_KEY` не подменяется ключом агента: NVIDIA-пул в
+  него не пишется, fallback на `NVIDIA_API_KEY` запрещён.
 - Потоки ревью (`scripts/review_streams.py`, `DEFAULT_STREAMS`): 1:
   `minimaxai/minimax-m3.1-flash` → `z-ai/glm-5.3-flash`; 2:
   `thinkingmachines/inkling-2-small` → `mistralai/mistral-large-4-1t-a52b`;
@@ -119,8 +121,10 @@ Verifier всегда выставляет `external/verify` (success/failure), 
   (`APPROVE`/`REQUEST_CHANGES`) не создаётся. Merge-гейт — только check run
   `meta-review` на head SHA.
 
-Триггеры: `repository_dispatch` (`meta-review`), `pull_request` с label
-`harness:meta-edit`, `workflow_dispatch`.
+Триггеры: только `repository_dispatch` (`meta-review`) и
+`workflow_dispatch`. `pull_request` удалён: workflow/checkout из кода PR
+исполнялись с reviewer App-токеном и `REVIEW_API_KEY`, а meta-edit триггер
+был мёртв (snapshot из base `fah-verify`).
 
 ## Устаревшее (не использовать)
 

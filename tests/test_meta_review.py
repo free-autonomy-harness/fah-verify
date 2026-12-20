@@ -86,9 +86,12 @@ class FakeGH:
         issues: dict[int, dict] | None = None,
         issues_by_repo: dict[tuple[str, int], dict] | None = None,
         missing_patch_files: set[str] | list[str] | None = None,
+        renames: dict[str, str] | None = None,
     ) -> None:
         self.pr = pr if pr is not None else make_pr()
         self.files = files if files is not None else ["scripts/prompt.md"]
+        # filename -> previous_filename (переименование в files API).
+        self.renames = dict(renames or {})
         # Имена файлов, для которых files API «не отдал» patch (binary/too large).
         self.missing_patch_files = set(missing_patch_files or ())
         self.diff = diff
@@ -105,12 +108,18 @@ class FakeGH:
         self.comments: list[str] = []
 
     def get_pull(self, repo: str, number: int) -> dict:
+        # Реальный pull payload всегда содержит changed_files; фейк держим
+        # консистентным с files API (отдельные тесты переопределяют явно).
+        if "changed_files" not in self.pr:
+            return {**self.pr, "changed_files": len(self.files)}
         return self.pr
 
     def get_pull_files(self, repo: str, number: int) -> list[dict]:
         out: list[dict] = []
         for name in self.files:
             item: dict = {"filename": name}
+            if name in self.renames:
+                item["previous_filename"] = self.renames[name]
             if name not in self.missing_patch_files:
                 item["patch"] = "@@ -1 +1 @@\n+patch"
             out.append(item)
@@ -1951,7 +1960,7 @@ class MainTest(unittest.TestCase):
             ["--repo", REPO, "--pr", "7", "--head-sha", HEAD_SHA],
             {"GH_TOKEN": "t", "REVIEW_API_KEY": ""},
         )
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         self.assertEqual(data["conclusion"], "failure")
         self.assertEqual(data["verdict"], "unavailable")
         self.assertEqual(len(gh.check_runs), 1)
@@ -2016,7 +2025,7 @@ class MainTest(unittest.TestCase):
             ],
             {"GH_TOKEN": "t", "REVIEW_API_KEY": ""},
         )
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         self.assertEqual(data["mode"], "manual-channel")
         self.assertEqual(data["channel_id"], "fah-shell-1")
         self.assertEqual(data["conclusion"], "failure")
@@ -2038,7 +2047,7 @@ class MainTest(unittest.TestCase):
             ],
             {"GH_TOKEN": "t", "REVIEW_API_KEY": ""},
         )
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         self.assertEqual(data["conclusion"], "failure")
         self.assertIn("channel_id", data["reasons"][0])
 
@@ -2262,11 +2271,11 @@ class KernelModeTest(unittest.TestCase):
 
     def test_extract_issue_number(self) -> None:
         self.assertEqual(
-            meta_review.extract_issue_number(make_kernel_pr()), 42
+            meta_review.extract_issue_number(make_kernel_pr(), KERNEL_REPO), 42
         )
         self.assertEqual(
             meta_review.extract_issue_number(
-                make_kernel_pr(body="no link")
+                make_kernel_pr(body="no link"), KERNEL_REPO
             ),
             42,  # fallback на ветку
         )
@@ -2275,7 +2284,8 @@ class KernelModeTest(unittest.TestCase):
                 make_kernel_pr(
                     body="no link",
                     head={"sha": HEAD_SHA, "ref": "main", "repo": {"full_name": KERNEL_REPO}},
-                )
+                ),
+                KERNEL_REPO,
             )
         )
 
@@ -4176,6 +4186,250 @@ class DiffChunkingFlowTest(unittest.TestCase):
         self.assertNotIn(marker, summary)
         self.assertNotIn("diff --git", summary)
         self.assertNotIn("secret", summary.lower())
+
+class HardeningRegressionTest(unittest.TestCase):
+    """M3/M4/M5/M9/M12/L7 + safe GITHUB_OUTPUT: fail-closed контракты."""
+
+    def _llm(self, verdict: str = "approve"):
+        calls: list[dict] = []
+
+        def fake_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append({"prompt": prompt, "model": model})
+            return json.dumps({"verdict": verdict, "reasons": ["ок"]})
+
+        return fake_llm, calls
+
+    # M3: rename в immune-путь / из immune-пути.
+    def test_kernel_rename_from_immune_path_is_rejected(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/run.py"],
+            renames={"publish/run.py": "verify/scripts/meta_review.py"},
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("immune", result["reasons"][0])
+        self.assertEqual(result["previous_files"], ["verify/scripts/meta_review.py"])
+
+    def test_kernel_rename_into_immune_path_is_rejected(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["verify/scripts/meta_review.py"],
+            renames={"verify/scripts/meta_review.py": "publish/run.py"},
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+
+    def test_meta_edit_rename_is_rejected(self) -> None:
+        gh = FakeGH(
+            pr=make_pr(),
+            files=["scripts/prompt.md"],
+            renames={"scripts/prompt.md": "work/scripts/prompt.md"},
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("rename", result["reasons"][0])
+
+    def test_target_register_rename_is_rejected(self) -> None:
+        pr = make_kernel_pr(
+            head={
+                "sha": HEAD_SHA,
+                "ref": "harness/target-register/fah-docs",
+                "repo": {"full_name": KERNEL_REPO},
+            }
+        )
+        gh = FakeGH(
+            pr=pr,
+            files=["targets/fah-docs.yml"],
+            renames={"targets/fah-docs.yml": "targets/other.yml"},
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("rename", result["reasons"][0])
+
+    # M4: files API неполон / слишком большой PR.
+    def test_declared_changed_files_mismatch_is_fail_closed(self) -> None:
+        gh = FakeGH(pr={**make_pr(), "changed_files": 5}, files=["scripts/prompt.md"])
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("partial file list", result["reasons"][0])
+
+    def test_pr_over_files_api_cap_is_fail_closed(self) -> None:
+        gh = FakeGH(
+            pr={**make_pr(), "changed_files": meta_review.MAX_PR_FILES + 1},
+            files=["scripts/prompt.md"],
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("caps at", result["reasons"][0])
+
+    def test_missing_changed_files_is_fail_closed(self) -> None:
+        class RawGH(FakeGH):
+            def get_pull(self, repo: str, number: int) -> dict:
+                return self.pr  # без changed_files
+
+        gh = RawGH(pr=make_pr(), files=["scripts/prompt.md"])
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("changed_files", result["reasons"][0])
+
+    def test_exactly_cap_files_is_allowed(self) -> None:
+        # Ровно 3000 объявленных и отданных файлов — граница допустима;
+        # проверяем только счётчик (guard'ы файлов не запускаем: meta-edit
+        # отклонит больше одного файла, поэтому используем kernel).
+        files = [f"publish/mod_{i}.py" for i in range(meta_review.MAX_PR_FILES)]
+        gh = FakeGH(pr=make_kernel_pr(), files=files)
+        self.assertEqual(gh.pr.get("changed_files"), None)
+        meta_review.check_changed_files_count(
+            {**make_kernel_pr(), "changed_files": meta_review.MAX_PR_FILES},
+            gh.get_pull_files(KERNEL_REPO, 41),
+        )
+
+    # M5: номер issue.
+    def test_issue_number_branch_priority_over_body(self) -> None:
+        pr = make_kernel_pr(body="no link")
+        self.assertEqual(meta_review.extract_issue_number(pr, KERNEL_REPO), 42)
+
+    def test_issue_number_body_must_be_anchored_to_repo(self) -> None:
+        pr = make_kernel_pr(
+            body="See https://github.com/other/repo/issues/7",
+            head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
+        )
+        self.assertIsNone(meta_review.extract_issue_number(pr, KERNEL_REPO))
+        pr = make_kernel_pr(
+            body=f"See https://github.com/{KERNEL_REPO}/issues/7",
+            head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
+        )
+        self.assertEqual(meta_review.extract_issue_number(pr, KERNEL_REPO), 7)
+
+    def test_issue_number_ambiguity_is_rejected(self) -> None:
+        pr = make_kernel_pr(
+            body=(
+                f"https://github.com/{KERNEL_REPO}/issues/7 "
+                f"https://github.com/{KERNEL_REPO}/issues/8"
+            ),
+            head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
+        )
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.extract_issue_number(pr, KERNEL_REPO)
+        # Конфликт ветки и body тоже неоднозначен.
+        conflict = make_kernel_pr(body=f"https://github.com/{KERNEL_REPO}/issues/7")
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.extract_issue_number(conflict, KERNEL_REPO)
+
+    # M9: exit code отражает conclusion.
+    def test_main_returns_zero_only_for_success(self) -> None:
+        gh = FakeGH()
+        for conclusion, expected in (("success", 0), ("failure", 1)):
+            with self.subTest(conclusion=conclusion):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = str(Path(tmp) / "result.json")
+                    with mock.patch.dict(
+                        os.environ,
+                        {"GH_TOKEN": "t", "REVIEW_API_KEY": "secret"},
+                        clear=False,
+                    ), mock.patch.object(
+                        meta_review, "GitHub", lambda token: gh
+                    ), mock.patch.object(
+                        meta_review,
+                        "review_pull",
+                        lambda gh, **kw: {
+                            "conclusion": conclusion,
+                            "check_posted": True,
+                            "verdict": "approve" if conclusion == "success" else "reject",
+                        },
+                    ), redirect_stdout(io.StringIO()):
+                        rc = meta_review.main(
+                            ["--repo", REPO, "--pr", "7", "--out", out]
+                        )
+                    self.assertEqual(rc, expected)
+                    self.assertEqual(
+                        json.loads(Path(out).read_text())["conclusion"], conclusion
+                    )
+
+    # L7: repo/issue_repo/PR/SHA валидация.
+    def test_invalid_repo_names_are_rejected(self) -> None:
+        for bad in ("", "owner", "owner/", "/name", "owner/../name", "a b/c", "o/n\nx"):
+            with self.subTest(repo=bad):
+                with self.assertRaises(meta_review.ReviewError):
+                    meta_review.validate_repo_full_name(bad)
+
+    def test_manual_issue_repo_is_validated(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.validate_manual_channel_context(
+                channel_id="chan-1",
+                head_sha=HEAD_SHA,
+                issue_repo="not-a-repo",
+                issue_number=1,
+            )
+
+    def test_main_rejects_invalid_repo_and_sha(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                meta_review.main(["--repo", "not-a-repo", "--pr", "1"]), 2
+            )
+            self.assertEqual(
+                meta_review.main(
+                    ["--repo", REPO, "--pr", "1", "--head-sha", "XYZ"]
+                ),
+                2,
+            )
+
+    # Safe GITHUB_OUTPUT: перевод строки не подделывает соседний output.
+    def test_write_output_rejects_newline_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out"
+            path.write_text("")
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(path)}):
+                meta_review._write_output(
+                    "check_posted", "true\nconclusion=success"
+                )
+            self.assertEqual(path.read_text(), "")
+
+    # M12: дефолтная модель не Kimi.
+    def test_default_model_is_allowed_model(self) -> None:
+        self.assertEqual(meta_review.DEFAULT_MODEL, "z-ai/glm-5.3-flash")
+        self.assertNotIn("kimi", meta_review.DEFAULT_MODEL)
+
+    # L5: уже усечённый diff не усекается повторно (legacy-вызов без флага).
+    def test_prepared_diff_is_not_truncated_twice(self) -> None:
+        big = "+" * (meta_review.MAX_DIFF_CHARS + 1)
+        prepared, truncated = meta_review.prepare_diff(big)
+        self.assertTrue(truncated)
+        prompt = meta_review.build_prompt(
+            "{{DIFF}}", lesson={}, diff=prepared, title="t", body="b"
+        )
+        self.assertEqual(prompt.count(meta_review.DIFF_TRUNCATED_HEADER), 1)
+        self.assertEqual(prompt.count(meta_review.DIFF_TRUNCATED_MARKER), 1)
+        self.assertTrue(prompt.endswith(meta_review.DIFF_TRUNCATED_MARKER))
 
 
 

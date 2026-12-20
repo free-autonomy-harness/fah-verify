@@ -15,17 +15,20 @@ name: verify / meta-review
 # (manage-settings/scripts/harness_edit_merge.py) требует, чтобы check run
 # `meta-review` на head SHA был success.
 #
-# Триггеры:
+# Триггеры (только dispatch):
 #   * repository_dispatch `meta-review` — основной путь для PR из другого
 #     репозитория (payload: repo, pr, head_sha, mode, channel_id, issue_repo,
-#     issue_number); событие `pull_request` не срабатывает в чужом репо, поэтому
-#     нужен явный dispatch;
-#   * pull_request [labeled] — PR в этом же репозитории с label
-#     `harness:meta-edit` (label добавляет мета-редактор);
+#     issue_number);
 #   * workflow_dispatch — ручной прогон (approve/reject smoke).
+#
+# `pull_request [labeled]` удалён намеренно (hardening H1/M8):
+#   * для pull_request GitHub исполняет workflow-файл и checkout из PR
+#     (merge ref), т.е. код PR получал reviewer App token и REVIEW_API_KEY;
+#   * meta-edit PR живут в fah-work: snapshot memory/published.json из base
+#     fah-verify не существует, триггер был мёртв.
+# События opened/synchronize/reopened тоже не используются: вердикт
+# запрашивается явным dispatch, а не каждым обновлением PR.
 on:
-  pull_request:
-    types: [labeled]
   repository_dispatch:
     types: [meta-review]
   workflow_dispatch:
@@ -87,38 +90,40 @@ permissions:
   checks: write
 
 concurrency:
-  group: meta-review-${{ github.event.pull_request.number || github.event.client_payload.pr || inputs.pr || github.run_id }}
+  # Один вердикт на PR: repo+pr из payload (dispatch) или inputs (ручной
+  # прогон); run_id — только если PR не указан вовсе. cancel-in-progress
+  # выключен: устаревший прогон сам сверяет head SHA и падает fail-closed.
+  group: meta-review-${{ github.event.client_payload.repo || inputs.repo || github.repository }}-${{ github.event.client_payload.pr || github.event.client_payload.pr_number || inputs.pr || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   review:
     # 0) workflow_dispatch: только default branch. Workflow-файл ручного
     #    запуска берётся из выбранного ref, а job держит App-секреты и
-    #    REVIEW_API_KEY; pull_request/repository_dispatch guard не трогает.
-    # 1) pull_request: только label harness:meta-edit и только PR из того же
-    #    репозитория (форк не получает секреты, но и ревью не проходит).
-    # 2) repository_dispatch: без label-фильтра.
+    #    REVIEW_API_KEY; repository_dispatch guard не трогает.
+    # pull_request-триггер удалён (H1/M8): для него GitHub исполняет
+    # workflow-файл из PR, а job держит секреты ревьюера.
     if: >-
       (github.event_name != 'workflow_dispatch' ||
-       github.ref == 'refs/heads/main') &&
-      (github.event_name != 'pull_request' ||
-       (github.event.label.name == 'harness:meta-edit' &&
-        github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name))
+       github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     # 40 мин = 2400s: бюджет цепочки 2100s + резерв публикации 60s + pre/post
     # шаги ~150s ≈ 2280s, запас ~120s. LLM_TIMEOUT=900s: две полные попытки
     # (2×900=1800 ≤ 2100-60=2040) и ещё 240s на третью модель/повтор или
     # публикацию. 2400s + 300s = 2700s = LEASE_TTL_SECONDS (review_streams.py):
-    # job не переживает свой lease даже в худшем случае. 35 мин недостаточно:
-    # при исчерпании бюджета job должен успеть опубликовать failure check run
-    # (fail-closed) и release lease.
+    # job не переживает свой lease даже в худшем случае. При исчерпании
+    # бюджета job должен успеть опубликовать failure check run (fail-closed)
+    # и release lease.
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          # Скрипты/промпты ревьюера всегда из default branch: workflow_dispatch
+          # не должен исполнять код произвольно выбранного ref с секретами.
+          ref: ${{ github.event.repository.default_branch }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -169,9 +174,6 @@ jobs:
           MANUAL_ISSUE_NUMBER: ${{ inputs.issue_number }}
           MANUAL_STREAM: ${{ inputs.stream }}
           MANUAL_FALLBACK_STREAMS: ${{ inputs.fallback_streams }}
-          PR_REPO: ${{ github.event.pull_request.base.repo.full_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           case "$EVENT_NAME" in
             repository_dispatch)
@@ -197,28 +199,50 @@ jobs:
               fallback_streams="$MANUAL_FALLBACK_STREAMS"
               ;;
             *)
-              # Репозиторий самого PR (не текущий checkout): ревьюер читает
-              # чужой PR и ставит check run ему.
-              repo="$PR_REPO"
-              pr="$PR_NUMBER"
-              sha="$PR_SHA"
-              mode="auto"
-              channel_id=""
-              issue_repo=""
-              issue_number=""
-              stream=""
-              fallback_streams=""
+              echo "unsupported event '$EVENT_NAME': only dispatch triggers are allowed" >&2
+              exit 1
               ;;
           esac
           if [ -z "$repo" ]; then
             repo="free-autonomy-harness/fah-work"
           fi
+          # Строгая валидация ДО записи в $GITHUB_OUTPUT и до App-токена:
+          # перевод строки в payload подделал бы соседние outputs
+          # (printf 'a=1\nb=2' в GITHUB_OUTPUT = два output'а).
+          reject_multiline() {
+            case "$1" in
+              *$'\n'*|*$'\r'*) echo "invalid $2: contains a newline" >&2; exit 1 ;;
+            esac
+          }
+          reject_multiline "$repo" repo
+          reject_multiline "$pr" pr
+          reject_multiline "$sha" sha
+          reject_multiline "$mode" mode
+          reject_multiline "$channel_id" channel_id
+          reject_multiline "$issue_repo" issue_repo
+          reject_multiline "$issue_number" issue_number
+          reject_multiline "$stream" stream
+          reject_multiline "$fallback_streams" fallback_streams
           case "$repo" in
             */*) ;;
             *) echo "repo must be owner/name, got $repo" >&2; exit 1 ;;
           esac
-          if [ -z "$pr" ]; then
-            echo "PR number is missing in the event payload" >&2
+          if ! printf '%s' "$repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+            echo "repo has invalid characters: $repo" >&2
+            exit 1
+          fi
+          case "$repo" in
+            */../*|../*|*/..|..) echo "repo must not contain '..': $repo" >&2; exit 1 ;;
+          esac
+          case "$pr" in
+            ''|*[!0-9]*) echo "PR number must be a positive integer, got '$pr'" >&2; exit 1 ;;
+          esac
+          if [ "$pr" -le 0 ]; then
+            echo "PR number must be a positive integer, got '$pr'" >&2
+            exit 1
+          fi
+          if [ -n "$sha" ] && ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "head SHA must be exact 40 lowercase hex, got '$sha'" >&2
             exit 1
           fi
           if [ -z "$mode" ]; then
@@ -246,6 +270,9 @@ jobs:
                 echo "manual-channel issue_repo must be owner/name" >&2
                 exit 1
               fi
+              case "$issue_repo" in
+                */../*|../*|*/..|..) echo "manual-channel issue_repo must not contain '..'" >&2; exit 1 ;;
+              esac
               case "$issue_number" in
                 ''|*[!0-9]*) echo "manual-channel issue_number must be numeric" >&2; exit 1 ;;
               esac
@@ -256,20 +283,28 @@ jobs:
             issue_repo=""
             issue_number=""
           fi
+          # scope = репозитории для App-токена. Пустой scope означал бы
+          # токен на всю installation (все репозитории) — запрещено.
           scope="${repo##*/}"
+          if [ -z "$scope" ]; then
+            echo "refusing to create an App token with an empty repository scope" >&2
+            exit 1
+          fi
           if [ -n "$issue_repo" ] && [ "${issue_repo##*/}" != "${repo##*/}" ]; then
             scope="$scope,${issue_repo##*/}"
           fi
-          echo "repo=$repo" >> "$GITHUB_OUTPUT"
-          echo "pr=$pr" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "channel_id=$channel_id" >> "$GITHUB_OUTPUT"
-          echo "issue_repo=$issue_repo" >> "$GITHUB_OUTPUT"
-          echo "issue_number=$issue_number" >> "$GITHUB_OUTPUT"
-          echo "stream=$stream" >> "$GITHUB_OUTPUT"
-          echo "fallback_streams=$fallback_streams" >> "$GITHUB_OUTPUT"
-          echo "repositories=$scope" >> "$GITHUB_OUTPUT"
+          {
+            printf 'repo=%s\n' "$repo"
+            printf 'pr=%s\n' "$pr"
+            printf 'sha=%s\n' "$sha"
+            printf 'mode=%s\n' "$mode"
+            printf 'channel_id=%s\n' "$channel_id"
+            printf 'issue_repo=%s\n' "$issue_repo"
+            printf 'issue_number=%s\n' "$issue_number"
+            printf 'stream=%s\n' "$stream"
+            printf 'fallback_streams=%s\n' "$fallback_streams"
+            printf 'repositories=%s\n' "$scope"
+          } >> "$GITHUB_OUTPUT"
 
       # Токен независимого reviewer App: только PR-репозиторий и, для
       # manual-channel с cross-repo issue, явно указанный issue-репозиторий.
@@ -284,7 +319,7 @@ jobs:
       # pull-requests write.
       - name: Reviewer App token
         id: work
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.REVIEWER_APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -328,41 +363,6 @@ jobs:
       # merger ждёт таймаут вместо быстрого unavailable. always() на
       # шаге токена не используется: при сбое preflight токен не
       # выпускается.
-      # Декларативный mini-config fah.config.yml: секрет можно переименовать
-      # без правки workflow. В шаг попадают ТОЛЬКО NVIDIA-переменные и явный
-      # repo-алиас, не весь секретный JSON. Если алиас недоступен, скрипт
-      # выбирает чётный NVIDIA_API_KEY_2/4/6… из bounded allowlist 1..16.
-      - name: Install key-config dependency
-        run: python -m pip install 'PyYAML>=6.0,<7'
-
-      - name: Resolve Q2 NVIDIA key
-        id: nvidia-key
-        env:
-          PR_NUMBER: ${{ steps.pr.outputs.pr }}
-          VERIFY_NVIDIA_API_KEY: ${{ secrets.VERIFY_NVIDIA_API_KEY }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
-          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
-          NVIDIA_API_KEY_3: ${{ secrets.NVIDIA_API_KEY_3 }}
-          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
-          NVIDIA_API_KEY_5: ${{ secrets.NVIDIA_API_KEY_5 }}
-          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
-          NVIDIA_API_KEY_7: ${{ secrets.NVIDIA_API_KEY_7 }}
-          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
-          NVIDIA_API_KEY_9: ${{ secrets.NVIDIA_API_KEY_9 }}
-          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
-          NVIDIA_API_KEY_11: ${{ secrets.NVIDIA_API_KEY_11 }}
-          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
-          NVIDIA_API_KEY_13: ${{ secrets.NVIDIA_API_KEY_13 }}
-          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
-          NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
-          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
-        run: |
-          NAME=$(python3 scripts/nvidia_key.py --queue service --discriminator "$PR_NUMBER")
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "::add-mask::${!NAME}"
-          echo "REVIEW_API_KEY=${!NAME}" >> "$GITHUB_ENV"
-
       - name: Select review stream
         id: stream
         env:
@@ -382,17 +382,17 @@ jobs:
         id: review
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
-          # REVIEW_API_KEY уже установлен шагом nvidia-key через masked GITHUB_ENV.
-          # Один и тот же REVIEW_API_KEY работает для всех потоков/моделей.
-          # Legacy-цепочка на случай пустого --stream (сбой выбора потока):
-          # совпадает с потоком 1 из scripts/review_streams.py.
-          # Поток 4 — SubQ: при выборе свободного потока он в приоритете
-          # (см. SUBQ_API_KEY ниже и select_stream).
+          # Отдельный секрет ревьюера: ключ агента не должен попадать сюда.
+          # Fallback на NVIDIA_API_KEY запрещён: он смешивает ключи разных
+          # ролей, и ревьюер молча работал бы ключом агента. Один и тот же
+          # REVIEW_API_KEY работает для всех потоков/моделей; legacy-цепочка
+          # при пустом --stream совпадает с потоком 1 (scripts/review_streams.py).
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
           REVIEW_FALLBACK_MODELS: z-ai/glm-5.3-flash
-          # SubQ-поток 4: отдельный секрет провайдера; шаг nvidia-key
-          # (allowlist NVIDIA_*) его не выбирает и не подменяет. Нет
-          # секрета — попытка SubQ быстро падает, цепочка уходит в NVIDIA.
+          # SubQ-поток 4: отдельный секрет провайдера; NVIDIA-пул его не
+          # выбирает и не подменяет. Нет секрета — попытка SubQ быстро
+          # падает, цепочка уходит в NVIDIA.
           SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           REVIEW_MAX_ATTEMPTS: '2'
           REVIEW_BUDGET_SECONDS: '2100'
@@ -510,7 +510,14 @@ jobs:
                 python3 - "$report" <<'PY'
           import json
           import sys
-          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          try:
+              with open(sys.argv[1], encoding="utf-8") as fh:
+                  r = json.load(fh)
+          except Exception as exc:  # noqa: BLE001
+              # Summary не должен ронять job: битый отчёт уже fail-closed
+              # в самом review-шаге.
+              print(f"- report: could not parse: {exc}")
+              raise SystemExit(0)
           print(f"- verdict: `{r.get('verdict')}`")
           print(f"- conclusion: `{r.get('conclusion')}`")
           for reason in (r.get("reasons") or []):
@@ -522,7 +529,7 @@ jobs:
 
       - name: Upload meta-review report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: meta-review-result
           path: |

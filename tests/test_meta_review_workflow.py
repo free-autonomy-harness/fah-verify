@@ -6,7 +6,10 @@ Reviewer App отделён от App merger'а, а token остаётся repo-s
 """
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -61,6 +64,97 @@ def _executed_after_failure(doc: dict, failed_name: str) -> list[str]:
 
 
 class MetaReviewWorkflowTest(unittest.TestCase):
+    def test_only_dispatch_triggers_no_pull_request(self) -> None:
+        # H1/M8: pull_request исполнял код PR с reviewer App token и
+        # REVIEW_API_KEY, а meta-edit триггер был мёртв (snapshot из base
+        # fah-verify). Остаются только явные dispatch-пути.
+        doc = _workflow()
+        triggers = doc.get("on", doc.get(True))
+        self.assertNotIn("pull_request", triggers)
+        self.assertNotIn("pull_request_target", triggers)
+        self.assertEqual(triggers["repository_dispatch"]["types"], ["meta-review"])
+        self.assertIn("workflow_dispatch", triggers)
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("github.event.pull_request", text)
+        self.assertNotIn("github.event.label", text)
+        # Dispatch исполняет скрипты только из default branch, не из
+        # произвольно выбранного ref.
+        checkout = next(
+            step
+            for step in _steps(doc)
+            if str(step.get("uses") or "").startswith("actions/checkout@")
+        )
+        self.assertEqual(
+            checkout["with"]["ref"],
+            "${{ github.event.repository.default_branch }}",
+        )
+
+    def test_review_key_and_model_do_not_fall_back(self) -> None:
+        # Второй M2: ключ ревьюера не подменяется ключом агента.
+        review = _step(_workflow(), "Review PR")
+        env = review["env"]
+        self.assertEqual(env["REVIEW_API_KEY"], "${{ secrets.REVIEW_API_KEY }}")
+        self.assertNotIn("NVIDIA_API_KEY", env["REVIEW_API_KEY"])
+        # M12: дефолт модели — из разрешённой цепочки main (MiniMax primary,
+        # GLM fallback), не Kimi.
+        self.assertEqual(
+            env["REVIEW_MODEL"],
+            "${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}",
+        )
+        self.assertNotIn("kimi", env["REVIEW_MODEL"])
+
+    def test_preflight_also_checks_private_key(self) -> None:
+        # Второй M3: preflight проверяет и приватный ключ App. Main-архитектура:
+        # ключ читается из APP_PRIVATE_KEY, а identity после выпуска токена
+        # дополнительно сверяется с EXPECTED_REVIEWER_APP_ID.
+        preflight = _step(_workflow(), "Preflight reviewer App identity")
+        env = preflight["env"]
+        self.assertEqual(env["APP_PRIVATE_KEY"], "${{ secrets.APP_PRIVATE_KEY }}")
+        self.assertIn('[ -z "$APP_PRIVATE_KEY" ]', preflight["run"])
+        identity = _step(_workflow(), "Verify reviewer App token identity")
+        self.assertIn("reviewer_app_identity.py", identity["run"])
+
+    def test_concurrency_includes_repo_and_pr(self) -> None:
+        # Второй M5: группа сериализует один PR, а не случайные run_id.
+        concurrency = _workflow()["concurrency"]
+        group = concurrency["group"]
+        self.assertIn("github.event.client_payload.pr", group)
+        self.assertIn("inputs.pr", group)
+        self.assertIn("github.event.client_payload.repo", group)
+        self.assertIs(concurrency["cancel-in-progress"], False)
+
+    def test_resolve_validates_before_writing_outputs(self) -> None:
+        # Второй M6/M7: строгая валидация и безопасная запись GITHUB_OUTPUT;
+        # пустой scope (токен на всю installation) запрещён.
+        run = _step(_workflow(), "Resolve PR coordinates")["run"]
+        self.assertIn('case "$pr" in', run)
+        self.assertIn("*[!0-9]*", run)
+        self.assertIn("^[0-9a-f]{40}$", run)  # sha для всех режимов
+        self.assertIn("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", run)
+        self.assertIn("repo must not contain '..'", run)
+        self.assertIn("refusing to create an App token with an empty repository scope", run)
+        self.assertIn("printf 'repo=%s\\n'", run)
+        self.assertNotIn('echo "repo=$repo" >> "$GITHUB_OUTPUT"', run)
+
+    def test_actions_are_pinned_to_sha(self) -> None:
+        # C2: pinned SHA вместо мутабельного тега, особенно у meta-review
+        # с приватным ключом App.
+        for step in _steps(_workflow()):
+            uses = str(step.get("uses") or "")
+            if not uses:
+                continue
+            self.assertRegex(
+                uses,
+                r"^[^@]+@[0-9a-f]{40}$",
+                f"{step.get('name')}: action must be pinned to a commit SHA",
+            )
+
+    def test_summary_parsing_cannot_fail_job(self) -> None:
+        # Второй M11: парсинг отчёта в summary обёрнут в try/except.
+        summary = _step(_workflow(), "Job summary")
+        self.assertIn("try:", summary["run"])
+        self.assertIn("except Exception", summary["run"])
+
     def test_repository_dispatch_payload_is_extracted_through_env(self) -> None:
         doc = _workflow()
         triggers = doc.get("on", doc.get(True))
@@ -247,9 +341,14 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn("fallback_streams", inputs)
 
     def test_single_shared_review_api_key_comment(self) -> None:
-        """Один NVIDIA API key на все потоки: ключ ревьюера не от агента."""
+        """Один общий REVIEW_API_KEY на все потоки: только секрет ревьюера."""
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("REVIEW_API_KEY", text)
+        # Ключ ревьюера не приходит из NVIDIA-пула: мёртвый шаг удалён,
+        # GITHUB_ENV больше не подмешивает второй источник.
+        self.assertNotIn("REVIEW_API_KEY=${!NAME}", text)
+        self.assertNotIn("nvidia-key", text)
+        self.assertNotIn('>> "$GITHUB_ENV"', text)
         # Ключи агента/мерджера в ревьюере не используются.
         self.assertNotIn("AGENT_API_KEY", text)
         self.assertNotIn("MANAGE_APP_PRIVATE_KEY", text)
@@ -444,6 +543,106 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(inputs["mode"]["options"], ["auto", "manual-channel"])
         self.assertEqual(inputs["mode"]["default"], "auto")
         self.assertEqual(inputs["channel_id"]["default"], "")
+
+
+class ResolveCoordinatesScriptTest(unittest.TestCase):
+    """Функциональный контракт resolve-шага (V1-подобная защита от инъекций)."""
+
+    def _run(self, **overrides: str) -> tuple[subprocess.CompletedProcess, str]:
+        script = _step(_workflow(), "Resolve PR coordinates")["run"]
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "EVENT_NAME": "repository_dispatch",
+            "DISPATCH_REPO": "free-autonomy-harness/harness-work",
+            "DISPATCH_PR": "7",
+            "DISPATCH_SHA": "b" * 40,
+            "DISPATCH_MODE": "auto",
+            "DISPATCH_CHANNEL_ID": "",
+            "DISPATCH_ISSUE_REPO": "",
+            "DISPATCH_ISSUE_NUMBER": "",
+        }
+        env.update(overrides)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.write_text("")
+            env["GITHUB_OUTPUT"] = str(output)
+            proc = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            return proc, output.read_text()
+
+    def test_valid_dispatch_writes_single_scope(self) -> None:
+        proc, outputs = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("repo=free-autonomy-harness/harness-work", outputs)
+        self.assertIn("pr=7", outputs)
+        self.assertIn("mode=auto", outputs)
+        self.assertIn("repositories=harness-work", outputs)
+
+    def test_newline_injection_is_rejected(self) -> None:
+        proc, outputs = self._run(DISPATCH_PR="7\nsha=deadbeef")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("sha=deadbeef", outputs)
+
+    def test_newline_in_stream_is_rejected(self) -> None:
+        # fah-verify#30 нит 1: stream тоже пишется в $GITHUB_OUTPUT, поэтому
+        # встроенный \n подделал бы соседние outputs (mode/channel_id).
+        proc, outputs = self._run(DISPATCH_STREAM="1\nmode=manual-channel")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("invalid stream", proc.stderr)
+        self.assertNotIn("mode=manual-channel", outputs)
+
+    def test_newline_in_fallback_streams_is_rejected(self) -> None:
+        proc, outputs = self._run(
+            DISPATCH_FALLBACK_STREAMS="2\nchannel_id=forged"
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("invalid fallback_streams", proc.stderr)
+        self.assertNotIn("channel_id=forged", outputs)
+
+    def test_newline_in_mode_is_rejected(self) -> None:
+        proc, outputs = self._run(DISPATCH_MODE="auto\nchannel_id=forged")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("invalid mode", proc.stderr)
+        self.assertNotIn("channel_id=forged", outputs)
+
+    def test_valid_stream_values_still_accepted(self) -> None:
+        proc, outputs = self._run(
+            DISPATCH_STREAM="1", DISPATCH_FALLBACK_STREAMS="2,3"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("stream=1", outputs)
+        self.assertIn("fallback_streams=2,3", outputs)
+
+    def test_invalid_repo_and_sha_are_rejected(self) -> None:
+        for overrides in (
+            {"DISPATCH_REPO": "owner"},
+            {"DISPATCH_REPO": "owner/../repo"},
+            {"DISPATCH_SHA": "not-a-sha"},
+            {"DISPATCH_PR": "0"},
+            {"DISPATCH_MODE": "bogus"},
+        ):
+            with self.subTest(**overrides):
+                proc, _ = self._run(**overrides)
+                self.assertNotEqual(proc.returncode, 0)
+
+    def test_manual_channel_requires_sha_and_channel(self) -> None:
+        base = {"DISPATCH_MODE": "manual-channel"}
+        proc, _ = self._run(**base)
+        self.assertNotEqual(proc.returncode, 0)
+        proc, outputs = self._run(
+            **base, DISPATCH_CHANNEL_ID="fah-shell-1"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("mode=manual-channel", outputs)
+
+    def test_unsupported_event_fails(self) -> None:
+        proc, _ = self._run(EVENT_NAME="pull_request")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("unsupported event", proc.stderr)
 
 
 if __name__ == "__main__":
