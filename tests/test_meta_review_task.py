@@ -195,6 +195,7 @@ class VerdictTest(unittest.TestCase):
                 "repo": REPO,
                 "pr": 7,
                 "head_sha": HEAD_SHA,
+                "base_sha": BASE_SHA,
                 "comment": comment,
             }
         )
@@ -208,6 +209,7 @@ class VerdictTest(unittest.TestCase):
                 "repo": REPO,
                 "pr": 7,
                 "head_sha": HEAD_SHA,
+                "base_sha": BASE_SHA,
                 "check_run": {
                     "name": "meta-review",
                     "head_sha": HEAD_SHA,
@@ -243,12 +245,22 @@ class CoordinatesTest(unittest.TestCase):
         self.assertEqual(spec["head_ref"], "fix/x")
 
     def test_invalid_optional_coordinates_are_dropped(self) -> None:
-        spec, _ = build_task_spec(
-            result_payload(head_ref="bad ref with spaces", base_sha="not-a-sha")
-        )
+        spec, _ = build_task_spec(result_payload(head_ref="bad ref with spaces"))
         assert spec is not None
         self.assertNotIn("head_ref", spec)
-        self.assertNotIn("base_sha", spec)
+
+    def test_invalid_base_sha_gives_no_task(self) -> None:
+        for bad in ("not-a-sha", "", "0" * 40, BASE_SHA.upper()):
+            spec, reason = build_task_spec(result_payload(base_sha=bad))
+            self.assertIsNone(spec, bad)
+            self.assertIn("base_sha", reason)
+
+    def test_missing_base_sha_gives_no_task(self) -> None:
+        # work#81 требует base_sha у канонической meta-review спеки: без него
+        # consumer отклонит задачу, поэтому producer её не выпускает.
+        spec, reason = build_task_spec(result_payload(base_sha=None))
+        self.assertIsNone(spec)
+        self.assertIn("base_sha", reason)
 
     def test_details_url_with_credentials_is_dropped(self) -> None:
         spec, _ = build_task_spec(
@@ -325,6 +337,21 @@ class PointsTest(unittest.TestCase):
             + sum(len(point) for point in inner["points"])
         )
         self.assertLessEqual(total, meta_review_task.MAX_TOTAL_TEXT_CHARS)
+
+    def test_multibyte_text_fits_the_byte_cap(self) -> None:
+        # 20 пунктов по ~1900 CJK-символов укладываются в 32000 символов, но
+        # в UTF-8 занимают ~90 KB -- больше потолка consumer'а (work#81).
+        payload = result_payload(
+            reasons=[("汉" * 1900) + f"#{index}" for index in range(20)]
+        )
+        spec, _ = build_task_spec(payload)
+        assert spec is not None
+        rendered = json.dumps(spec, ensure_ascii=False, indent=2) + "\n"
+        self.assertLessEqual(
+            len(rendered.encode("utf-8")), meta_review_task.MAX_SPEC_BYTES
+        )
+        self.assertTrue(spec["spec"]["points"])
+        validate_contract(spec)
 
     def test_no_findings_gives_no_task(self) -> None:
         spec, reason = build_task_spec(
@@ -430,6 +457,7 @@ class GarbageInputTest(unittest.TestCase):
             "repo": REPO,
             "pr": 7,
             "head_sha": HEAD_SHA,
+            "base_sha": BASE_SHA,
             "verdict": "reject",
             "reasons": [None, 5, {"nested": True}, ["list"], "real reason"],
             "check_run": "not a dict",
@@ -554,6 +582,10 @@ class ContractTest(unittest.TestCase):
         self.spec["head_sha"] = HEAD_SHA[:12]
         self.assert_invalid(self.spec, "head_sha")
 
+    def test_missing_base_sha(self) -> None:
+        del self.spec["base_sha"]
+        self.assert_invalid(self.spec, "base_sha")
+
     def test_unknown_spec_field(self) -> None:
         self.spec["spec"]["ordinal"] = 1
         self.assert_invalid(self.spec, "unknown field")
@@ -649,6 +681,8 @@ class CliTest(unittest.TestCase):
                 "7",
                 "--head-sha",
                 HEAD_SHA,
+                "--base-sha",
+                BASE_SHA,
                 "--point",
                 "from argument",
                 "--reason",

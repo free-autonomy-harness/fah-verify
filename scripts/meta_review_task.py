@@ -8,7 +8,7 @@ producer для третьего kind: он читает уже опублико
 
     {"kind": "meta-review",
      "repo": "owner/name", "pr": int,
-     "head_sha": "<40hex>", "head_ref": "<branch>"?, "base_sha": "<40hex>"?,
+     "head_sha": "<40hex>", "head_ref": "<branch>"?, "base_sha": "<40hex>",
      "spec": {"title": str, "summary": str, "points": [str],
               "instruction": str, "capped": bool,
               "review_run_id": int|null, "details_url": str|null},
@@ -66,6 +66,9 @@ MAX_TOTAL_TEXT_CHARS = 32000
 MAX_ATTEMPTS = 10
 MAX_DETAILS_URL_CHARS = 2000
 MAX_SECRET_VALUES = 64
+# Потолок размера файла task-spec у consumer'а (work#81): лимиты в символах
+# не ограничивают UTF-8 байты, поэтому producer проверяет и байты.
+MAX_SPEC_BYTES = 65536
 
 # Два fix-сигнала на PR -- cap merger'а review-fix (manage-settings#138).
 CAP = 2
@@ -767,6 +770,13 @@ def _fit_points(
     return kept
 
 
+def _rendered_bytes(spec: Mapping[str, Any]) -> int:
+    """Размер JSON ровно в том виде, в каком его пишет CLI (indent=2, UTF-8)."""
+    return len(
+        (json.dumps(spec, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    )
+
+
 def _verdict_title(title: str) -> bool:
     return (
         re.fullmatch(
@@ -843,6 +853,10 @@ def build_task_spec(
         return None, "missing or invalid PR number"
     if head_sha is None:
         return None, "missing or invalid head SHA (exact 40 lowercase hex)"
+    if coords["base_sha"] is None:
+        # Consumer (work#81) требует base_sha у канонической спеки: без него
+        # задача не запустится, поэтому producer её не выпускает.
+        return None, "missing or invalid base_sha (exact 40 lowercase hex)"
 
     records = prior_records(prior)
     # Cap считается по PR: записи без head_sha -- мусор, они не сигналы.
@@ -900,11 +914,15 @@ def build_task_spec(
 
     points = _fit_points(title, summary, instruction, points)
 
-    spec: dict[str, Any] = {"kind": TASK_KIND, "repo": repo, "pr": pr, "head_sha": head_sha}
+    spec: dict[str, Any] = {
+        "kind": TASK_KIND,
+        "repo": repo,
+        "pr": pr,
+        "head_sha": head_sha,
+        "base_sha": coords["base_sha"],
+    }
     if coords["head_ref"]:
         spec["head_ref"] = coords["head_ref"]
-    if coords["base_sha"]:
-        spec["base_sha"] = coords["base_sha"]
     spec["spec"] = {
         "title": title,
         "summary": summary,
@@ -916,6 +934,12 @@ def build_task_spec(
     }
     spec["constraints"] = {"no_repeat_sha": True, "max_attempts": remaining}
     spec["token_scope"] = dict(TOKEN_SCOPE)
+
+    # Consumer читает файл спеки с жёстким потолком 65536 байт: символьные
+    # лимиты его не гарантируют (мультибайтный UTF-8), поэтому хвостовые
+    # пункты отбрасываются, пока отрендеренный JSON не влезет.
+    while spec["spec"]["points"] and _rendered_bytes(spec) > MAX_SPEC_BYTES:
+        spec["spec"]["points"].pop()
 
     validate_contract(spec)
     if capped:
@@ -945,8 +969,10 @@ def validate_contract(spec: object) -> None:
     _require(_sha(data.get("head_sha")) is not None, "head_sha must be exact 40-hex lowercase")
     if data.get("head_ref") is not None:
         _require(_ref(data.get("head_ref")) is not None, "head_ref must be a valid branch")
-    if data.get("base_sha") is not None:
-        _require(_sha(data.get("base_sha")) is not None, "base_sha must be exact 40-hex lowercase")
+    _require(
+        _sha(data.get("base_sha")) is not None,
+        "base_sha is required for kind=meta-review (exact 40-hex lowercase)",
+    )
 
     inner = data.get("spec")
     _require(isinstance(inner, dict), f"spec must be an object (got {_describe(inner)})")
@@ -1012,6 +1038,13 @@ def validate_contract(spec: object) -> None:
     _require(scope.get("contents") == "read", "token_scope.contents must be read for meta-review")
     _require(scope.get("pull_requests") in ("read", "write"), "token_scope.pull_requests must be read or write")
     _require(scope.get("actions") == "read", "token_scope.actions must be read")
+
+    # Проверка байт -- последней: к этому моменту все поля уже типизированы,
+    # и рендер JSON не может упасть на несериализуемом значении.
+    _require(
+        _rendered_bytes(data) <= MAX_SPEC_BYTES,
+        f"task-spec exceeds {MAX_SPEC_BYTES} bytes when rendered",
+    )
 
 
 # ----------------------------------------------------------------------- CLI
