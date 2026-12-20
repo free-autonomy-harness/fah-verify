@@ -156,9 +156,10 @@ STREAM_ANCHOR: dict[str, Any] = {
     "anchor_sha": "886c68151da5851f26d4b49812c4dcaddc570253",
     # Check run-lease резервирует поток на время активного meta-review.
     "lease_check_name": "meta-review-stream-lease",
-    # TTL lease: живой прогон укладывается в 25-минутный timeout workflow,
-    # поэтому lease старше TTL — от умершего прогона (crash/cancel) и
-    # capacity не держит. Строгий upper bound на «занятость» после сбоя.
+    # TTL lease: живой прогон укладывается в 40-минутный timeout workflow
+    # (2400s < TTL 2700s), поэтому lease старше TTL — от умершего прогона
+    # (crash/cancel) и capacity не держит. Строгий upper bound на «занятость»
+    # после сбоя.
     "lease_ttl_seconds": 2700,
     # Размер страницы листинга check-runs: листинг обязан читать все
     # страницы, а не только первую.
