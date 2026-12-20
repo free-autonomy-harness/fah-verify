@@ -13,6 +13,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+import review_streams  # noqa: E402
 import stream_lease  # noqa: E402
 from stream_lease import LeaseGitHub, acquire  # noqa: E402
 
@@ -28,16 +29,24 @@ class FakeClock:
 class FakeLeaseGH:
     """Подмена GitHub для lease-операций: id монотонны (серверная семантика)."""
 
-    def __init__(self, initial_leases: list[dict] | None = None) -> None:
-        self._next_id = 100 + 10 * len(initial_leases or [])
-        self.leases: list[dict] = list(initial_leases or [])
-        self.created: list[int] = []
+    def __init__(self, initial_leases: list[tuple] | None = None) -> None:
+        rows = list(initial_leases or [])
+        self._next_id = 100 + 10 * len(rows)
+        # (id, stream, key_env) — key_env пуст у старых lease'ов.
+        self.leases: list[tuple[int, int, str]] = [
+            (row[0], row[1], row[2] if len(row) > 2 else "") for row in rows
+        ]
+        self.created: list[tuple[int, int]] = []
+        self.created_key_envs: list[str] = []
         self.completed: list[int] = []
         self.list_calls = 0
 
-    def _row(self, lease_id: int, stream: int) -> dict:
+    def _row(self, lease_id: int, stream: int, key_env: str = "") -> dict:
         import datetime as dt
 
+        title = f"stream={stream}"
+        if key_env:
+            title += f" key_env={key_env}"
         return {
             "id": lease_id,
             "name": "meta-review-stream-lease",
@@ -46,23 +55,32 @@ class FakeLeaseGH:
             .isoformat()
             .replace("+00:00", "Z"),
             # Live API: заголовок вложен в output.title.
-            "output": {"title": f"stream={stream}"},
+            "output": {"title": title},
             "external_id": "run",
         }
 
     def list_leases(self, repo: str) -> list[dict]:
         self.list_calls += 1
-        return [self._row(lid, stream) for lid, stream in self.leases]
+        return [self._row(*row) for row in self.leases]
 
-    def create_lease(self, repo: str, *, stream: int, run_id: str, run_attempt: str) -> int:
+    def create_lease(
+        self,
+        repo: str,
+        *,
+        stream: int,
+        key_env: str = "",
+        run_id: str,
+        run_attempt: str,
+    ) -> int:
         self._next_id += 1
-        self.leases.append((self._next_id, stream))
+        self.leases.append((self._next_id, stream, key_env))
         self.created.append((self._next_id, stream))
+        self.created_key_envs.append(key_env)
         return self._next_id
 
     def complete_lease(self, repo: str, lease_id: int) -> None:
         self.completed.append(lease_id)
-        self.leases = [(lid, s) for lid, s in self.leases if lid != lease_id]
+        self.leases = [row for row in self.leases if row[0] != lease_id]
 
 
 class AcquireTest(unittest.TestCase):
@@ -82,6 +100,80 @@ class AcquireTest(unittest.TestCase):
         self.assertEqual(selection["stream"], 4)
         self.assertEqual(selection["stream_source"], "computed")
         self.assertEqual(gh.created, [(selection["lease_id"], 4)])
+
+    def test_acquire_reports_key_env_of_chosen_stream(self) -> None:
+        # Поток несёт свой key_env: SubQ-поток → SUBQ_API_KEY.
+        gh = FakeLeaseGH()
+        selection = self._acquire(gh)
+        self.assertEqual(selection["key_env"], "SUBQ_API_KEY")
+        self.assertEqual(gh.created_key_envs, ["SUBQ_API_KEY"])
+        # Занят SubQ — выбранный NVIDIA-поток несёт свой ключ.
+        gh = FakeLeaseGH([(100, 4)])
+        selection = self._acquire(gh)
+        self.assertEqual(selection["stream"], 1)
+        self.assertEqual(selection["key_env"], "REVIEW_API_KEY")
+
+    def test_key_capacity_exhaustion_is_explicit(self) -> None:
+        # Один NVIDIA-ключ с лимитом 1 уже занят, SubQ-ключ тоже:
+        # свободные потоки 2/3 есть, но ключи исчерпаны → явная ошибка.
+        gh = FakeLeaseGH(
+            [(100, 1, "REVIEW_API_KEY"), (101, 4, "SUBQ_API_KEY")]
+        )
+        with self.assertRaises(Exception) as ctx:
+            self._acquire(
+                gh, key_limits={"REVIEW_API_KEY": 1, "SUBQ_API_KEY": 5}
+            )
+        self.assertIn("REVIEW_API_KEY 1/1", str(ctx.exception))
+        self.assertIn("SUBQ_API_KEY 1/5", str(ctx.exception))
+        self.assertEqual(gh.created, [])
+
+    def test_capacity_not_enforced_without_limits(self) -> None:
+        # Без явных лимитов прежняя stream-only семантика: свободные
+        # потоки 2/3 доступны, даже если ключ уже занят одной lease.
+        gh = FakeLeaseGH([(100, 1), (101, 4)])
+        selection = self._acquire(gh)
+        self.assertEqual(selection["stream"], 2)
+
+    def test_alias_key_capacity_is_not_doubled(self) -> None:
+        # REVIEW_API_KEY и NVIDIA_API_KEY_2 = одно значение → один ключ.
+        # Одна lease на ключе исчерпывает лимит 1 для ОБОИХ имён: второй
+        # поток на alias-имени не захватывается.
+        env = {
+            "REVIEW_API_KEY": "same-key-value",
+            "NVIDIA_API_KEY_2": "same-key-value",
+        }
+        streams = (
+            review_streams.ReviewStream(1, ("a/b",), "REVIEW_API_KEY"),
+            review_streams.ReviewStream(2, ("c/d",), "NVIDIA_API_KEY_2"),
+        )
+        identity = review_streams.key_identity_map(
+            env, [review_streams.stream_key_env(s) for s in streams]
+        )
+        limits = review_streams.stream_key_limits(
+            streams,
+            review_streams.load_config(),
+            identity=identity,
+            env=env,
+        )
+        gh = FakeLeaseGH([(100, 1, "REVIEW_API_KEY")])
+        with self.assertRaises(Exception) as ctx:
+            self._acquire(
+                gh,
+                streams=streams,
+                key_limits=limits,
+                identity=identity,
+            )
+        self.assertIn("1/1", str(ctx.exception))
+        self.assertEqual(gh.created, [])
+        # Без identity (по-имённый учёт) то же состояние даёт ложный
+        # второй слот на alias-имени — регресс-якорь.
+        gh = FakeLeaseGH([(100, 1, "REVIEW_API_KEY")])
+        selection = self._acquire(
+            gh,
+            streams=streams,
+            key_limits={"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1},
+        )
+        self.assertEqual(selection["stream"], 2)
 
     def test_busy_stream1_selects_subq_stream4(self) -> None:
         gh = FakeLeaseGH([(100, 1)])
@@ -217,6 +309,28 @@ class LeaseGitHubValidationTest(unittest.TestCase):
         self.assertIn("status=in_progress", paths[0])
         self.assertIn("status=queued", paths[1])
 
+    def test_create_lease_title_carries_stream_and_key_env_name(self) -> None:
+        # В заголовке lease только ИМЯ ключа (никогда значение): по нему
+        # считается занятость ключа без чтения секретов.
+        gh = LeaseGitHub("token")
+        requests: list[tuple[str, str, dict]] = []
+
+        def fake_request(method: str, path: str, data: dict | None = None) -> dict:
+            requests.append((method, path, data or {}))
+            return {"id": 7}
+
+        gh._request = fake_request  # type: ignore[method-assign]
+        lease_id = gh.create_lease(
+            "o/fah-verify",
+            stream=4,
+            key_env="SUBQ_API_KEY",
+            run_id="42",
+            run_attempt="1",
+        )
+        self.assertEqual(lease_id, 7)
+        title = requests[0][2]["output"]["title"]
+        self.assertEqual(title, "stream=4 key_env=SUBQ_API_KEY")
+
 
 class ReleaseTest(unittest.TestCase):
     def test_release_completes_lease(self) -> None:
@@ -240,6 +354,38 @@ class ReleaseTest(unittest.TestCase):
             )
         self.assertEqual(code, 0)
         self.assertIn("ages out by TTL", buffer.getvalue())
+
+
+class CliAcquireTest(unittest.TestCase):
+    def test_enforce_capacity_honors_review_streams_override(self) -> None:
+        # Оба пути (с флагом и без) читают одну конфигурацию потоков:
+        # REVIEW_STREAMS-override приоритетнее review.streams из файла.
+        # Без override был бы выбран SubQ-поток 4, с ним есть только поток 1.
+        import contextlib
+        import io
+        import json
+        import os
+        from unittest import mock
+
+        gh = FakeLeaseGH()
+        override = json.dumps(
+            [{"stream_id": 1, "models": ["a/b"], "key_env": "REVIEW_API_KEY"}]
+        )
+        stdout = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"GH_TOKEN": "token", "REVIEW_STREAMS": override},
+            clear=False,
+        ), mock.patch.object(
+            stream_lease, "LeaseGitHub", lambda token: gh
+        ), contextlib.redirect_stdout(stdout):
+            code = stream_lease.main(
+                ["acquire", "--repo", "o/fah-verify", "--enforce-capacity"]
+            )
+        self.assertEqual(code, 0)
+        output = stdout.getvalue()
+        self.assertIn("stream=1", output)
+        self.assertIn("key_env=REVIEW_API_KEY", output)
 
 
 if __name__ == "__main__":

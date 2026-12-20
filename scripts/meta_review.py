@@ -128,6 +128,10 @@ ALLOWED_FILES = frozenset({"scripts/prompt.md", "memory/playbook.md"})
 # контекста модели. Лимит не ослабляет fail-closed усечение: diff больше
 # MAX_DIFF_CHARS по-прежнему режется, а approve при усечении запрещён.
 MAX_DIFF_CHARS = 200_000
+# GitHub отдаёт не больше 3000 файлов на PR через files API (pagination cap).
+# Если PR объявляет больше или отдано меньше объявленного — diff неполный,
+# ревьюить нельзя (fail-closed).
+MAX_PR_FILES = 3000
 # Усечение сигнализируется заголовком ДО diff-контента (модель видит это
 # первой строкой блока, а не только в хвосте) и прежним маркером в конце.
 DIFF_TRUNCATED_HEADER = (
@@ -202,7 +206,6 @@ _LESSON_ID_FALLBACK_RE = re.compile(
 # Kernel PR (kernel repo харнеса): ветка задачи, immune-пути, issue в PR body.
 _KERNEL_BRANCH_RE = re.compile(r"^harness/issue-\d+(-[A-Za-z0-9_.-]+)*$")
 _TARGET_REGISTER_BRANCH_RE = re.compile(r"^harness/target-register/([a-z0-9-]+)$")
-_ISSUE_REF_RE = re.compile(r"issues/(\d+)")
 _KERNEL_ISSUE_BRANCH_RE = re.compile(r"^harness/issue-(\d+)")
 # Manual-channel принимает только короткий lowercase-id без path/shell-символов.
 # Имя ветки сюда намеренно не попадает: manual-channel включается только явным
@@ -213,7 +216,10 @@ _MANUAL_CHANNEL_ID_RE = re.compile(
 _EXACT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_FULL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Immune-пути (manage-settings/, verify/) — kernel PR не должен их трогать;
-# дублирует одноимённый гейт merger'а (defense in depth).
+# дублирует одноимённый гейт merger'а (defense in depth). ВАЖНО: merger в
+# fah-manage-settings проверяет только filename; previous_filename-обход там
+# нужно закрыть отдельным PR в manage-settings (в этом репозитории правка
+# невозможна).
 _IMMUNE_PATH_EXACT = frozenset({"manage-settings", "verify"})
 _IMMUNE_PATH_PREFIXES = ("manage-settings/", "verify/")
 
@@ -493,6 +499,70 @@ def normalize_repo_path(raw: str) -> str:
     return path
 
 
+def validate_repo_full_name(raw: str, *, field: str = "repo") -> str:
+    """Строгая проверка ``owner/name`` без алиасов и спецсегментов.
+
+    Формат GitHub: два непустых сегмента; ``.``/``..``, пустые сегменты,
+    пробелы и переводы строк запрещены (последние важны ещё и потому, что
+    значения уходят в ``$GITHUB_OUTPUT`` и URL API).
+    """
+    text = str(raw or "")
+    if text != text.strip() or "\n" in text or "\r" in text:
+        raise ReviewError(f"{field} must be owner/name without whitespace: {raw!r}")
+    match = _REPO_FULL_NAME_RE.fullmatch(text)
+    if not match:
+        raise ReviewError(f"{field} must be owner/name, got {raw!r}")
+    owner, name = text.split("/", 1)
+    if owner in (".", "..") or name in (".", "..") or len(owner) > 39 or len(name) > 100:
+        raise ReviewError(f"{field} is not a valid GitHub repository: {raw!r}")
+    return text
+
+
+def changed_file_entries(
+    files_raw: Iterable[dict[str, Any]],
+) -> list[tuple[str, str]]:
+    """Пары (filename, previous_filename) из files API.
+
+    ``previous_filename`` заполнен у переименований: старый путь обязан
+    участвовать во всех guard'ах (иначе rename из immune-пути в безопасный
+    имя обходит проверку).
+    """
+    entries: list[tuple[str, str]] = []
+    for item in files_raw:
+        if not isinstance(item, dict):
+            continue
+        filename = str(item.get("filename") or "")
+        previous = str(item.get("previous_filename") or "")
+        entries.append((filename, previous))
+    return entries
+
+
+def check_changed_files_count(
+    pr: dict[str, Any], files_raw: list[dict[str, Any]]
+) -> None:
+    """Fail-closed сверка files API с ``changed_files`` PR (cap 3000).
+
+    Files API пагинируется и отдаёт не больше 3000 файлов: если PR больше
+    или список короче объявленного, diff неполный и ревью было бы по
+    обрезанному набору.
+    """
+    declared = pr.get("changed_files")
+    if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+        raise ReviewError(
+            f"PR payload has invalid changed_files count {declared!r}; refusing to review"
+        )
+    if declared > MAX_PR_FILES:
+        raise ReviewError(
+            f"PR changes {declared} files; GitHub files API caps at "
+            f"{MAX_PR_FILES} - cannot review the complete diff"
+        )
+    if len(files_raw) != declared:
+        raise ReviewError(
+            f"PR files API returned {len(files_raw)} files but PR declares "
+            f"{declared}; refusing to review a partial file list"
+        )
+
+
 def check_allow_list(files: list[str]) -> str:
     """Fail-closed: ровно один RAW файл из allow-list мета-редактора.
 
@@ -570,9 +640,9 @@ def validate_manual_channel_context(
         raise ReviewError(
             "manual-channel issue context requires both issue_repo and issue_number"
         )
-    if raw_issue_repo and not _REPO_FULL_NAME_RE.fullmatch(raw_issue_repo):
-        raise ReviewError(
-            f"manual-channel issue_repo must be owner/name, got {raw_issue_repo!r}"
+    if raw_issue_repo:
+        raw_issue_repo = validate_repo_full_name(
+            raw_issue_repo, field="manual-channel issue_repo"
         )
     if issue_num < 0:
         raise ReviewError("manual-channel issue_number must be positive")
@@ -606,12 +676,20 @@ def detect_mode(pr: dict[str, Any], labels: set[str]) -> str:
     )
 
 
-def check_kernel_files(files: list[str]) -> None:
-    """Kernel PR: multi-file разрешён, immune-пути — запрещены."""
+def check_kernel_files(
+    files: list[str], previous_filenames: Iterable[str] | None = None
+) -> None:
+    """Kernel PR: multi-file разрешён, immune-пути — запрещены.
+
+    Проверяются И текущие имена, И ``previous_filename`` переименований:
+    иначе rename из immune-пути в безопасный проходил бы guard.
+    """
     if not files:
         raise ReviewError("PR has no changed files")
     offenders: list[str] = []
-    for raw in files:
+    for raw in [*files, *(previous_filenames or [])]:
+        if not str(raw or ""):
+            continue
         name = normalize_repo_path(raw)
         lowered = name.lower()
         if lowered in _IMMUNE_PATH_EXACT or any(
@@ -621,37 +699,79 @@ def check_kernel_files(files: list[str]) -> None:
     if offenders:
         raise ReviewError(
             "PR touches immune paths (manage-settings/, verify/): "
-            + ", ".join(sorted(offenders))
+            + ", ".join(sorted(set(offenders)))
         )
 
 
-def check_target_register_files(pr: dict[str, Any], files: list[str]) -> None:
+def check_meta_edit_files(files_raw: Iterable[dict[str, Any]]) -> str:
+    """Meta-edit: ровно один allow-list файл и никаких переименований.
+
+    Rename отклоняется целиком: PR мог бы переименовать файл из allow-list
+    в другой (или наоборот), а ревью и merger читают разные имена.
+    """
+    entries = changed_file_entries(files_raw)
+    for filename, previous in entries:
+        if previous:
+            raise ReviewError(
+                f"meta-edit must not rename files: {previous!r} -> {filename!r}"
+            )
+    return check_allow_list([filename for filename, _ in entries])
+
+
+def check_target_register_files(
+    pr: dict[str, Any],
+    files: list[str],
+    previous_filenames: Iterable[str] | None = None,
+) -> None:
     """Target-register: ровно один манифест, выведенный из имени ветки."""
     ref = str((pr.get("head") or {}).get("ref") or "")
     match = _TARGET_REGISTER_BRANCH_RE.fullmatch(ref)
     if not match:
         raise ReviewError("target-register file guard called for a non-target-register PR")
     expected = f"targets/{match.group(1)}.yml"
+    renames = [name for name in (previous_filenames or []) if name]
+    if renames:
+        raise ReviewError(
+            f"target-register PR must not rename files; got rename(s) from {renames!r}"
+        )
     if len(files) != 1 or normalize_repo_path(files[0]) != expected:
         raise ReviewError(
             f"target-register PR must change exactly {expected!r}; got {files!r}"
         )
 
 
-def extract_issue_number(pr: dict[str, Any]) -> int | None:
-    """Номер issue из body (``issues/<n>``) или из имени ветки."""
-    body = str(pr.get("body") or "")
-    match = _ISSUE_REF_RE.search(body)
-    if match:
-        try:
-            return int(match.group(1))
-        except ValueError:
-            return None
+def extract_issue_number(pr: dict[str, Any], repo: str = "") -> int | None:
+    """Номер issue: ветка ``harness/issue-<n>`` > якорная ссылка в body.
+
+    Body-ссылки учитываются только в форме
+    ``github.com/<repo>/issues/<n>`` (полный URL этого репозитория): голое
+    ``issues/<n>`` могло относиться к любому репозиторию. Неоднозначность
+    (несколько разных номеров, конфликт ветки и body) — ReviewError.
+    """
     ref = str((pr.get("head") or {}).get("ref") or "")
-    match = _KERNEL_ISSUE_BRANCH_RE.match(ref)
-    if match:
-        return int(match.group(1))
-    return None
+    branch = _KERNEL_ISSUE_BRANCH_RE.match(ref)
+    branch_number = int(branch.group(1)) if branch else None
+
+    body_numbers: set[int] = set()
+    body = str(pr.get("body") or "")
+    if repo:
+        anchored = re.compile(
+            r"github\.com/" + re.escape(repo) + r"/issues/(\d+)", re.IGNORECASE
+        )
+        body_numbers = {int(m.group(1)) for m in anchored.finditer(body)}
+
+    if branch_number is not None:
+        if body_numbers and body_numbers != {branch_number}:
+            raise ReviewError(
+                f"ambiguous issue number: branch says {branch_number}, "
+                f"body links {sorted(body_numbers)}"
+            )
+        return branch_number
+    if len(body_numbers) > 1:
+        raise ReviewError(
+            f"ambiguous issue number in PR body: {sorted(body_numbers)}"
+        )
+    return next(iter(body_numbers)) if body_numbers else None
 
 
 # ------------------------------------------------------------------------ LLM
@@ -695,20 +815,18 @@ def _resolve_prepared_diff(
 ) -> tuple[str, bool]:
     """Diff для билдера с безусловным соблюдением ``MAX_DIFF_CHARS``.
 
-    ``diff_truncated=None`` (legacy-вызовы) или сырой diff с любым флагом —
-    обычный ``prepare_diff``: лимит не обходится неверным флагом. Уже
-    подготовленный вызывающим текст (``review_pull``) опознаётся строго —
-    заголовок + ровно ``MAX_DIFF_CHARS`` префикса + прежний маркер — и не
-    режется повторно (иначе заголовок/маркер встали бы дважды).
+    Уже подготовленный ``prepare_diff`` текст (заголовок + ровно
+    ``MAX_DIFF_CHARS`` префикса + маркер) опознаётся по содержимому и не
+    режется повторно при любом флаге (в т.ч. legacy ``None``): иначе
+    заголовок/маркер встали бы дважды, а хвост потерялся бы дважды.
+    Всё остальное (сырой diff, неверный флаг, подделка под формат) идёт в
+    обычный ``prepare_diff``: лимит не обходится.
     """
-    if diff_truncated is None:
-        return prepare_diff(diff)
     text = diff or ""
     prefix = DIFF_TRUNCATED_HEADER + "\n"
     suffix = "\n" + DIFF_TRUNCATED_MARKER
     if (
-        diff_truncated
-        and text.startswith(prefix)
+        text.startswith(prefix)
         and text.endswith(suffix)
         and len(text) - len(prefix) - len(suffix) == MAX_DIFF_CHARS
     ):
@@ -2945,6 +3063,14 @@ def review_pull(
             f"invalid review retry backoff {retry_backoff_seconds!r}: "
             "expected a callable"
         )
+    repo = validate_repo_full_name(repo)
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+        raise ReviewError(f"invalid PR number {pr_number!r}")
+    head_sha_hint = str(head_sha_hint or "")
+    if head_sha_hint and not _EXACT_SHA_RE.fullmatch(head_sha_hint):
+        raise ReviewError(
+            f"invalid head SHA hint {head_sha_hint!r}: expected 40 lowercase hex"
+        )
     clock_fn: Callable[[], float] = clock if clock is not None else time.monotonic
     sleep_fn: Callable[[float], None] = sleep if sleep is not None else time.sleep
 
@@ -3054,8 +3180,12 @@ def review_pull(
         result["mode"] = mode
 
         files_raw = gh.get_pull_files(repo, pr_number)
-        file_names = [str(item.get("filename") or "") for item in files_raw]
+        check_changed_files_count(pr, files_raw)
+        entries = changed_file_entries(files_raw)
+        file_names = [filename for filename, _ in entries]
+        previous_names = [previous for _, previous in entries if previous]
         result["files"] = file_names
+        result["previous_files"] = previous_names
         body = str(pr.get("body") or "")
 
         # Blob-fallback (kernel-PR#282): файлы без patch (removed/modified)
@@ -3170,9 +3300,9 @@ def review_pull(
         chunk_builder: Callable[[str], str] | None = None
 
         if mode == "target-register":
-            check_kernel_files(file_names)
-            check_target_register_files(pr, file_names)
-            issue_number = extract_issue_number(pr)
+            check_kernel_files(file_names, previous_names)
+            check_target_register_files(pr, file_names, previous_names)
+            issue_number = extract_issue_number(pr, repo)
             if issue_number is None:
                 raise ReviewError(
                     "target-register PR: cannot determine issue number "
@@ -3227,8 +3357,8 @@ def review_pull(
                     files=file_names,
                 )
         elif mode == "kernel":
-            check_kernel_files(file_names)
-            issue_number = extract_issue_number(pr)
+            check_kernel_files(file_names, previous_names)
+            issue_number = extract_issue_number(pr, repo)
             if issue_number is None:
                 raise ReviewError(
                     "kernel PR: cannot determine issue number "
@@ -3281,7 +3411,7 @@ def review_pull(
             # Manual-channel тоже не доверяет PR: immune-пути
             # manage-settings/ и verify/ запрещены тем же кодовым guard'ом,
             # что kernel/target-register, а не только текстом prompt'а.
-            check_kernel_files(file_names)
+            check_kernel_files(file_names, previous_names)
             diff = gh.get_pull_diff(repo, pr_number)
             if not diff.strip():
                 raise ReviewError("manual-channel PR diff is empty")
@@ -3356,7 +3486,7 @@ def review_pull(
                     body=body,
                 )
         else:
-            check_allow_list(file_names)
+            check_meta_edit_files(files_raw)
 
             lesson_id = parse_lesson_id(body) or ""
             result["lesson_id"] = lesson_id
@@ -3768,13 +3898,30 @@ def post_failure_check(
     return result
 
 
+_OUTPUT_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+
+
 def _write_output(name: str, value: str) -> None:
+    """Записать step output без инъекций.
+
+    ``$GITHUB_OUTPUT`` — построчный файл: перевод строки в имени/значении
+    позволил бы подделать соседние outputs (например ``check_posted``).
+    Недопустимое имя/значение не пишется вовсе (fail-closed: workflow
+    увидит отсутствие output и сработает fallback).
+    """
     output_path = os.environ.get("GITHUB_OUTPUT")
     if not output_path:
         return
+    text = str(value)
+    if not _OUTPUT_NAME_RE.fullmatch(name) or "\n" in text or "\r" in text:
+        print(
+            f"meta_review: refusing unsafe GITHUB_OUTPUT {name}={text!r}",
+            file=sys.stderr,
+        )
+        return
     try:
         with open(output_path, "a", encoding="utf-8") as fh:
-            fh.write(f"{name}={value}\n")
+            fh.write(f"{name}={text}\n")
     except OSError as exc:
         print(f"meta_review: cannot write GITHUB_OUTPUT: {exc}", file=sys.stderr)
 
@@ -3845,6 +3992,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--reason", default="meta-review did not complete")
     args = parser.parse_args(argv)
+
+    try:
+        args.repo = validate_repo_full_name(args.repo, field="--repo")
+    except ReviewError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.pr < 0:
+        print("error: --pr must be a positive number", file=sys.stderr)
+        return 2
+    if args.head_sha and not _EXACT_SHA_RE.fullmatch(args.head_sha):
+        print(
+            "error: --head-sha must be an exact 40-character lowercase SHA",
+            file=sys.stderr,
+        )
+        return 2
 
     token = os.environ.get("GH_TOKEN", "").strip()
     if not token:
@@ -3959,7 +4121,9 @@ def main(argv: list[str] | None = None) -> int:
     _write_output("conclusion", str(result.get("conclusion") or "failure"))
     _write_result(args.out, result)
     print(json.dumps(result, ensure_ascii=False))
-    return 0
+    # Non-zero при любом вердикте кроме approve: failure check run не должен
+    # выглядеть как успешный прогон workflow.
+    return 0 if result.get("conclusion") == "success" else 1
 
 
 if __name__ == "__main__":

@@ -1,10 +1,25 @@
 name: external / verify
+
+# Внешний проверяющий FAH. Контракт безопасности (hardening H2/H3):
+# код target'а исполняется ТОЛЬКО в job `checks`, где нет ни TARGET_TOKEN,
+# ни иных секретов; токен живёт в доверенных `prepare` (checkout/патч) и
+# `status` (публикация external/verify). Head SHA не передаётся в argv
+# процессов, исполняющих код target'а: `prepare` принимает его --head-sha
+# (или env) и пишет metadata.json, `run-checks` берёт из файла, `status`
+# получает fallback через файл. Для pull_request `status` адресует статус
+# только head'ом из живого API PR по номеру (событие сверяется и может
+# оказаться устаревшим), никогда не координатами verify-report.json.
+#
+# Bootstrap: workflow-файл приходит из head PR, а скрипты — из BASE
+# checkout'а. Пока split CLI не влит в main, base ещё на legacy
+# single-phase CLI: prepare детектирует это и выполняет старый одношаговый
+# путь (как main до этого PR), а checks/status пропускаются. После merge
+# base содержит split CLI, и legacy-ветка не выполняется.
 on:
-  # Самопроверка PR в этом репозитории. workflow_dispatch/repository_dispatch
-  # check run не попадает в rollup PR, поэтому обязательный job `verify`
-  # должен запускаться и на pull_request — иначе branch protection ждёт
-  # контекст, которого нет в PR. Форк НЕ пропускается молча: preflight ниже
-  # падает до создания App-токенов, поэтому required check честно = failure.
+  # Самопроверка PR в этом репозитории: check run dispatch-триггера не
+  # попадает в rollup PR, поэтому обязательный status external/verify должен
+  # ставиться и на pull_request. Скрипты и checks.yml берутся из BASE PR
+  # (checkout ниже), а код PR исполняется только в job без секретов.
   pull_request:
     branches: [main]
   repository_dispatch:
@@ -25,7 +40,7 @@ on:
         description: owner/fah-core (или просто fah-core)
         required: true
         type: string
-      # Needed only for mode=patch; verified by the Validate patch inputs step.
+      # Needed only for mode=patch; verified by the Preflight step.
       work_repo:
         description: owner/fah-work (или просто fah-work); patch only
         required: false
@@ -52,8 +67,16 @@ on:
 permissions:
   contents: read
 
+# Один прогон на target+head SHA; параллельные dispatch'и на тот же SHA не
+# должны гоняться друг с другом (статус последнего перезаписал бы первый).
+concurrency:
+  group: verify-${{ github.event.client_payload.target_repo || inputs.target_repo || github.repository }}-${{ github.event.pull_request.head.sha || github.event.client_payload.head_sha || inputs.head_sha || github.sha }}
+  cancel-in-progress: false
+
 jobs:
-  verify:
+  # Фаза 1: только доверенный код (base fah-verify) + TARGET_TOKEN для
+  # checkout target'а и применения патча. Код target'а не исполняется.
+  prepare:
     # workflow_dispatch исполняет workflow-файл выбранного ref, а job держит
     # App-секреты и target-токен: ручной запуск разрешён только с default
     # branch. pull_request и repository_dispatch этот guard не трогает
@@ -61,12 +84,21 @@ jobs:
     if: >-
       github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    # Только чтение кода. Межрепный artifact download идёт App-токеном
+    # (permission-actions: read), artifact upload/download внутри прогона —
+    # runtime-токеном Actions, поэтому actions: write здесь не нужен.
+    permissions:
+      contents: read
+    outputs:
+      # base checkout ещё на legacy single-phase CLI (bootstrap до merge).
+      legacy: ${{ steps.cli.outputs.legacy }}
+      # legacy-путь сам ставит external/verify (в нём живёт старый токен).
+      status_posted: ${{ steps.prepare_run.outputs.status_posted }}
     env:
       # pull_request self-verify: exact head уже запушен, поэтому режим ref,
       # target core и собственный репозиторий; agent artifact не нужен.
-      # Для PR события значения inputs/client_payload игнорируются целиком:
-      # иначе dispatch-входы могли бы переопределить self-verify scope.
+      # Для PR события значения inputs/client_payload игнорируются целиком.
       MODE: ${{ (github.event_name == 'pull_request' && 'ref') || github.event.client_payload.mode || inputs.mode || ((github.event.action == 'verify-live' || github.event.action == 'verify-ref') && 'ref') || 'patch' }}
       TARGET: ${{ (github.event_name == 'pull_request' && 'core') || github.event.client_payload.target || inputs.target }}
       TARGET_REPO: ${{ (github.event_name == 'pull_request' && github.repository) || github.event.client_payload.target_repo || inputs.target_repo }}
@@ -76,156 +108,454 @@ jobs:
       LIVE_URL: ${{ (github.event_name != 'pull_request' && (github.event.client_payload.live_url || inputs.live_url)) || '' }}
       PROFILE: ${{ (github.event_name != 'pull_request' && (github.event.client_payload.profile || inputs.profile)) || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          # Для PR — точный head, не синтетический merge-ref; для dispatch
-          # поведение прежнее (github.sha выбранного ref).
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # H3: для PR — BASE, а не head: скрипты и checks.yml не из кода PR.
+          # Dispatch: default branch (workflow_dispatch не должен исполнять
+          # скрипты из произвольно выбранного ref).
+          ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
 
-      # Fail-closed preflight ДО шагов с App-токенами: для pull_request
-      # проверяем same-repo, точный 40-hex head, совпадение target_repo с
-      # github.repository и что checkout стоит ровно на head PR. Форк здесь
-      # падает, а не пропускает job: required check должен быть failure, а не
-      # отсутствующим контекстом. Любой сбой останавливает job, поэтому
-      # секреты не выдаются и external/verify не публикуется на
-      # неверный/подменённый SHA.
-      - name: Preflight PR coordinates
-        id: preflight
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      # Workflow-файл приходит из head PR, а скрипты — из BASE checkout'а.
+      # Во время раскатки split CLI base может быть ещё legacy single-phase:
+      # тогда prepare выполняет старый одношаговый путь, а checks/status
+      # пропускаются (поведение main до этого PR).
+      - name: Detect base verify CLI
+        id: cli
+        run: |
+          # `prepare --help` не годится: argparse обрабатывает --help раньше
+          # жалобы на неизвестную подкоманду, и legacy-скрипт тоже выходит 0.
+          # По help видно, объявлены ли split-подкоманды вообще.
+          if python scripts/verify.py --help 2>/dev/null | grep -q 'run-checks'; then
+            echo legacy=false >> "$GITHUB_OUTPUT"
+          else
+            echo legacy=true >> "$GITHUB_OUTPUT"
+          fi
+
+      # Fail-closed preflight ДО любых шагов с App-токенами и единая
+      # нормализация имён (V1/V2/V3): пустой repositories дал бы токен на всю
+      # installation, а dispatch-путь раньше не проверял координаты вообще.
+      - name: Preflight coordinates
+        id: coords
         env:
           EVENT_NAME: ${{ github.event_name }}
           REPOSITORY: ${{ github.repository }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          HEAD_SHA: ${{ env.HEAD_SHA }}
-          MODE: ${{ env.MODE }}
-          TARGET: ${{ env.TARGET }}
-          TARGET_REPO: ${{ env.TARGET_REPO }}
         run: |
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            exit 0
+          set -euo pipefail
+          fail() { echo "error: $*" >&2; exit 1; }
+
+          [ -n "${TARGET:-}" ] || fail "target is required"
+          case "$TARGET" in
+            [!a-z0-9]*|*[!a-z0-9-]*) fail "invalid target '$TARGET'" ;;
+          esac
+          case "$MODE" in
+            patch|ref) ;;
+            *) fail "unsupported mode '$MODE'" ;;
+          esac
+          if [ "${#HEAD_SHA}" -ne 40 ]; then
+            fail "head_sha must be exact 40 lowercase hex"
           fi
-          if [ "$HEAD_REPO" != "$REPOSITORY" ]; then
-            echo "error: pull_request head repo must equal $REPOSITORY" >&2
-            exit 1
-          fi
-          if [ "$TARGET_REPO" != "$REPOSITORY" ]; then
-            echo "error: self-verify target_repo must equal $REPOSITORY" >&2
-            exit 1
-          fi
-          if [ "$MODE" != "ref" ] || [ "$TARGET" != "core" ]; then
-            echo "error: invalid pull_request self-verify mapping" >&2
-            exit 1
-          fi
-          if ! printf '%s' "$HEAD_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
-            echo "error: PR head must be exact 40 lowercase hex characters" >&2
-            exit 1
-          fi
-          actual="$(git rev-parse HEAD)"
-          if [ "$actual" != "$HEAD_SHA" ]; then
-            echo "error: checkout $actual is not PR head $HEAD_SHA" >&2
-            exit 1
+          case "$HEAD_SHA" in
+            *[!0-9a-f]*) fail "head_sha must be exact 40 lowercase hex" ;;
+          esac
+
+          owner="${GITHUB_REPOSITORY_OWNER:-}"
+          normalize_repo() {
+            local value="$1"
+            [ -n "$value" ] || { printf ''; return 0; }
+            case "$value" in
+              */*) printf '%s' "$value" ;;
+              *)
+                [ -n "$owner" ] || return 1
+                printf '%s/%s' "$owner" "$value"
+                ;;
+            esac
+          }
+          validate_repo() {
+            local value="$1" field="$2"
+            case "$value" in
+              *$'\n'*|*$'\r'*) fail "$field contains a newline" ;;
+            esac
+            if ! printf '%s' "$value" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+              fail "$field must be owner/name, got '$value'"
+            fi
+            case "$value" in
+              */../*|../*|*/..|..) fail "$field must not contain '..'" ;;
+            esac
+          }
+
+          target_repo="$(normalize_repo "$TARGET_REPO")" || fail "cannot normalize target_repo '$TARGET_REPO': owner unknown"
+          validate_repo "$target_repo" "target_repo"
+          target_name="${target_repo##*/}"
+          [ -n "$target_name" ] || fail "empty target repository name"
+
+          work_repo=""
+          work_name=""
+          if [ "$MODE" != "ref" ]; then
+            [ -n "$WORK_REPO" ] || fail "work_repo is required when mode=patch"
+            [ -n "$RUN_ID" ] || fail "run_id is required when mode=patch"
+            work_repo="$(normalize_repo "$WORK_REPO")" || fail "cannot normalize work_repo '$WORK_REPO': owner unknown"
+            validate_repo "$work_repo" "work_repo"
+            work_name="${work_repo##*/}"
+            [ -n "$work_name" ] || fail "empty work repository name"
           fi
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            [ "$HEAD_REPO" = "$REPOSITORY" ] || fail "pull_request head repo must equal $REPOSITORY"
+            [ "$target_repo" = "$REPOSITORY" ] || fail "self-verify target_repo must equal $REPOSITORY"
+            [ "$MODE" = "ref" ] || fail "pull_request self-verify must run in ref mode"
+            [ "$TARGET" = "core" ] || fail "pull_request self-verify target must be core"
+          fi
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+          {
+            printf 'target_repo=%s\n' "$target_repo"
+            printf 'target_name=%s\n' "$target_name"
+            printf 'work_repo=%s\n' "$work_repo"
+            printf 'work_name=%s\n' "$work_name"
+            printf 'head_sha=%s\n' "$HEAD_SHA"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      # create-github-app-token c owner: ждёт bare-имена репозиториев.
-      # client_payload из core/publish присылает полные owner/repo — обрезаем.
-      - name: Resolve repo names
-        id: repos
-        run: |
-          echo "work_name=${WORK_REPO##*/}" >> "$GITHUB_OUTPUT"
-          echo "target_name=${TARGET_REPO##*/}" >> "$GITHUB_OUTPUT"
-
+      # create-github-app-token с owner ждёт bare-имена репозиториев.
+      # repositories берётся только из прошедшего preflight output и никогда
+      # не пустой (иначе токен получил бы доступ ко всей installation).
       - name: Work token (artifact read)
         id: work
         if: env.MODE != 'ref'
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.repos.outputs.work_name }}
+          repositories: ${{ steps.coords.outputs.work_name }}
           permission-actions: read
 
-      - name: Target token (statuses)
+      - name: Target token (contents read)
         id: target
-        uses: actions/create-github-app-token@v2
+        if: steps.cli.outputs.legacy != 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.repos.outputs.target_name }}
+          repositories: ${{ steps.coords.outputs.target_name }}
+          permission-contents: read
+
+      # Bootstrap-путь: base ещё legacy, и старый verify.py сам ставит
+      # external/verify. Ему нужен statuses: write в том же job'е (main до
+      # этого PR). Токен создаётся только в legacy-ветке.
+      - name: Target token (statuses, bootstrap)
+        id: bootstrap_target
+        if: steps.cli.outputs.legacy == 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.coords.outputs.target_name }}
           permission-contents: read
           permission-statuses: write
-
-      - name: Validate patch inputs
-        if: env.MODE != 'ref'
-        run: |
-          missing=""
-          if [ -z "${WORK_REPO:-}" ]; then missing="$missing work_repo"; fi
-          if [ -z "${RUN_ID:-}" ]; then missing="$missing run_id"; fi
-          if [ -n "$missing" ]; then
-            echo "error: work_repo and run_id are required when mode=patch:$missing" >&2
-            exit 1
-          fi
 
       - name: Download agent artifact
         if: env.MODE != 'ref'
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: harness-output
-          repository: ${{ env.WORK_REPO }}
+          repository: ${{ steps.coords.outputs.work_repo }}
           run-id: ${{ env.RUN_ID }}
           github-token: ${{ steps.work.outputs.token }}
           path: artifact
 
-      - name: External verify
-        id: verify
+      # Checkout + apply выполняет scripts/verify.py (base-код). Head SHA
+      # передаётся --head-sha и попадает только в metadata.json; окружение
+      # проверок его не видит.
+      - name: Prepare target checkout
+        id: prepare_run
         env:
-          TARGET_TOKEN: ${{ steps.target.outputs.token }}
+          LEGACY: ${{ steps.cli.outputs.legacy }}
+          TARGET_TOKEN: ${{ steps.cli.outputs.legacy == 'true' && steps.bootstrap_target.outputs.token || steps.target.outputs.token }}
+          TARGET_REPO_FULL: ${{ steps.coords.outputs.target_repo }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          EXTRA_ARGS=()
-          if [ "$MODE" = "ref" ]; then EXTRA_ARGS+=(--skip-patch); fi
-          if [ -n "$LIVE_URL" ]; then EXTRA_ARGS+=(--live-url "$LIVE_URL"); fi
-          if [ -n "$PROFILE" ]; then EXTRA_ARGS+=(--profile "$PROFILE"); fi
-          python scripts/verify.py \
-            --artifact-dir artifact \
-            --checks checks.yml \
-            --target "$TARGET" \
-            --target-repo "$TARGET_REPO" \
-            --head-sha "$HEAD_SHA" \
-            --run-url "$RUN_URL" "${EXTRA_ARGS[@]}"
+          if [ "$LEGACY" = "true" ]; then
+            # Bootstrap: base на legacy CLI. Тот же одношаговый вызов, что
+            # main до этого PR (проверки и статус внутри prepare).
+            args=(--artifact-dir artifact
+              --checks checks.yml
+              --target "$TARGET"
+              --target-repo "$TARGET_REPO_FULL"
+              --head-sha "$HEAD_SHA"
+              --run-url "$RUN_URL")
+            if [ "$MODE" = "ref" ]; then args+=(--skip-patch); fi
+            if [ -n "$LIVE_URL" ]; then args+=(--live-url "$LIVE_URL"); fi
+            if [ -n "$PROFILE" ]; then args+=(--profile "$PROFILE"); fi
+            python scripts/verify.py "${args[@]}"
+          else
+            args=(prepare
+              --artifact-dir artifact
+              --target "$TARGET"
+              --target-repo "$TARGET_REPO_FULL"
+              --prepared-dir prepared
+              --head-sha "$HEAD_SHA")
+            if [ "$MODE" = "ref" ]; then args+=(--skip-patch); fi
+            if [ -n "$LIVE_URL" ]; then args+=(--live-url "$LIVE_URL"); fi
+            if [ -n "$PROFILE" ]; then args+=(--profile "$PROFILE"); fi
+            python scripts/verify.py "${args[@]}"
+          fi
 
-      # verify.py posts the status itself (also on early errors). This step is
-      # the safety net for cases where verify.py never runs or cannot post:
-      # failed download/validation, missing token, broken/interpreter error.
-      - name: Fallback failure status
-        if: always() && steps.preflight.outcome == 'success' && steps.verify.outputs.status_posted != 'true'
+      - name: Upload prepared checkout
+        if: steps.cli.outputs.legacy != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verify-prepared
+          path: prepared
+          # .git нужен проверке артефактов (git ls-files): hidden-файлы
+          # upload-artifact v4 по умолчанию не включает.
+          include-hidden-files: true
+          retention-days: 1
+
+      # Bootstrap: если legacy-прогон упал, не успев поставить статус,
+      # failure публикуется этим stdlib-скриптом (он никогда не ставит
+      # success). В штатном пути это делает job `status`.
+      - name: Bootstrap fallback failure status
+        if: failure() && steps.cli.outputs.legacy == 'true' && steps.prepare_run.outputs.status_posted != 'true'
         env:
-          TARGET_TOKEN: ${{ steps.target.outputs.token }}
+          TARGET_TOKEN: ${{ steps.bootstrap_target.outputs.token }}
+          TARGET_REPO_FULL: ${{ steps.coords.outputs.target_repo }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python scripts/post_verify_status.py \
-            --target-repo "$TARGET_REPO" \
+            --target-repo "$TARGET_REPO_FULL" \
             --head-sha "$HEAD_SHA" \
             --run-url "$RUN_URL"
 
-      - name: Upload browser diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
+  # Фаза 2: НЕДОВЕРЕННЫЙ код target'а. В этом job нет TARGET_TOKEN, нет
+  # secrets.*, нет head SHA в env/argv. Скрипты и checks.yml — из base
+  # checkout'а. Любой статус ставит отдельный доверенный job `status`.
+  checks:
+    needs: prepare
+    # В bootstrap-режиме prepare уже выполнил legacy single-phase (включая
+    # проверки) и поставил статус; повторять проверки не нужно.
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.legacy != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # Недоверенный код target'а: никаких write-прав GITHUB_TOKEN. Артефакты
+    # работают через runtime-токен Actions при contents: read.
+    permissions:
+      contents: read
+    env:
+      # 80 минут на проверки при 90-минутном job: 10 минут резерва на
+      # завершение шага/артефакты. verify.py жёстко соблюдает бюджет.
+      VERIFY_BUDGET_SECONDS: "4800"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          name: browser-diagnostics-${{ env.HEAD_SHA }}
-          path: ${{ runner.temp }}/verify-artifacts/
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Download prepared checkout
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verify-prepared
+          path: prepared
+
+      # Ни токена, ни head SHA в argv: координаты читаются из
+      # prepared/metadata.json самим verify.py.
+      - name: Run verification checks
+        run: |
+          python scripts/verify.py run-checks \
+            --prepared-dir prepared \
+            --checks checks.yml \
+            --report verify-report.json \
+            --budget-seconds "$VERIFY_BUDGET_SECONDS"
+
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verify-report
+          path: verify-report.json
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 1
+
+  # Фаза 3: доверенный job. Ставит external/verify в ЛЮБОМ терминальном
+  # исходе (always): упавший prepare/checks/timeout всё равно даёт failure,
+  # а не висящий required check. Токен создаётся здесь же, поэтому падение
+  # шага до создания токена в другом job'е не лишает fallback'а (V4).
+  status:
+    needs: [prepare, checks]
+    # В bootstrap-режиме статус ставит legacy-прогон в prepare.
+    # Dispatch ref-guard (main) сохранён: job держит App-токен.
+    if: >-
+      always() && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+      && needs.prepare.outputs.legacy != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Минимум прав: чтение кода для checkout и чтение PR для API-резолва
+    # head по номеру (событие может быть устаревшим). Артефакт скачивается
+    # runtime-токеном Actions, а статус ставит App-токен
+    # (permission-statuses: write), поэтому actions: read не нужен.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      # true только если external/verify реально опубликован как success;
+      # агрегирующий job `verify` не может стать зелёным без этого.
+      verdict: ${{ steps.post.outputs.verify_ok }}
+    env:
+      TARGET_REPO: ${{ github.event_name == 'pull_request' && github.repository || github.event.client_payload.target_repo || inputs.target_repo }}
+      HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha || inputs.head_sha }}
+      # Номер PR только для pull_request: head адресуется API-ответом, а
+      # событие сверяется с ним (устаревшее событие = failure). Dispatch уже
+      # передаёт точный head_sha в подписанном payload, номер ему не нужен.
+      PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || '' }}
+      # Read-only токен для GET /pulls/{number}; App-токен статуса сюда не
+      # попадает, а сам GITHUB_TOKEN живёт только в доверенном job'е.
+      GITHUB_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Download verification report
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verify-report
+          path: report
+
+      - name: Resolve status coordinates
+        id: coords
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER:-}"
+          repo="$TARGET_REPO"
+          case "$repo" in
+            */*) ;;
+            *)
+              [ -n "$owner" ] || { echo "error: cannot normalize target_repo '$repo'" >&2; exit 1; }
+              repo="$owner/$repo"
+              ;;
+          esac
+          case "$repo" in
+            *$'\n'*|*$'\r'*) echo "error: target_repo contains a newline" >&2; exit 1 ;;
+          esac
+          if ! printf '%s' "$repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+            echo "error: target_repo must be owner/name, got '$repo'" >&2
+            exit 1
+          fi
+          case "$repo" in
+            */../*|../*|*/..|..) echo "error: target_repo must not contain '..'" >&2; exit 1 ;;
+          esac
+          name="${repo##*/}"
+          [ -n "$name" ] || { echo "error: empty target repository name" >&2; exit 1; }
+          # Head SHA события для сверки с API и fallback (report
+          # отсутствует) пишем в файл 0600: post-status получает его файлом,
+          # а не argv. Для PR адресация статуса идёт по API-head, это лишь
+          # сравниваемая координата.
+          umask 077
+          printf '%s' "$HEAD_SHA" > "$RUNNER_TEMP/head-sha"
+          {
+            printf 'target_repo=%s\n' "$repo"
+            printf 'target_name=%s\n' "$name"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Target token (statuses)
+        id: target
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.coords.outputs.target_name }}
+          permission-contents: read
+          permission-statuses: write
+
+      - name: Post external/verify status
+        id: post
+        env:
+          TARGET_TOKEN: ${{ steps.target.outputs.token }}
+          TARGET_REPO_FULL: ${{ steps.coords.outputs.target_repo }}
+          # Доверенный результат checks job: success из отчёта разрешён
+          # только при 'success' (отчёт создан в job'е с кодом target'а).
+          CHECKS_RESULT: ${{ needs.checks.result }}
+        run: |
+          python scripts/verify.py post-status \
+            --report report/verify-report.json \
+            --pull-request-number "${PR_NUMBER:-}" \
+            --fallback-head-sha-file "$RUNNER_TEMP/head-sha" \
+            --fallback-target-repo "$TARGET_REPO_FULL" \
+            --run-url "$RUN_URL"
+
+      # Last resort: если сам post-status упал (не смог прочитать отчёт или
+      # опубликовать статус), ставим failure отдельным stdlib-скриптом.
+      # Он никогда не ставит success, поэтому approve не подделает.
+      - name: Fallback failure status
+        if: failure()
+        env:
+          TARGET_TOKEN: ${{ steps.target.outputs.token }}
+          TARGET_REPO_FULL: ${{ steps.coords.outputs.target_repo }}
+        run: |
+          python scripts/post_verify_status.py \
+            --target-repo "$TARGET_REPO_FULL" \
+            --head-sha-file "$RUNNER_TEMP/head-sha" \
+            --run-url "$RUN_URL"
+
+  # Обязательный check run branch protection называется "verify": GitHub
+  # требует именно job с этим именем. Агрегирует split-раскладку и даёт
+  # зелёный результат только при реальном external/verify=success.
+  verify:
+    needs: [prepare, checks, status]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Aggregate verify result
+        env:
+          LEGACY: ${{ needs.prepare.outputs.legacy }}
+          PREPARE: ${{ needs.prepare.result }}
+          STATUS_POSTED: ${{ needs.prepare.outputs.status_posted }}
+          CHECKS: ${{ needs.checks.result }}
+          STATUS: ${{ needs.status.result }}
+          VERDICT: ${{ needs.status.outputs.verdict }}
+        run: |
+          set -eu
+          echo "prepare=$PREPARE checks=$CHECKS status=$STATUS verdict=${VERDICT:-} legacy=$LEGACY"
+          [ "$PREPARE" = "success" ] || { echo "prepare: $PREPARE" >&2; exit 1; }
+          if [ "$LEGACY" = "true" ]; then
+            # Legacy-путь сам поставил external/verify; зелёный только если
+            # статус действительно опубликован.
+            [ "$STATUS_POSTED" = "true" ] || { echo "legacy verify did not post a status" >&2; exit 1; }
+            exit 0
+          fi
+          [ "$CHECKS" = "success" ] || { echo "checks: $CHECKS" >&2; exit 1; }
+          [ "$STATUS" = "success" ] || { echo "status: $STATUS" >&2; exit 1; }
+          [ "$VERDICT" = "true" ] || { echo "external/verify verdict: ${VERDICT:-missing}" >&2; exit 1; }

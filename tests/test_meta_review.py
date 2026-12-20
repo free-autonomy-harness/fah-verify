@@ -28,6 +28,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import meta_review  # noqa: E402
+import review_streams  # noqa: E402
 
 HEAD_SHA = "a" * 40
 BASE_SHA = "b" * 40
@@ -91,6 +92,7 @@ class FakeGH:
         issues: dict[int, dict] | None = None,
         issues_by_repo: dict[tuple[str, int], dict] | None = None,
         missing_patch_files: set[str] | list[str] | None = None,
+        renames: dict[str, str] | None = None,
         file_statuses: dict[str, str] | None = None,
         file_shas: dict[str, str] | None = None,
         blob_texts: dict[str, str] | None = None,
@@ -99,6 +101,8 @@ class FakeGH:
     ) -> None:
         self.pr = pr if pr is not None else make_pr()
         self.files = files if files is not None else ["scripts/prompt.md"]
+        # filename -> previous_filename (переименование в files API).
+        self.renames = dict(renames or {})
         # Имена файлов, для которых files API «не отдал» patch (binary/too large).
         self.missing_patch_files = set(missing_patch_files or ())
         # status/sha из files API и blob-контент для blob-fallback ревьюера.
@@ -122,12 +126,18 @@ class FakeGH:
         self.comments: list[str] = []
 
     def get_pull(self, repo: str, number: int) -> dict:
+        # Реальный pull payload всегда содержит changed_files; фейк держим
+        # консистентным с files API (отдельные тесты переопределяют явно).
+        if "changed_files" not in self.pr:
+            return {**self.pr, "changed_files": len(self.files)}
         return self.pr
 
     def get_pull_files(self, repo: str, number: int) -> list[dict]:
         out: list[dict] = []
         for name in self.files:
             item: dict = {"filename": name}
+            if name in self.renames:
+                item["previous_filename"] = self.renames[name]
             if name not in self.missing_patch_files:
                 item["patch"] = "@@ -1 +1 @@\n+patch"
             if name in self.file_statuses:
@@ -1992,7 +2002,7 @@ class MainTest(unittest.TestCase):
             ["--repo", REPO, "--pr", "7", "--head-sha", HEAD_SHA],
             {"GH_TOKEN": "t", "REVIEW_API_KEY": ""},
         )
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         self.assertEqual(data["conclusion"], "failure")
         self.assertEqual(data["verdict"], "unavailable")
         self.assertEqual(len(gh.check_runs), 1)
@@ -2057,7 +2067,7 @@ class MainTest(unittest.TestCase):
             ],
             {"GH_TOKEN": "t", "REVIEW_API_KEY": ""},
         )
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         self.assertEqual(data["mode"], "manual-channel")
         self.assertEqual(data["channel_id"], "fah-shell-1")
         self.assertEqual(data["conclusion"], "failure")
@@ -2079,7 +2089,7 @@ class MainTest(unittest.TestCase):
             ],
             {"GH_TOKEN": "t", "REVIEW_API_KEY": ""},
         )
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         self.assertEqual(data["conclusion"], "failure")
         self.assertIn("channel_id", data["reasons"][0])
 
@@ -2310,11 +2320,11 @@ class KernelModeTest(unittest.TestCase):
 
     def test_extract_issue_number(self) -> None:
         self.assertEqual(
-            meta_review.extract_issue_number(make_kernel_pr()), 42
+            meta_review.extract_issue_number(make_kernel_pr(), KERNEL_REPO), 42
         )
         self.assertEqual(
             meta_review.extract_issue_number(
-                make_kernel_pr(body="no link")
+                make_kernel_pr(body="no link"), KERNEL_REPO
             ),
             42,  # fallback на ветку
         )
@@ -2323,7 +2333,8 @@ class KernelModeTest(unittest.TestCase):
                 make_kernel_pr(
                     body="no link",
                     head={"sha": HEAD_SHA, "ref": "main", "repo": {"full_name": KERNEL_REPO}},
-                )
+                ),
+                KERNEL_REPO,
             )
         )
 
@@ -4387,6 +4398,250 @@ class DiffChunkingFlowTest(unittest.TestCase):
         self.assertNotIn("diff --git", summary)
         self.assertNotIn("secret", summary.lower())
 
+class HardeningRegressionTest(unittest.TestCase):
+    """M3/M4/M5/M9/M12/L7 + safe GITHUB_OUTPUT: fail-closed контракты."""
+
+    def _llm(self, verdict: str = "approve"):
+        calls: list[dict] = []
+
+        def fake_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append({"prompt": prompt, "model": model})
+            return json.dumps({"verdict": verdict, "reasons": ["ок"]})
+
+        return fake_llm, calls
+
+    # M3: rename в immune-путь / из immune-пути.
+    def test_kernel_rename_from_immune_path_is_rejected(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["publish/run.py"],
+            renames={"publish/run.py": "verify/scripts/meta_review.py"},
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("immune", result["reasons"][0])
+        self.assertEqual(result["previous_files"], ["verify/scripts/meta_review.py"])
+
+    def test_kernel_rename_into_immune_path_is_rejected(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["verify/scripts/meta_review.py"],
+            renames={"verify/scripts/meta_review.py": "publish/run.py"},
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+
+    def test_meta_edit_rename_is_rejected(self) -> None:
+        gh = FakeGH(
+            pr=make_pr(),
+            files=["scripts/prompt.md"],
+            renames={"scripts/prompt.md": "work/scripts/prompt.md"},
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("rename", result["reasons"][0])
+
+    def test_target_register_rename_is_rejected(self) -> None:
+        pr = make_kernel_pr(
+            head={
+                "sha": HEAD_SHA,
+                "ref": "harness/target-register/fah-docs",
+                "repo": {"full_name": KERNEL_REPO},
+            }
+        )
+        gh = FakeGH(
+            pr=pr,
+            files=["targets/fah-docs.yml"],
+            renames={"targets/fah-docs.yml": "targets/other.yml"},
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("rename", result["reasons"][0])
+
+    # M4: files API неполон / слишком большой PR.
+    def test_declared_changed_files_mismatch_is_fail_closed(self) -> None:
+        gh = FakeGH(pr={**make_pr(), "changed_files": 5}, files=["scripts/prompt.md"])
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("partial file list", result["reasons"][0])
+
+    def test_pr_over_files_api_cap_is_fail_closed(self) -> None:
+        gh = FakeGH(
+            pr={**make_pr(), "changed_files": meta_review.MAX_PR_FILES + 1},
+            files=["scripts/prompt.md"],
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("caps at", result["reasons"][0])
+
+    def test_missing_changed_files_is_fail_closed(self) -> None:
+        class RawGH(FakeGH):
+            def get_pull(self, repo: str, number: int) -> dict:
+                return self.pr  # без changed_files
+
+        gh = RawGH(pr=make_pr(), files=["scripts/prompt.md"])
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("changed_files", result["reasons"][0])
+
+    def test_exactly_cap_files_is_allowed(self) -> None:
+        # Ровно 3000 объявленных и отданных файлов — граница допустима;
+        # проверяем только счётчик (guard'ы файлов не запускаем: meta-edit
+        # отклонит больше одного файла, поэтому используем kernel).
+        files = [f"publish/mod_{i}.py" for i in range(meta_review.MAX_PR_FILES)]
+        gh = FakeGH(pr=make_kernel_pr(), files=files)
+        self.assertEqual(gh.pr.get("changed_files"), None)
+        meta_review.check_changed_files_count(
+            {**make_kernel_pr(), "changed_files": meta_review.MAX_PR_FILES},
+            gh.get_pull_files(KERNEL_REPO, 41),
+        )
+
+    # M5: номер issue.
+    def test_issue_number_branch_priority_over_body(self) -> None:
+        pr = make_kernel_pr(body="no link")
+        self.assertEqual(meta_review.extract_issue_number(pr, KERNEL_REPO), 42)
+
+    def test_issue_number_body_must_be_anchored_to_repo(self) -> None:
+        pr = make_kernel_pr(
+            body="See https://github.com/other/repo/issues/7",
+            head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
+        )
+        self.assertIsNone(meta_review.extract_issue_number(pr, KERNEL_REPO))
+        pr = make_kernel_pr(
+            body=f"See https://github.com/{KERNEL_REPO}/issues/7",
+            head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
+        )
+        self.assertEqual(meta_review.extract_issue_number(pr, KERNEL_REPO), 7)
+
+    def test_issue_number_ambiguity_is_rejected(self) -> None:
+        pr = make_kernel_pr(
+            body=(
+                f"https://github.com/{KERNEL_REPO}/issues/7 "
+                f"https://github.com/{KERNEL_REPO}/issues/8"
+            ),
+            head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
+        )
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.extract_issue_number(pr, KERNEL_REPO)
+        # Конфликт ветки и body тоже неоднозначен.
+        conflict = make_kernel_pr(body=f"https://github.com/{KERNEL_REPO}/issues/7")
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.extract_issue_number(conflict, KERNEL_REPO)
+
+    # M9: exit code отражает conclusion.
+    def test_main_returns_zero_only_for_success(self) -> None:
+        gh = FakeGH()
+        for conclusion, expected in (("success", 0), ("failure", 1)):
+            with self.subTest(conclusion=conclusion):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = str(Path(tmp) / "result.json")
+                    with mock.patch.dict(
+                        os.environ,
+                        {"GH_TOKEN": "t", "REVIEW_API_KEY": "secret"},
+                        clear=False,
+                    ), mock.patch.object(
+                        meta_review, "GitHub", lambda token: gh
+                    ), mock.patch.object(
+                        meta_review,
+                        "review_pull",
+                        lambda gh, **kw: {
+                            "conclusion": conclusion,
+                            "check_posted": True,
+                            "verdict": "approve" if conclusion == "success" else "reject",
+                        },
+                    ), redirect_stdout(io.StringIO()):
+                        rc = meta_review.main(
+                            ["--repo", REPO, "--pr", "7", "--out", out]
+                        )
+                    self.assertEqual(rc, expected)
+                    self.assertEqual(
+                        json.loads(Path(out).read_text())["conclusion"], conclusion
+                    )
+
+    # L7: repo/issue_repo/PR/SHA валидация.
+    def test_invalid_repo_names_are_rejected(self) -> None:
+        for bad in ("", "owner", "owner/", "/name", "owner/../name", "a b/c", "o/n\nx"):
+            with self.subTest(repo=bad):
+                with self.assertRaises(meta_review.ReviewError):
+                    meta_review.validate_repo_full_name(bad)
+
+    def test_manual_issue_repo_is_validated(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.validate_manual_channel_context(
+                channel_id="chan-1",
+                head_sha=HEAD_SHA,
+                issue_repo="not-a-repo",
+                issue_number=1,
+            )
+
+    def test_main_rejects_invalid_repo_and_sha(self) -> None:
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                meta_review.main(["--repo", "not-a-repo", "--pr", "1"]), 2
+            )
+            self.assertEqual(
+                meta_review.main(
+                    ["--repo", REPO, "--pr", "1", "--head-sha", "XYZ"]
+                ),
+                2,
+            )
+
+    # Safe GITHUB_OUTPUT: перевод строки не подделывает соседний output.
+    def test_write_output_rejects_newline_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out"
+            path.write_text("")
+            with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(path)}):
+                meta_review._write_output(
+                    "check_posted", "true\nconclusion=success"
+                )
+            self.assertEqual(path.read_text(), "")
+
+    # M12: дефолтная модель не Kimi.
+    def test_default_model_is_allowed_model(self) -> None:
+        self.assertEqual(meta_review.DEFAULT_MODEL, "z-ai/glm-5.3-flash")
+        self.assertNotIn("kimi", meta_review.DEFAULT_MODEL)
+
+    # L5: уже усечённый diff не усекается повторно (legacy-вызов без флага).
+    def test_prepared_diff_is_not_truncated_twice(self) -> None:
+        big = "+" * (meta_review.MAX_DIFF_CHARS + 1)
+        prepared, truncated = meta_review.prepare_diff(big)
+        self.assertTrue(truncated)
+        prompt = meta_review.build_prompt(
+            "{{DIFF}}", lesson={}, diff=prepared, title="t", body="b"
+        )
+        self.assertEqual(prompt.count(meta_review.DIFF_TRUNCATED_HEADER), 1)
+        self.assertEqual(prompt.count(meta_review.DIFF_TRUNCATED_MARKER), 1)
+        self.assertTrue(prompt.endswith(meta_review.DIFF_TRUNCATED_MARKER))
+
 
 
 class MetaReviewStreamsTest(unittest.TestCase):
@@ -4790,6 +5045,335 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             result["model_attempts"][0]["error_kind"], "parse_error"
         )
         self.assertEqual(result["verdict"], "approve")
+
+    # --- UVA-13 §5.2: строго табличная матрица исходов ------------------
+    #
+    # Одна строка MATRIX = ровно одна строка §5.2
+    # MERGE_STREAMS_INTEGRATION_SPEC. Колонки:
+    #   row      — id строки §5.2 (точный список проверяется тестом);
+    #   busy     — занятость потоков (lease'и): вход выбора потока;
+    #   selected — ожидаемый выбранный поток (lowest-numbered free через
+    #              реальный select_review_stream, не мок);
+    #   answers  — исход каждого вызова модели (Exception или строка);
+    #   calls    — точная последовательность вызванных моделей;
+    #   attempts — (stream, model, attempt, ok, error_kind) всех попыток;
+    #   failover — был ли переход на ДРУГУЮ модель (retry той же модели
+    #              не считается failover'ом);
+    #   verdict  — итоговый вердикт ревьюера;
+    #   reason   — подстрока причины (только для не-approve исходов);
+    #   advance  — сколько секунд съедает каждая попытка (для бюджета);
+    #   budget   — бюджет ревью в секундах (default 1500).
+    #
+    # Lease-release в строку не входит: lease освобождает workflow
+    # (шаг `Release review stream lease`, if: always()) и это покрыто
+    # tests/test_meta_review_workflow.py (release после Review PR,
+    # последний шаг job'а).
+
+    REJECT = json.dumps({"verdict": "reject", "reasons": ["плохой diff"]})
+    # Модели потоков 2–4 (1-е уже объявлены выше: S1A/S1B/S2A).
+    S2B = "mistralai/mistral-large-4-1t-a52b"
+    S3 = "moonshotai/kimi-k3.1-pro"
+    S4 = "subq/subq-savant-1.4"
+
+    MATRIX: tuple[dict[str, Any], ...] = (
+        {
+            "row": "stream_interrupted",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.ReviewError(
+                    "NVIDIA API stream interrupted: IncompleteRead(0 bytes read)"
+                ),
+                S1B: APPROVE,
+            },
+            "calls": (S1A, S1A, S1B),
+            "attempts": (
+                (1, S1A, 1, False, "stream_interrupted"),
+                (1, S1A, 2, False, "stream_interrupted"),
+                (1, S1B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "approve",
+        },
+        {
+            "row": "mid_stream_timeout",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {S1A: TimeoutError("upstream read timeout"), S1B: APPROVE},
+            "calls": (S1A, S1A, S1B),
+            "attempts": (
+                (1, S1A, 1, False, "timeout"),
+                (1, S1A, 2, False, "timeout"),
+                (1, S1B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "approve",
+        },
+        {
+            # Два свободных потока (1 и 3): lowest-numbered free = 1.
+            "row": "http_5xx",
+            "busy": (2, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaHTTPError(504, "gateway timeout"),
+                S1B: APPROVE,
+            },
+            "calls": (S1A, S1A, S1B),
+            "attempts": (
+                (1, S1A, 1, False, "http_5xx"),
+                (1, S1A, 2, False, "http_5xx"),
+                (1, S1B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "approve",
+        },
+        {
+            # Единственный свободный поток — 2: выбор идёт по занятости,
+            # а не по жёстко зашитому номеру.
+            "row": "http_429",
+            "busy": (1, 3, 4),
+            "selected": 2,
+            "answers": {
+                S2A: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S2B: APPROVE,
+            },
+            "calls": (S2A, S2B),
+            "attempts": (
+                (2, S2A, 1, False, "http_429"),
+                (2, S2B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "approve",
+        },
+        {
+            "row": "http_4xx_other",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaHTTPError(400, "client error"),
+                S1B: APPROVE,
+            },
+            "calls": (S1A, S1B),
+            "attempts": (
+                (1, S1A, 1, False, "http_4xx"),
+                (1, S1B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "approve",
+        },
+        {
+            "row": "http_auth_401",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaHTTPError(401, "invalid credentials")
+            },
+            "calls": (S1A,),
+            "attempts": ((1, S1A, 1, False, "http_auth"),),
+            "failover": False,
+            "verdict": "unavailable",
+            "reason": "auth error (HTTP 401)",
+        },
+        {
+            "row": "non_stream_response",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaNonStreamResponseError(
+                    "non-SSE response: expected text/event-stream, got JSON"
+                )
+            },
+            "calls": (S1A,),
+            "attempts": ((1, S1A, 1, False, "non_stream_response"),),
+            "failover": False,
+            "verdict": "unavailable",
+            "reason": "non-stream response",
+        },
+        {
+            # Непарсимый ответ: без слепого повтора той же модели, но
+            # failover допустим; распарсенный reject финален (поток 2 не
+            # переспрашивается).
+            "row": "parse_fail",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {S1A: "мусор без JSON", S1B: REJECT},
+            "calls": (S1A, S1B),
+            "attempts": (
+                (1, S1A, 1, False, "parse_error"),
+                (1, S1B, 1, True, None),
+            ),
+            "failover": True,
+            "verdict": "reject",
+            "reason": "плохой diff",
+        },
+        {
+            # Бюджета не хватает на повтор/следующую модель: цепочка
+            # останавливается без нового вызова (fail-closed).
+            "row": "budget_exhausted",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaHTTPError(504, "gateway timeout")
+            },
+            "calls": (S1A,),
+            "attempts": ((1, S1A, 1, False, "http_5xx"),),
+            "failover": False,
+            "verdict": "unavailable",
+            "reason": "review budget exhausted",
+            "advance": 60,
+            "budget": 100,
+        },
+        {
+            "row": "all_models_streams_exhausted",
+            "busy": (2, 3, 4),
+            "selected": 1,
+            "answers": {
+                S1A: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S1B: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S2A: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S2B: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S3: meta_review.NvidiaHTTPError(429, "rate limited"),
+                S4: meta_review.NvidiaHTTPError(429, "rate limited"),
+            },
+            "calls": (S1A, S1B, S2A, S2B, S3, S4),
+            "attempts": (
+                (1, S1A, 1, False, "http_429"),
+                (1, S1B, 1, False, "http_429"),
+                (2, S2A, 1, False, "http_429"),
+                (2, S2B, 1, False, "http_429"),
+                (3, S3, 1, False, "http_429"),
+                (4, S4, 1, False, "http_429"),
+            ),
+            "failover": True,
+            "verdict": "unavailable",
+            "reason": "streams [1, 2, 3, 4]",
+        },
+    )
+
+    def test_uva13_matrix_rows_are_strictly_tabular(self) -> None:
+        required = {
+            "row",
+            "busy",
+            "selected",
+            "answers",
+            "calls",
+            "attempts",
+            "failover",
+            "verdict",
+        }
+        optional = {"reason", "advance", "budget"}
+        # Ровно один case на каждую строку §5.2, в порядке спеки:
+        # ни пропусков, ни дублей.
+        self.assertEqual(
+            [case["row"] for case in self.MATRIX],
+            [
+                "stream_interrupted",
+                "mid_stream_timeout",
+                "http_5xx",
+                "http_429",
+                "http_4xx_other",
+                "http_auth_401",
+                "non_stream_response",
+                "parse_fail",
+                "budget_exhausted",
+                "all_models_streams_exhausted",
+            ],
+        )
+        # Хотя бы одна строка с несколькими свободными потоками: иначе
+        # «lowest-numbered free» в таблице не проверяется (единственный
+        # свободный поток выберется при любом порядке предпочтения).
+        # Пустой env: ровно те потоки из fah.config.yml, что видит
+        # production-путь в _review (там os.environ очищен), без влияния
+        # REVIEW_STREAMS хоста.
+        default_streams = review_streams.load_streams({})
+        self.assertTrue(
+            any(len(case["busy"]) < len(default_streams) - 1
+                for case in self.MATRIX)
+        )
+        for case in self.MATRIX:
+            with self.subTest(row=case["row"]):
+                # Строгая схема таблицы: только объявленные колонки.
+                self.assertLessEqual(set(case), required | optional)
+                self.assertGreaterEqual(set(case), required)
+
+                # Вход «занятость» → выбранный поток: реальная функция
+                # выбора, не мок.
+                selection = review_streams.select_review_stream(
+                    payload_stream=None,
+                    busy_stream_ids=case["busy"],
+                )
+                self.assertEqual(selection["stream"], case["selected"])
+
+                clock = FakeClock()
+                calls: list[str] = []
+
+                def llm(
+                    api_key: str,
+                    *,
+                    prompt: str,
+                    model: str = "",
+                    **kwargs: object,
+                ) -> str:
+                    calls.append(model)
+                    if case.get("advance"):
+                        clock.advance(float(case["advance"]))
+                    outcome = case["answers"].get(model)
+                    if outcome is None:
+                        raise AssertionError(
+                            f"row {case['row']}: unexpected model call {model}"
+                        )
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return str(outcome)
+
+                result = self._review(
+                    llm,
+                    stream=case["selected"],
+                    clock=clock,
+                    budget_seconds=case.get(
+                        "budget", meta_review.DEFAULT_BUDGET_SECONDS
+                    ),
+                )
+
+                self.assertEqual(calls, list(case["calls"]))
+                self.assertEqual(
+                    [
+                        (
+                            attempt["stream"],
+                            attempt["model"],
+                            attempt["attempt"],
+                            attempt["ok"],
+                            attempt.get("error_kind"),
+                        )
+                        for attempt in result["model_attempts"]
+                    ],
+                    list(case["attempts"]),
+                )
+                self.assertEqual(result["verdict"], case["verdict"])
+                self.assertEqual(
+                    result["conclusion"],
+                    "success" if case["verdict"] == "approve" else "failure",
+                )
+                self.assertEqual(
+                    len(set(calls)) > 1,
+                    case["failover"],
+                    "failover = переход на другую модель, не retry той же",
+                )
+                self.assertEqual(
+                    result["stream_chain"],
+                    review_streams.ordered_stream_ids(
+                        case["selected"], None, default_streams
+                    ),
+                )
+                if case["verdict"] == "approve":
+                    self.assertEqual(
+                        self.last_gh.check_runs[0]["conclusion"], "success"
+                    )
+                else:
+                    self.assertEqual(
+                        self.last_gh.check_runs[0]["conclusion"], "failure"
+                    )
+                    self.assertIn(case["reason"], result["reasons"][0])
 
 
 class DecodeBlobTextTest(unittest.TestCase):

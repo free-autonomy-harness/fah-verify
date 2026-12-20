@@ -33,12 +33,15 @@ targets:
       timeout_seconds: 60
     - name: no-client-secrets
       run: |
-        if grep -RInE '(import\.meta\.env|process\.env)\.[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)|(NVIDIA|OPENAI|ANTHROPIC)_API_KEY' \
+        # grep: 0 = найдено (нарушение), 1 = чисто, 2+ = ошибка сканирования.
+        # Ошибку нельзя выдавать за «нарушений нет» (fail-closed).
+        status=0
+        grep -RInE '(import\.meta\.env|process\.env)\.[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)|(NVIDIA|OPENAI|ANTHROPIC)_API_KEY' \
           --include='*.js' --include='*.jsx' --include='*.ts' --include='*.tsx' --include='*.html' \
           --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist \
-          --exclude-dir=build --exclude-dir=coverage --exclude-dir=.next --exclude-dir=.turbo . ; then
-          echo "client-side secret reference found"; exit 1
-        fi
+          --exclude-dir=build --exclude-dir=coverage --exclude-dir=.next --exclude-dir=.turbo . || status=$?
+        if [ "$status" -eq 0 ]; then echo "client-side secret reference found"; exit 1; fi
+        if [ "$status" -ne 1 ]; then echo "client-side secret scan failed: grep exit $status"; exit 1; fi
       timeout_seconds: 60
   console:
     - name: readme-exists
@@ -53,12 +56,15 @@ targets:
       timeout_seconds: 60
     - name: no-client-secrets
       run: |
-        if grep -RInE '(import\.meta\.env|process\.env)\.[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)|(NVIDIA|OPENAI|ANTHROPIC)_API_KEY' \
+        # grep: 0 = найдено (нарушение), 1 = чисто, 2+ = ошибка сканирования.
+        # Ошибку нельзя выдавать за «нарушений нет» (fail-closed).
+        status=0
+        grep -RInE '(import\.meta\.env|process\.env)\.[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)|(NVIDIA|OPENAI|ANTHROPIC)_API_KEY' \
           --include='*.js' --include='*.jsx' --include='*.ts' --include='*.tsx' --include='*.html' \
           --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist \
-          --exclude-dir=build --exclude-dir=coverage --exclude-dir=.next --exclude-dir=.turbo . ; then
-          echo "client-side secret reference found"; exit 1
-        fi
+          --exclude-dir=build --exclude-dir=coverage --exclude-dir=.next --exclude-dir=.turbo . || status=$?
+        if [ "$status" -eq 0 ]; then echo "client-side secret reference found"; exit 1; fi
+        if [ "$status" -ne 1 ]; then echo "client-side secret scan failed: grep exit $status"; exit 1; fi
       timeout_seconds: 60
   core:
     # PYTHONPYCACHEPREFIX: compileall не должен писать __pycache__ в checkout —
