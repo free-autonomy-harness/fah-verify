@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -10,6 +11,7 @@ from unittest import mock
 from scripts.nvidia_key import (
     main,
     numbered_family_names,
+    review_key_chain,
     select_review_key_name,
     select_secret_name,
 )
@@ -139,16 +141,17 @@ class NvidiaKeyConfigTest(unittest.TestCase):
 class ReviewerKeyChainTest(unittest.TestCase):
     """Декларативная цепочка reviewer-ключа.
 
-    Приоритет: explicit REVIEW_API_KEY -> SUBQ_API_KEY ->
-    SUBQ_API_KEY_2..16 -> NVIDIA Q2. Возвращается только имя, никогда
-    значение; пустая цепочка — fail-closed без подстановки чужого ключа.
+    Порядок и имена задаёт владелец в ``review.key_chain``: сейчас
+    ``subq-6 -> subq-5 -> nvidia`` (НЕ ascending). Возвращается только имя,
+    никогда значение; пустая цепочка/мусор не подменяются чужим ключом.
     """
 
     CONFIG = {
         "providers": {
             "nvidia": {"secret": "VERIFY_NVIDIA_API_KEY", "queue": "service"},
             "subq": {"secret": "SUBQ_API_KEY", "key_index_start": 2},
-        }
+        },
+        "review": {"key_chain": ["subq-6", "subq-5", "nvidia"]},
     }
 
     def test_explicit_review_key_wins_over_every_provider(self) -> None:
@@ -162,18 +165,73 @@ class ReviewerKeyChainTest(unittest.TestCase):
             select_review_key_name(self.CONFIG, secrets), "REVIEW_API_KEY"
         )
 
-    def test_subq_base_wins_over_numbered_and_nvidia(self) -> None:
+    def test_explicit_override_wins_even_with_empty_chain(self) -> None:
+        # Override проверяется до чтения цепочки: пустой конфиг не мешает.
+        self.assertEqual(
+            select_review_key_name(
+                {"review": {"key_chain": []}}, {"REVIEW_API_KEY": "explicit"}
+            ),
+            "REVIEW_API_KEY",
+        )
+
+    def test_owner_order_six_then_five_not_ascending(self) -> None:
+        # Порядок из конфига, а не ascending семейства: _6 раньше _5,
+        # хотя _5 «меньше». Base не в цепочке и не подменяет её.
         secrets = {
             "SUBQ_API_KEY": "subq-base",
-            "SUBQ_API_KEY_2": "subq-2",
+            "SUBQ_API_KEY_5": "subq-5",
+            "SUBQ_API_KEY_6": "subq-6",
+        }
+        self.assertEqual(
+            select_review_key_name(self.CONFIG, secrets), "SUBQ_API_KEY_6"
+        )
+
+    def test_missing_six_falls_to_five(self) -> None:
+        secrets = {
+            "SUBQ_API_KEY_6": "",
+            "SUBQ_API_KEY_5": "subq-5",
             "VERIFY_NVIDIA_API_KEY": "nvidia-q2",
         }
-        self.assertEqual(select_review_key_name(self.CONFIG, secrets), "SUBQ_API_KEY")
-
-    def test_subq_numbered_wins_when_base_missing(self) -> None:
-        secrets = {"SUBQ_API_KEY_2": "subq-2", "VERIFY_NVIDIA_API_KEY": "nvidia-q2"}
         self.assertEqual(
-            select_review_key_name(self.CONFIG, secrets), "SUBQ_API_KEY_2"
+            select_review_key_name(self.CONFIG, secrets), "SUBQ_API_KEY_5"
+        )
+
+    def test_missing_six_and_five_falls_to_nvidia(self) -> None:
+        secrets = {
+            "SUBQ_API_KEY_6": "",
+            "SUBQ_API_KEY_5": "",
+            "VERIFY_NVIDIA_API_KEY": "nvidia-q2",
+        }
+        self.assertEqual(
+            select_review_key_name(self.CONFIG, secrets), "VERIFY_NVIDIA_API_KEY"
+        )
+
+    def test_nvidia_entry_is_last_fallback_even_if_declared_first(self) -> None:
+        config = {**self.CONFIG, "review": {"key_chain": ["nvidia", "subq-6"]}}
+        self.assertEqual(
+            review_key_chain(config), ["SUBQ_API_KEY_6", "nvidia"]
+        )
+        secrets = {"SUBQ_API_KEY_6": "subq-6", "VERIFY_NVIDIA_API_KEY": "nvidia-q2"}
+        self.assertEqual(
+            select_review_key_name(config, secrets), "SUBQ_API_KEY_6"
+        )
+
+    def test_declared_subq_base_wins_when_listed(self) -> None:
+        config = {**self.CONFIG, "review": {"key_chain": ["subq", "subq-6", "nvidia"]}}
+        secrets = {
+            "SUBQ_API_KEY": "subq-base",
+            "SUBQ_API_KEY_6": "subq-6",
+            "VERIFY_NVIDIA_API_KEY": "nvidia-q2",
+        }
+        self.assertEqual(
+            select_review_key_name(config, secrets), "SUBQ_API_KEY"
+        )
+
+    def test_declared_numbered_wins_when_base_missing(self) -> None:
+        config = {**self.CONFIG, "review": {"key_chain": ["subq", "subq-6", "nvidia"]}}
+        secrets = {"SUBQ_API_KEY_6": "subq-6", "VERIFY_NVIDIA_API_KEY": "nvidia-q2"}
+        self.assertEqual(
+            select_review_key_name(config, secrets), "SUBQ_API_KEY_6"
         )
 
     def test_nvidia_q2_is_last_fallback(self) -> None:
@@ -183,16 +241,117 @@ class ReviewerKeyChainTest(unittest.TestCase):
             "NVIDIA_API_KEY_4",
         )
 
+    def test_nvidia_entry_never_substitutes_subq_key(self) -> None:
+        config = {**self.CONFIG, "review": {"key_chain": ["nvidia"]}}
+        with self.assertRaises(ValueError) as caught:
+            select_review_key_name(config, {"SUBQ_API_KEY_6": "subq-six"})
+        self.assertNotIn("subq-six", str(caught.exception))
+
     def test_empty_chain_fails_closed_with_reason_and_no_values(self) -> None:
         with self.assertRaises(ValueError) as caught:
             select_review_key_name(self.CONFIG, {})
         message = str(caught.exception)
         self.assertIn("no available reviewer key", message)
         self.assertIn("Q2", message)
+        self.assertIn("SUBQ_API_KEY_6", message)
+
+    def test_explicit_empty_chain_fails_closed(self) -> None:
+        config = {"review": {"key_chain": []}}
+        with self.assertRaises(ValueError) as caught:
+            select_review_key_name(config, {"SUBQ_API_KEY_6": "subq-six"})
+        message = str(caught.exception)
+        self.assertIn("no available reviewer key", message)
+        self.assertIn("empty", message)
+        self.assertNotIn("subq-six", message)
+
+    def test_missing_key_chain_fails_closed(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            select_review_key_name({}, {"SUBQ_API_KEY_6": "subq-six"})
+        message = str(caught.exception)
+        self.assertIn("no available reviewer key", message)
+        self.assertIn("review.key_chain", message)
+        self.assertNotIn("subq-six", message)
+
+    def test_non_list_chain_fails_closed(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            select_review_key_name(
+                {"review": {"key_chain": "subq-6"}}, {"SUBQ_API_KEY_6": "subq-six"}
+            )
+        message = str(caught.exception)
+        self.assertIn("must be a list", message)
+        self.assertNotIn("subq-six", message)
+
+    def test_chain_honors_declarative_start_index(self) -> None:
+        # key_index_start=7: _6 ниже старта не опрашивается, _7 — да.
+        config = {
+            "providers": {"subq": {"secret": "SUBQ_API_KEY", "key_index_start": 7}},
+            "review": {"key_chain": ["subq-6", "subq-7"]},
+        }
+        secrets = {"SUBQ_API_KEY_6": "six", "SUBQ_API_KEY_7": "seven"}
+        self.assertEqual(
+            select_review_key_name(config, secrets), "SUBQ_API_KEY_7"
+        )
+
+    def test_non_canonical_family_prefix_fails_closed(self) -> None:
+        config = {
+            "providers": {"subq": {"secret": "OTHER_API_KEY"}},
+            "review": {"key_chain": ["subq-6"]},
+        }
+        with self.assertRaises(ValueError) as caught:
+            select_review_key_name(config, {"OTHER_API_KEY_6": "other-six"})
+        message = str(caught.exception)
+        self.assertIn("SUBQ_API_KEY", message)
+        self.assertNotIn("other-six", message)
+
+    def test_nvidia_entry_rejects_cross_provider_alias(self) -> None:
+        # Конфиг с nvidia.secret, указывающим на SubQ-ключ, не подменяет
+        # провайдера: fail-closed, значение не утекает.
+        config = {
+            "providers": {"nvidia": {"secret": "SUBQ_API_KEY", "queue": "service"}},
+            "review": {"key_chain": ["nvidia"]},
+        }
+        with self.assertRaises(ValueError) as caught:
+            select_review_key_name(config, {"SUBQ_API_KEY": "subq-base"})
+        message = str(caught.exception)
+        self.assertIn("cross-provider", message)
+        self.assertNotIn("subq-base", message)
+
+    def test_garbage_chain_names_are_ignored(self) -> None:
+        # Канон allowlist: _1 не существует, _0/_02/_17/чужие формы/не-строки
+        # не становятся кандидатами; валидная запись после мусора работает.
+        config = {
+            "review": {
+                "key_chain": [
+                    "subq-1",
+                    "subq-0",
+                    "subq-02",
+                    "subq-17",
+                    "SUBQ_API_KEY_6",
+                    "subq_6",
+                    "",
+                    "nvidia-2",
+                    6,
+                    None,
+                    "subq-6",
+                ]
+            }
+        }
+        self.assertEqual(review_key_chain(config), ["SUBQ_API_KEY_6"])
+        self.assertEqual(
+            select_review_key_name(config, {"SUBQ_API_KEY_6": "subq-six"}),
+            "SUBQ_API_KEY_6",
+        )
+
+    def test_chain_with_only_garbage_fails_closed(self) -> None:
+        config = {"review": {"key_chain": ["subq-1", "subq-17", "nope", ""]}}
+        with self.assertRaises(ValueError) as caught:
+            select_review_key_name(config, {"SUBQ_API_KEY_6": "subq-six"})
+        self.assertIn("no valid entries", str(caught.exception))
 
     def test_garbage_subq_names_are_ignored(self) -> None:
         # Опрашивается только канонический allowlist: _1 не существует,
         # _0/_02/_17/суффиксы/чужие префиксы не становятся кандидатами.
+        config = {"review": {"key_chain": ["subq-4"]}}
         secrets = {
             "SUBQ_API_KEY_1": "garbage-1",
             "SUBQ_API_KEY_0": "garbage-0",
@@ -204,8 +363,23 @@ class ReviewerKeyChainTest(unittest.TestCase):
             "SUBQ_API_KEY_4": "subq-4",
         }
         self.assertEqual(
-            select_review_key_name(self.CONFIG, secrets), "SUBQ_API_KEY_4"
+            select_review_key_name(config, secrets), "SUBQ_API_KEY_4"
         )
+
+    def test_declared_chain_does_not_substitute_unlisted_family_key(self) -> None:
+        # Нет _6 в цепочке из одного имени: _5 НЕ подставляется.
+        config = {"review": {"key_chain": ["subq-6"]}}
+        with self.assertRaises(ValueError) as caught:
+            select_review_key_name(config, {"SUBQ_API_KEY_5": "subq-five"})
+        message = str(caught.exception)
+        self.assertIn("SUBQ_API_KEY_6", message)
+        self.assertNotIn("subq-five", message)
+
+    def test_duplicate_entries_are_collapsed(self) -> None:
+        config = {
+            "review": {"key_chain": ["subq-6", "nvidia", "subq-6", "nvidia"]}
+        }
+        self.assertEqual(review_key_chain(config), ["SUBQ_API_KEY_6", "nvidia"])
 
     def test_alias_values_are_counted_once(self) -> None:
         # Одно ЗНАЧЕНИЕ под двумя именами — один ключ: второе имя не
@@ -229,21 +403,36 @@ class ReviewerKeyChainTest(unittest.TestCase):
 
     def test_chain_main_reads_bounded_env_only(self) -> None:
         env = {
-            "SUBQ_API_KEY_2": "subq-two",
+            "SUBQ_API_KEY_6": "subq-six",
             "UNRELATED_SECRET": "must-not-be-read",
         }
         with mock.patch.dict(os.environ, env, clear=True), mock.patch(
             "sys.argv", ["nvidia_key.py", "--chain", "review"]
         ), contextlib.redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(main(), 0)
-        self.assertEqual(stdout.getvalue().strip(), "SUBQ_API_KEY_2")
+        self.assertEqual(stdout.getvalue().strip(), "SUBQ_API_KEY_6")
         self.assertNotIn("must-not-be-read", stdout.getvalue())
+
+    def test_main_reads_chain_order_from_config_file(self) -> None:
+        # Порядок берётся из файла, а не из кода: [subq-5, subq-6] -> _5.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fah.config.yml"
+            path.write_text(
+                "review:\n  key_chain: [subq-5, subq-6]\n", encoding="utf-8"
+            )
+            env = {"SUBQ_API_KEY_5": "five", "SUBQ_API_KEY_6": "six"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+                "sys.argv",
+                ["nvidia_key.py", "--chain", "review", "--config", str(path)],
+            ), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(main(), 0)
+        self.assertEqual(stdout.getvalue().strip(), "SUBQ_API_KEY_5")
 
 
 class WorkflowKeyContractTest(unittest.TestCase):
     def test_meta_review_uses_declarative_key_chain_without_secret_dump(self) -> None:
-        # Reviewer-ключ выбирается единым селектором nvidia_key.py по цепочке
-        # REVIEW_API_KEY -> SubQ family -> NVIDIA Q2; значение приходит
+        # Reviewer-ключ выбирается единым селектором nvidia_key.py по
+        # декларативной цепочке review.key_chain; значение приходит
         # динамически по имени из outputs. Полный toJSON(secrets) запрещён.
         workflow = (
             Path(__file__).parents[1] / ".github" / "workflows" / "meta-review.yml"
@@ -265,6 +454,8 @@ class WorkflowKeyContractTest(unittest.TestCase):
         self.assertIn("secret: VERIFY_NVIDIA_API_KEY", config)
         self.assertIn("queue: service", config)
         self.assertIn("secret: SUBQ_API_KEY", config)
+        # Порядок reviewer-цепочки задаёт владелец: только имена, не значения.
+        self.assertIn("key_chain: [subq-6, subq-5, nvidia]", config)
         self.assertNotIn("NVIDIA_API_KEY_2\"", config)
 
 

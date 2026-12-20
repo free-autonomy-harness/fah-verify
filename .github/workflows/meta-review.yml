@@ -10,8 +10,9 @@ name: verify / meta-review
 # выполняет `manage / kernel-merge`). Manual-channel включается только явным
 # payload mode=manual-channel и требует channel_id + exact head SHA.
 #
-# Fail-closed: пустая reviewer-цепочка (REVIEW_API_KEY explicit, SubQ family
-# SUBQ_API_KEY.._16 и NVIDIA Q2 все пусты) → conclusion failure + комментарий
+# Fail-closed: пустая reviewer-цепочка (review.key_chain в fah.config.yml —
+# explicit REVIEW_API_KEY, объявленные SubQ-ключи и NVIDIA Q2 все пусты) →
+# conclusion failure + комментарий
 # «reviewer unavailable»; approve без ключа невозможен. Ключ одного
 # провайдера никогда не отправляется на endpoint другого. Доверенный merger
 # (manage-settings/scripts/harness_edit_merge.py) требует, чтобы check run
@@ -357,10 +358,12 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       # Reviewer-ключ: единый selector-формат scripts/nvidia_key.py по
-      # декларативному fah.config.yml. Цепочка приоритетов явная:
-      #   REVIEW_API_KEY (explicit override) -> SUBQ_API_KEY ->
-      #   SUBQ_API_KEY_2..16 (service-очередь SubQ) -> NVIDIA Q2
-      #   (repo-алиас VERIFY_NVIDIA_API_KEY или чётный NVIDIA_API_KEY_2..16).
+      # декларативному fah.config.yml. Порядок задаёт владелец в
+      # review.key_chain (сейчас subq-6 -> subq-5 -> nvidia), а explicit
+      # REVIEW_API_KEY остаётся первым override'ом. Запись subq = base
+      # (ключ 1), subq-<n> = SUBQ_API_KEY_<n>, nvidia = service-очередь
+      # NVIDIA Q2 (repo-алиас VERIFY_NVIDIA_API_KEY или чётный
+      # NVIDIA_API_KEY_2..16) и всегда последний fallback.
       # SubQ-семейство перечисляется ТОЛЬКО явными каноническими именами
       # (base + _2..16, ASCII-цифры): полный дамп secrets-контекста запрещён.
       # Q1 NVIDIA (base/нечётные) сюда не передаётся: service-очередь без
@@ -449,8 +452,8 @@ jobs:
         id: review
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
-          # Reviewer-ключ: имя выбрал Select reviewer key (цепочка
-          # REVIEW_API_KEY -> SubQ family -> NVIDIA Q2); здесь только lookup
+          # Reviewer-ключ: имя выбрал Select reviewer key по декларативной
+          # цепочке review.key_chain из fah.config.yml; здесь только lookup
           # по имени из outputs. Значение не печатается и не идёт в env-файл.
           REVIEW_API_KEY: ${{ secrets[steps.review-key.outputs.name] }}
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
