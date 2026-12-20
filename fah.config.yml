@@ -20,7 +20,7 @@ providers:
     # SubQ нумеруется с _2: SUBQ_API_KEY = ключ 1, дальше SUBQ_API_KEY_2..16
     # (MULTI_KEY_SUPPORT); SUBQ_API_KEY_1 не существует и игнорируется.
     key_index_start: 2
-    queue: subq
+    queue: service
     # 5 задач на SubQ-ключ (пока; лимит декларативный, не константа в коде).
     # env-override: HARNESS_KEY_LIMIT_SUBQ.
     limit: 5

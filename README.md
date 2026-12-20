@@ -173,10 +173,16 @@ Branch protection для `fah-verify` применяется автоматич�
 запуске скрипта без выбранного потока. CI primary — первая модель выбранного
 потока (`select_stream`: свободный SubQ-поток 4 в приоритете, иначе
 lowest-numbered free); модели потоков перечислены выше (`DEFAULT_STREAMS`).
-Ключи: `REVIEW_API_KEY` для NVIDIA-моделей (потоки 1–3), `SUBQ_API_KEY` для
-SubQ-потока 4. Fallback срабатывает при ошибке вызова (timeout/сеть/пустой
-ответ) и при непарсимом ответе; уже распарсенный вердикт (approve/reject)
-другой моделью не переспрашивается.
+Ключи: NVIDIA-модели (потоки 1–3) ходят с ключом `REVIEW_API_KEY`, SubQ-поток
+4 — с ключом SubQ-семейства (`SUBQ_API_KEY`, затем `SUBQ_API_KEY_2..16`).
+Reviewer-ключ собирается декларативной цепочкой в шаге «Select reviewer
+key» (`scripts/nvidia_key.py --chain review`): explicit `REVIEW_API_KEY` →
+`SUBQ_API_KEY` → `SUBQ_API_KEY_2..16` → NVIDIA Q2. Значения не печатаются:
+Review PR получает только имя через `secrets[steps.review-key.outputs.name]`.
+Ключ одного провайдера никогда не отправляется на endpoint другого
+(SubQ-ключ на NVIDIA и наоборот — fail-closed). Fallback срабатывает при
+ошибке вызова (timeout/сеть/пустой ответ) и при непарсимом ответе; уже
+распарсенный вердикт (approve/reject) другой моделью не переспрашивается.
 
 | Параметр | Workflow env (`meta-review.yml`) | Script defaults (`meta_review.py`) |
 |---|---|---|
@@ -194,11 +200,13 @@ Script defaults (`meta_review.py`) остаются 1500/600/60.
 Цепочка deadline-aware: timeout попытки не выходит за остаток бюджета минус
 резерв на публикацию, при остатке <60 с цепочка останавливается с failure.
 
-Fail-closed: нет `REVIEW_API_KEY` → failure («reviewer unavailable») (SubQ-поток
-без `SUBQ_API_KEY`: попытка SubQ падает, цепочка уходит на failover-потоки);
-непарсимый ответ всех моделей цепочки → failure; недоступность всех моделей
-цепочки → failure (не approve); любой сбой → failure с причиной; fallback-шаг
-в workflow ставит failure, если скрипт не успел опубликовать check run.
+Fail-closed: пустая reviewer-цепочка (`REVIEW_API_KEY`, SubQ family
+`SUBQ_API_KEY.._16` и NVIDIA Q2 все пусты) → failure («reviewer unavailable»)
+(SubQ-поток без SubQ-ключа: попытка SubQ падает, цепочка уходит на
+failover-потоки); непарсимый ответ всех моделей цепочки → failure;
+недоступность всех моделей цепочки → failure (не approve); любой сбой →
+failure с причиной; fallback-шаг в workflow ставит failure, если скрипт не
+успел опубликовать check run.
 
 Усечение diff — fail-closed контракт (`prepare_diff`, `MAX_DIFF_CHARS=200_000`
 не ослабляется): при превышении лимита подготовленный diff начинается с
@@ -219,8 +227,10 @@ meta-edit триггер был мёртв (snapshot `memory/published.json` ч�
 `fah-verify`, где его нет). События opened/synchronize/reopened не
 используются: вердикт запрашивается явным dispatch.
 
-Настройка: секрет `REVIEW_API_KEY` (отдельный ключ ревьюера, не ключ агента;
-для SubQ-потока 4 — отдельный секрет `SUBQ_API_KEY`); отдельный reviewer App
+Настройка: reviewer-ключ задаётся цепочкой `REVIEW_API_KEY` (explicit,
+необязателен) → `SUBQ_API_KEY` (+ `_2..16`) → NVIDIA Q2 (`VERIFY_NVIDIA_API_KEY`
+или `NVIDIA_API_KEY_2..16`); отдельный `REVIEW_API_KEY` больше не обязателен.
+Ключи SubQ и NVIDIA не подменяют друг друга. Отдельный reviewer App
 установлен на репо с meta-edit PR. Новый секрет для токена
 задавать не нужно: токен выпускается по `REVIEWER_APP_ID` (repo-секрет
 `fah-verify`, уже задан) + существующему организационному `APP_PRIVATE_KEY`

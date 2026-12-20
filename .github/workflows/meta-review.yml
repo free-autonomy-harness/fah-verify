@@ -10,9 +10,10 @@ name: verify / meta-review
 # выполняет `manage / kernel-merge`). Manual-channel включается только явным
 # payload mode=manual-channel и требует channel_id + exact head SHA.
 #
-# Fail-closed: нет Q2 NVIDIA-ключа (repo-алиас из fah.config.yml или
-# динамический чётный ключ) → conclusion failure + комментарий
-# «reviewer unavailable»; approve без ключа невозможен. Доверенный merger
+# Fail-closed: пустая reviewer-цепочка (REVIEW_API_KEY explicit, SubQ family
+# SUBQ_API_KEY.._16 и NVIDIA Q2 все пусты) → conclusion failure + комментарий
+# «reviewer unavailable»; approve без ключа невозможен. Ключ одного
+# провайдера никогда не отправляется на endpoint другого. Доверенный merger
 # (manage-settings/scripts/harness_edit_merge.py) требует, чтобы check run
 # `meta-review` на head SHA был success.
 #
@@ -355,26 +356,42 @@ jobs:
       - name: Install review dependencies
         run: python -m pip install -r requirements.txt
 
-      # Q2 (service) key selection: единый selector-формат scripts/nvidia_key.py
-      # по декларативному fah.config.yml (providers.nvidia.secret/queue).
-      # Repo-алиас VERIFY_NVIDIA_API_KEY приоритетен; если его нет, тот же
-      # скрипт перечисляет ЯВНЫЕ имена NVIDIA_API_KEY_2/4/…/16 и стабильно по
-      # номеру PR выбирает чётный ключ (добавление _4 не требует правок).
-      # В env шага попадают только явные имена Q2-секретов: полный дамп
-      # secrets-контекста запрещён, а Q1 (base/нечётные) сюда не передаётся
-      # вовсе — для service-очереди Q1 не fallback.
-      # Наружу отдаётся только ИМЯ ключа; значение не печатается и не
-      # попадает в env-файл: Review PR достаёт его динамически через
-      # secrets[steps.nvidia-key.outputs.name]. Нет ключа → шаг падает
-      # (fail-closed) → Fallback failure check run (unavailable), approve
+      # Reviewer-ключ: единый selector-формат scripts/nvidia_key.py по
+      # декларативному fah.config.yml. Цепочка приоритетов явная:
+      #   REVIEW_API_KEY (explicit override) -> SUBQ_API_KEY ->
+      #   SUBQ_API_KEY_2..16 (service-очередь SubQ) -> NVIDIA Q2
+      #   (repo-алиас VERIFY_NVIDIA_API_KEY или чётный NVIDIA_API_KEY_2..16).
+      # SubQ-семейство перечисляется ТОЛЬКО явными каноническими именами
+      # (base + _2..16, ASCII-цифры): полный дамп secrets-контекста запрещён.
+      # Q1 NVIDIA (base/нечётные) сюда не передаётся: service-очередь без
+      # Q1-fallback. Наружу отдаётся только ИМЯ ключа; значение не печатается
+      # и не попадает в env-файл: Review PR достаёт его динамически через
+      # secrets[steps.review-key.outputs.name]. Пустая цепочка -> шаг падает
+      # (fail-closed) -> Fallback failure check run (unavailable), approve
       # невозможен.
-      - name: Select NVIDIA key (Q2 service queue)
-        id: nvidia-key
+      - name: Select reviewer key (declarative chain)
+        id: review-key
         env:
           PR_NUMBER: ${{ steps.pr.outputs.pr }}
-          # Явный override ревьюера сохраняется (канон DYNAMIC_KEY_QUEUES):
-          # он приоритетнее динамического выбора, но тоже отдаётся только именем.
+          # Явный override ревьюера приоритетнее; тоже отдаётся только именем.
           REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+          # SubQ family: base = ключ 1, _2..16 = service-очередь.
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+          SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
+          SUBQ_API_KEY_3: ${{ secrets.SUBQ_API_KEY_3 }}
+          SUBQ_API_KEY_4: ${{ secrets.SUBQ_API_KEY_4 }}
+          SUBQ_API_KEY_5: ${{ secrets.SUBQ_API_KEY_5 }}
+          SUBQ_API_KEY_6: ${{ secrets.SUBQ_API_KEY_6 }}
+          SUBQ_API_KEY_7: ${{ secrets.SUBQ_API_KEY_7 }}
+          SUBQ_API_KEY_8: ${{ secrets.SUBQ_API_KEY_8 }}
+          SUBQ_API_KEY_9: ${{ secrets.SUBQ_API_KEY_9 }}
+          SUBQ_API_KEY_10: ${{ secrets.SUBQ_API_KEY_10 }}
+          SUBQ_API_KEY_11: ${{ secrets.SUBQ_API_KEY_11 }}
+          SUBQ_API_KEY_12: ${{ secrets.SUBQ_API_KEY_12 }}
+          SUBQ_API_KEY_13: ${{ secrets.SUBQ_API_KEY_13 }}
+          SUBQ_API_KEY_14: ${{ secrets.SUBQ_API_KEY_14 }}
+          SUBQ_API_KEY_15: ${{ secrets.SUBQ_API_KEY_15 }}
+          SUBQ_API_KEY_16: ${{ secrets.SUBQ_API_KEY_16 }}
           VERIFY_NVIDIA_API_KEY: ${{ secrets.VERIFY_NVIDIA_API_KEY }}
           NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
           NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
@@ -385,14 +402,10 @@ jobs:
           NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
           NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
         run: |
-          if [ -n "$REVIEW_API_KEY" ]; then
-            name=REVIEW_API_KEY
-          else
-            name=$(python scripts/nvidia_key.py \
-              --queue service \
-              --config fah.config.yml \
-              --discriminator "$PR_NUMBER")
-          fi
+          name=$(python scripts/nvidia_key.py \
+            --chain review \
+            --config fah.config.yml \
+            --discriminator "$PR_NUMBER")
           # В $GITHUB_OUTPUT пишется только имя; мусор/перевод строки от
           # selector'а отвергается, значение ключа здесь не участвует.
           case "$name" in
@@ -436,17 +449,33 @@ jobs:
         id: review
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
-          # Q2 NVIDIA-ключ: имя выбрал Select NVIDIA key (repo-алиас из
-          # fah.config.yml, явный override или чётный динамический ключ);
-          # здесь только lookup по имени из outputs. Q1 (base/нечётные) и
-          # ключ агента не подставляются: service-очередь без Q1-fallback.
-          REVIEW_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
+          # Reviewer-ключ: имя выбрал Select reviewer key (цепочка
+          # REVIEW_API_KEY -> SubQ family -> NVIDIA Q2); здесь только lookup
+          # по имени из outputs. Значение не печатается и не идёт в env-файл.
+          REVIEW_API_KEY: ${{ secrets[steps.review-key.outputs.name] }}
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
           REVIEW_FALLBACK_MODELS: z-ai/glm-5.3-flash
-          # SubQ-поток 4: отдельный секрет провайдера; NVIDIA-пул его не
-          # выбирает и не подменяет. Нет секрета — попытка SubQ быстро
-          # падает, цепочка уходит в NVIDIA.
+          # SubQ family для маршрута subq/*: base = ключ 1, _2..16 = очередь.
+          # meta_review выбирает живой ключ семейства и НИКОГДА не отправляет
+          # SubQ-ключ на NVIDIA-endpoint (и наоборот): чужая подстановка
+          # запрещена. Нет SubQ-ключа — попытка SubQ быстро падает, цепочка
+          # уходит в NVIDIA-потоки.
           SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+          SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
+          SUBQ_API_KEY_3: ${{ secrets.SUBQ_API_KEY_3 }}
+          SUBQ_API_KEY_4: ${{ secrets.SUBQ_API_KEY_4 }}
+          SUBQ_API_KEY_5: ${{ secrets.SUBQ_API_KEY_5 }}
+          SUBQ_API_KEY_6: ${{ secrets.SUBQ_API_KEY_6 }}
+          SUBQ_API_KEY_7: ${{ secrets.SUBQ_API_KEY_7 }}
+          SUBQ_API_KEY_8: ${{ secrets.SUBQ_API_KEY_8 }}
+          SUBQ_API_KEY_9: ${{ secrets.SUBQ_API_KEY_9 }}
+          SUBQ_API_KEY_10: ${{ secrets.SUBQ_API_KEY_10 }}
+          SUBQ_API_KEY_11: ${{ secrets.SUBQ_API_KEY_11 }}
+          SUBQ_API_KEY_12: ${{ secrets.SUBQ_API_KEY_12 }}
+          SUBQ_API_KEY_13: ${{ secrets.SUBQ_API_KEY_13 }}
+          SUBQ_API_KEY_14: ${{ secrets.SUBQ_API_KEY_14 }}
+          SUBQ_API_KEY_15: ${{ secrets.SUBQ_API_KEY_15 }}
+          SUBQ_API_KEY_16: ${{ secrets.SUBQ_API_KEY_16 }}
           REVIEW_MAX_ATTEMPTS: '2'
           REVIEW_BUDGET_SECONDS: '2100'
           REVIEW_LLM_TIMEOUT: '900'

@@ -91,12 +91,12 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         )
 
     def test_review_key_and_model_do_not_fall_back(self) -> None:
-        # Второй M2: ключ ревьюера не подменяется ключом агента. Q2-ключ
-        # приходит динамически из селектора (A-30), а не литералом.
+        # Второй M2: ключ ревьюера не подменяется ключом агента. Reviewer-
+        # ключ приходит по имени из декларативной цепочки селектора.
         review = _step(_workflow(), "Review PR")
         env = review["env"]
         self.assertEqual(
-            env["REVIEW_API_KEY"], "${{ secrets[steps.nvidia-key.outputs.name] }}"
+            env["REVIEW_API_KEY"], "${{ secrets[steps.review-key.outputs.name] }}"
         )
         self.assertNotIn("NVIDIA_API_KEY", env["REVIEW_API_KEY"])
         # Q1 (base/нечётные) не передаётся нигде: service-очередь без Q1-fallback.
@@ -376,15 +376,23 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn("stream", inputs)
         self.assertIn("fallback_streams", inputs)
 
-    def test_q2_selector_uses_explicit_q2_allowlist(self) -> None:
-        """A-30: dynamic Q2 через nvidia_key.py, только явные имена секретов."""
-        selector = _step(_workflow(), "Select NVIDIA key (Q2 service queue)")
+    def test_reviewer_key_selector_uses_explicit_allowlist(self) -> None:
+        """Reviewer-цепочка: только явные имена секретов, без дампа."""
+        selector = _step(_workflow(), "Select reviewer key (declarative chain)")
         env = selector["env"]
         # Никакого дампа секретов: только явные имена.
         self.assertNotIn("ALL_SECRETS_JSON", env)
         self.assertEqual(
+            env["REVIEW_API_KEY"], "${{ secrets.REVIEW_API_KEY }}"
+        )
+        self.assertEqual(
             env["VERIFY_NVIDIA_API_KEY"], "${{ secrets.VERIFY_NVIDIA_API_KEY }}"
         )
+        # SubQ family: base + канонические _2..16 (ASCII-цифры).
+        self.assertEqual(env["SUBQ_API_KEY"], "${{ secrets.SUBQ_API_KEY }}")
+        for index in range(2, 17):
+            name = f"SUBQ_API_KEY_{index}"
+            self.assertEqual(env[name], "${{ secrets.%s }}" % name)
         # Чётные NVIDIA-имена 2..16: _4 становится видимым без правок workflow.
         for index in range(2, 17, 2):
             name = f"NVIDIA_API_KEY_{index}"
@@ -395,20 +403,21 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             self.assertNotIn(f"NVIDIA_API_KEY_{index}", env)
         self.assertEqual(env["PR_NUMBER"], "${{ steps.pr.outputs.pr }}")
 
-    def test_q2_selector_reuses_nvidia_key_script(self) -> None:
-        selector = _step(_workflow(), "Select NVIDIA key (Q2 service queue)")
+    def test_reviewer_key_selector_reuses_nvidia_key_script(self) -> None:
+        selector = _step(_workflow(), "Select reviewer key (declarative chain)")
         run = selector["run"]
         # Единый selector-формат: тот же скрипт, что в fah-work/test-user,
-        # а не второй inline-разбор чёт/нечет.
+        # а не второй inline-разбор приоритетов.
         self.assertIn("python scripts/nvidia_key.py", run)
-        self.assertIn("--queue service", run)
+        self.assertIn("--chain review", run)
         self.assertIn("--config fah.config.yml", run)
         self.assertIn('--discriminator "$PR_NUMBER"', run)
+        self.assertNotIn("--queue", run)
         self.assertNotIn("% 2", run)
         self.assertNotIn("NVIDIA_API_KEY_4", run)
 
-    def test_q2_selector_emits_only_name_and_never_value(self) -> None:
-        selector = _step(_workflow(), "Select NVIDIA key (Q2 service queue)")
+    def test_reviewer_key_selector_emits_only_name_and_never_value(self) -> None:
+        selector = _step(_workflow(), "Select reviewer key (declarative chain)")
         run = selector["run"]
         self.assertIn('>> "$GITHUB_OUTPUT"', run)
         # Значение не проходит через env-файл, не маскируется и не
@@ -420,10 +429,10 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertNotIn("toJSON(secrets)", text)
         self.assertNotIn("ALL_SECRETS_JSON", text)
 
-    def test_q2_selector_runs_before_review_and_after_dependencies(self) -> None:
+    def test_reviewer_key_selector_runs_before_review_and_after_dependencies(self) -> None:
         steps = _steps(_workflow())
         names = [step.get("name") for step in steps]
-        selector = names.index("Select NVIDIA key (Q2 service queue)")
+        selector = names.index("Select reviewer key (declarative chain)")
         installs = [
             index
             for index, step in enumerate(steps)
@@ -433,18 +442,18 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertLess(installs[0], selector)
         self.assertLess(selector, names.index("Review PR"))
 
-    def test_q2_selector_failure_still_publishes_failure_check(self) -> None:
+    def test_reviewer_key_selector_failure_still_publishes_failure_check(self) -> None:
         executed = _executed_after_failure(
-            _workflow(), "Select NVIDIA key (Q2 service queue)"
+            _workflow(), "Select reviewer key (declarative chain)"
         )
         self.assertIn("Fallback failure check run", executed)
 
     def test_secret_literals_confined_to_selector_allowlist(self) -> None:
         # Литералы NVIDIA-имён допустимы только в allowlist-шаге селектора;
-        # остальные шаги берут ключ через secrets[steps.nvidia-key.outputs.name].
+        # остальные шаги берут ключ через secrets[steps.review-key.outputs.name].
         doc = _workflow()
         for step in _steps(doc):
-            if step.get("id") == "nvidia-key":
+            if step.get("id") == "review-key":
                 continue
             blob = json.dumps(step)
             self.assertNotIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
@@ -647,14 +656,16 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(inputs["channel_id"]["default"], "")
 
 
-class Q2SelectorScriptTest(unittest.TestCase):
-    """Функциональный контракт шага Q2-селектора: имя в output, не значение."""
+class ReviewerKeySelectorScriptTest(unittest.TestCase):
+    """Функциональный контракт шага селектора: имя в output, не значение."""
 
-    STEP = "Select NVIDIA key (Q2 service queue)"
+    STEP = "Select reviewer key (declarative chain)"
     # Явный allowlist шага: остальные секреты в прогон не попадают.
-    ALLOWLIST = ["VERIFY_NVIDIA_API_KEY"] + [
-        f"NVIDIA_API_KEY_{index}" for index in range(2, 17, 2)
-    ]
+    ALLOWLIST = (
+        ["REVIEW_API_KEY", "VERIFY_NVIDIA_API_KEY", "SUBQ_API_KEY"]
+        + [f"SUBQ_API_KEY_{index}" for index in range(2, 17)]
+        + [f"NVIDIA_API_KEY_{index}" for index in range(2, 17, 2)]
+    )
 
     def _run(self, **overrides: str) -> tuple[subprocess.CompletedProcess, str]:
         script = _step(_workflow(), self.STEP)["run"]
@@ -665,7 +676,6 @@ class Q2SelectorScriptTest(unittest.TestCase):
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "GITHUB_OUTPUT": str(output),
                 "PR_NUMBER": "1",
-                "REVIEW_API_KEY": "",
                 **{name: "" for name in self.ALLOWLIST},
             }
             env.update(overrides)
@@ -693,12 +703,41 @@ class Q2SelectorScriptTest(unittest.TestCase):
         self.assertNotIn("override-value", proc.stdout + proc.stderr)
         self.assertNotIn("alias-value", proc.stdout + proc.stderr)
 
-    def test_missing_q2_fails_closed_without_value_leak(self) -> None:
+    def test_subq_base_wins_over_nvidia_fallback(self) -> None:
+        proc, outputs = self._run(
+            SUBQ_API_KEY="subq-base-value", NVIDIA_API_KEY_2="nvidia-value"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(outputs, "name=SUBQ_API_KEY\n")
+        self.assertNotIn("subq-base-value", proc.stdout + proc.stderr)
+        self.assertNotIn("nvidia-value", proc.stdout + proc.stderr)
+
+    def test_subq_numbered_wins_when_base_missing(self) -> None:
+        proc, outputs = self._run(
+            SUBQ_API_KEY_2="subq-two-value", NVIDIA_API_KEY_2="nvidia-value"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(outputs, "name=SUBQ_API_KEY_2\n")
+        self.assertNotIn("subq-two-value", proc.stdout + proc.stderr)
+
+    def test_missing_chain_fails_closed_without_value_leak(self) -> None:
         proc, outputs = self._run()
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(outputs, "")
+        self.assertIn("no available reviewer key", proc.stderr)
         self.assertIn("Q2", proc.stderr)
         self.assertNotIn("Token", proc.stderr)  # никаких значений/токенов
+
+    def test_garbage_subq_names_do_not_fill_the_chain(self) -> None:
+        proc, outputs = self._run(
+            SUBQ_API_KEY_1="garbage",
+            SUBQ_API_KEY_02="garbage",
+            SUBQ_API_KEY_18="garbage",
+            NVIDIA_API_KEY_2="nvidia-value",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(outputs, "name=NVIDIA_API_KEY_2\n")
+        self.assertNotIn("garbage", proc.stdout + proc.stderr)
 
 
 class ResolveCoordinatesScriptTest(unittest.TestCase):
