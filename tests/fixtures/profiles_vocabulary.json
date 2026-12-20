@@ -1,0 +1,58 @@
+{
+  "aliases": {
+    "node-vite": "node-app"
+  },
+  "auto_detect": {
+    "bot_dirs": [
+      "bot",
+      "discord",
+      "telegram"
+    ],
+    "bot_env_pattern": "(TELEGRAM|BOT|DISCORD)_.*_(TOKEN|KEY|SECRET)",
+    "bot_files": [
+      "bot.py",
+      "run_bot.py"
+    ],
+    "html_suffix": ".html",
+    "priority": [
+      "bot",
+      "python",
+      "app",
+      "site"
+    ],
+    "python_markers": [
+      "pyproject.toml",
+      "requirements.in",
+      "requirements.txt",
+      "setup.py"
+    ],
+    "site_fallback": "site",
+    "vite_configs": [
+      "vite.config.js",
+      "vite.config.mjs",
+      "vite.config.mts",
+      "vite.config.ts"
+    ],
+    "vite_dependency": "vite"
+  },
+  "mode_to_profile": {
+    "app": "node-app",
+    "site": "static-site"
+  },
+  "modes": [
+    "app",
+    "bot",
+    "python",
+    "site"
+  ],
+  "profile_to_mode": {
+    "node-app": "app",
+    "node-vite": "app",
+    "static-site": "site"
+  },
+  "profiles": [
+    "node-app",
+    "static-site"
+  ],
+  "version": 1
+}

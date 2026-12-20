@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,12 +21,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from scripts.profiles import (  # noqa: E402
+    ALIASES,
     APP,
     BOT,
+    BOT_DIRS,
+    BOT_ENV_RE,
+    BOT_FILES,
+    KNOWN_MODES,
+    KNOWN_PROFILES,
+    MODE_TO_PROFILE,
     NODE_APP,
+    PROFILE_TO_MODE,
     PYTHON,
     SITE,
     STATIC_SITE,
+    VITE_CONFIGS,
     bot_checks,
     detect_mode,
     detect_profile,
@@ -41,7 +51,12 @@ from scripts.profiles import (  # noqa: E402
     resolve_mode,
     static_site_checks,
 )
-from scripts.static_site import link_problems, structure_problems  # noqa: E402
+from scripts.static_site import (  # noqa: E402
+    HTML_SUFFIXES,
+    html_pages,
+    link_problems,
+    structure_problems,
+)
 from scripts.verify import load_checks, load_mode, load_profile  # noqa: E402
 
 
@@ -651,6 +666,301 @@ def profiles_secrets_run(ere: str) -> str:
     from scripts.profiles import _secrets_run
 
     return _secrets_run(ere)
+
+
+class ProfilesVocabularyParityTest(unittest.TestCase):
+    """T90: словарь профилей `scripts/profiles.py` зафиксирован фикстурой.
+
+    Словарь общий с core-слоем (`verify/profiles.py`), но копии живут
+    раздельно («логика портирована копированием»). Фикстура
+    `tests/fixtures/profiles_vocabulary.json` фиксирует канонический словарь
+    verify; при заданном `HARNESS_CORE_CHECKOUT` (read-only путь к core)
+    тот же словарь читается из core-чекаута и сравнивается — drift виден
+    сразу. Без переменной обязательна fixture-сверка; core-сверка
+    опциональна. Поведение verify не меняется: тесты только читают уже
+    существующие константы.
+    """
+
+    FIXTURE = ROOT / "tests" / "fixtures" / "profiles_vocabulary.json"
+
+    CORE_PROBE = r"""
+import json
+import sys
+from pathlib import Path
+
+import verify.profiles as profiles
+
+payload = json.loads(sys.argv[1])
+print(json.dumps({
+    "aliases": dict(profiles.ALIASES),
+    "bot_dirs": sorted(profiles.BOT_DIRS),
+    "bot_env_pattern": profiles.BOT_ENV_RE.pattern,
+    "bot_files": sorted(profiles.BOT_FILES),
+    "detect_mode": [profiles.detect_mode(Path(path)) for path in payload],
+    "mode_to_profile": dict(profiles.MODE_TO_PROFILE),
+    "modes": sorted(profiles.KNOWN_MODES),
+    "profile_to_mode": dict(profiles.PROFILE_TO_MODE),
+    "profiles": sorted(profiles.KNOWN_PROFILES),
+    "vite_configs": sorted(profiles.VITE_CONFIGS),
+}, sort_keys=True))
+"""
+
+    def fixture(self) -> dict:
+        with self.FIXTURE.open(encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def auto_detect(self) -> dict:
+        return self.fixture()["auto_detect"]
+
+    def fixture_vocabulary(self) -> dict:
+        """Константная часть фикстуры в форме `vocabulary()`."""
+        data = self.fixture()
+        auto = data["auto_detect"]
+        return {
+            "aliases": data["aliases"],
+            "modes": data["modes"],
+            "profiles": data["profiles"],
+            "profile_to_mode": data["profile_to_mode"],
+            "mode_to_profile": data["mode_to_profile"],
+            "bot_dirs": auto["bot_dirs"],
+            "bot_env_pattern": auto["bot_env_pattern"],
+            "bot_files": auto["bot_files"],
+            "vite_configs": auto["vite_configs"],
+        }
+
+    def vocabulary(self) -> dict:
+        """Живой словарь verify в форме фикстуры."""
+        return {
+            "aliases": dict(ALIASES),
+            "modes": sorted(KNOWN_MODES),
+            "profiles": sorted(KNOWN_PROFILES),
+            "profile_to_mode": dict(PROFILE_TO_MODE),
+            "mode_to_profile": dict(MODE_TO_PROFILE),
+            "bot_dirs": sorted(BOT_DIRS),
+            "bot_env_pattern": BOT_ENV_RE.pattern,
+            "bot_files": sorted(BOT_FILES),
+            "vite_configs": sorted(VITE_CONFIGS),
+        }
+
+    def test_fixture_is_canonical_sorted_json(self) -> None:
+        raw = self.FIXTURE.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        self.assertEqual(
+            raw,
+            json.dumps(data, indent=2, sort_keys=True) + "\n",
+            "fixture must be canonical: json.dumps(data, indent=2, sort_keys=True) + newline",
+        )
+        self.assertEqual(
+            sorted(data),
+            [
+                "aliases",
+                "auto_detect",
+                "mode_to_profile",
+                "modes",
+                "profile_to_mode",
+                "profiles",
+                "version",
+            ],
+        )
+        self.assertIs(type(data["version"]), int)
+        self.assertGreaterEqual(data["version"], 1)
+        for key in ("profiles", "modes"):
+            self.assertEqual(data[key], sorted(data[key]), f"{key} must be sorted")
+        auto = data["auto_detect"]
+        for key in ("bot_dirs", "bot_files", "python_markers", "vite_configs"):
+            self.assertEqual(auto[key], sorted(auto[key]), f"auto_detect.{key} must be sorted")
+        # priority порядко-зависим: это не множество, а последовательность.
+        self.assertEqual(len(auto["priority"]), 4)
+        self.assertEqual(set(auto["priority"]), set(data["modes"]))
+
+    def test_vocabulary_matches_fixture(self) -> None:
+        self.assertEqual(self.vocabulary(), self.fixture_vocabulary())
+
+    def test_alias_and_mode_invariants(self) -> None:
+        for alias, canonical in ALIASES.items():
+            self.assertIn(canonical, KNOWN_PROFILES, f"alias {alias!r} -> unknown profile")
+            self.assertNotIn(alias, KNOWN_PROFILES, f"alias {alias!r} must not be canonical")
+            self.assertEqual(normalize_profile(alias), canonical)
+            self.assertEqual(normalize_mode(alias), PROFILE_TO_MODE[canonical])
+        for profile in KNOWN_PROFILES:
+            self.assertIn(PROFILE_TO_MODE[profile], KNOWN_MODES, profile)
+        for mode, profile in MODE_TO_PROFILE.items():
+            self.assertIn(mode, KNOWN_MODES)
+            self.assertEqual(PROFILE_TO_MODE[profile], mode)
+        for name in (*KNOWN_PROFILES, *ALIASES):
+            self.assertEqual(normalize_profile(name), ALIASES.get(name, name))
+        for name in (*KNOWN_PROFILES, *ALIASES, *KNOWN_MODES):
+            self.assertEqual(normalize_mode(name), PROFILE_TO_MODE.get(name, name))
+        self.assertEqual(normalize_profile(" node-app "), NODE_APP)
+
+    def test_unknown_names_fail_closed_and_are_not_in_fixture(self) -> None:
+        data = self.fixture()
+        known = set(data["profiles"]) | set(data["aliases"]) | set(data["modes"])
+        unknown = "react-app"
+        self.assertNotIn(unknown, known)
+        with self.assertRaisesRegex(RuntimeError, "unknown verification profile"):
+            normalize_profile(unknown)
+        with self.assertRaisesRegex(RuntimeError, "unknown verification mode"):
+            normalize_mode(unknown)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "unknown verification profile"):
+                profile_checks(Path(tmp), "owner/app", unknown)
+            with self.assertRaisesRegex(RuntimeError, "unknown verification mode"):
+                mode_checks(Path(tmp), "owner/app", unknown)
+
+    def test_public_vocabulary_is_exported(self) -> None:
+        from scripts import profiles as profiles_module
+
+        for name in (
+            "ALIASES",
+            "KNOWN_MODES",
+            "KNOWN_PROFILES",
+            "MODE_TO_PROFILE",
+            "PROFILE_TO_MODE",
+        ):
+            self.assertIn(name, profiles_module.__all__)
+
+    def priority_repo(self, root: Path) -> None:
+        """Checkout со всеми слоями auto-detect сразу."""
+        (root / "bot.py").write_text("print('bot')\n")
+        (root / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+        (root / "package.json").write_text(json.dumps({"devDependencies": {"vite": "x"}}))
+        (root / "vite.config.ts").write_text("export default {}\n")
+        (root / "index.html").write_text("<!DOCTYPE html><html><body>ok</body></html>")
+
+    def strip_priority_layer(self, root: Path, layer: str) -> None:
+        if layer == BOT:
+            (root / "bot.py").unlink()
+        elif layer == PYTHON:
+            (root / "pyproject.toml").unlink()
+        elif layer == APP:
+            (root / "vite.config.ts").unlink()
+            (root / "package.json").write_text("{}")
+        elif layer == SITE:
+            (root / "index.html").unlink()
+        else:
+            self.fail(f"fixture priority names unknown layer {layer!r}")
+
+    def test_auto_detect_priority_matches_fixture(self) -> None:
+        auto = self.auto_detect()
+        expected = [*auto["priority"], auto["site_fallback"]]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.priority_repo(root)
+            observed = [detect_mode(root)]
+            for layer in auto["priority"]:
+                self.strip_priority_layer(root, layer)
+                observed.append(detect_mode(root))
+        self.assertEqual(observed, expected)
+
+    def test_python_markers_from_fixture_detect_python(self) -> None:
+        for marker in self.auto_detect()["python_markers"]:
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / marker).write_text("x\n")
+                self.assertEqual(detect_mode(root), PYTHON)
+
+    def test_plain_package_json_stays_site_and_vite_goes_app(self) -> None:
+        """fain-подобный сайт с package.json ради сборки остаётся сайтом."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(json.dumps({
+                "name": "fain",
+                "scripts": {"build": "node scripts/build.mjs"},
+            }))
+            (root / "index.html").write_text("<!DOCTYPE html><html><body>ok</body></html>")
+            self.assertEqual(detect_profile(root), STATIC_SITE)
+            self.assertEqual(detect_mode(root), SITE)
+            (root / "package.json").write_text(
+                json.dumps({"devDependencies": {self.auto_detect()["vite_dependency"]: "x"}})
+            )
+            self.assertEqual(detect_profile(root), NODE_APP)
+            self.assertEqual(detect_mode(root), APP)
+
+    def test_vite_config_alone_detects_node_app(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(json.dumps({"name": "x"}))
+            (root / self.auto_detect()["vite_configs"][-1]).write_text("export default {}\n")
+            self.assertEqual(detect_profile(root), NODE_APP)
+            self.assertEqual(detect_mode(root), APP)
+
+    def test_html_suffix_from_fixture_is_detected(self) -> None:
+        """html_suffix из фикстуры реально распознаётся обходом HTML.
+
+        `detect_mode` для сайта совпадает с fallback (`site`), поэтому один
+        режим ничего не доказывает: проверяем фактический обход страниц и
+        членство суффикса в живом списке.
+        """
+        suffix = self.auto_detect()["html_suffix"]
+        self.assertIn(suffix, HTML_SUFFIXES)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            page = root / f"index{suffix}"
+            page.write_text("<!DOCTYPE html><html><body>ok</body></html>")
+            self.assertEqual(html_pages(root), [page])
+            self.assertEqual(detect_mode(root), SITE)
+
+    # --- опциональная сверка с core-копией словаря -------------------------
+
+    def core_checkout(self) -> Path | None:
+        value = os.environ.get("HARNESS_CORE_CHECKOUT", "").strip()
+        return Path(value).expanduser() if value else None
+
+    def probe_core(self, checkout: Path, paths: list[str]) -> dict:
+        """Импортировать core/verify/profiles.py в отдельном процессе.
+
+        Отдельный процесс: `scripts`/`verify` уже импортированы из
+        fah-verify, и подмена их в sys.modules исказила бы сверку. `-B` и
+        PYTHONDONTWRITEBYTECODE: core-чекаут read-only, без __pycache__.
+        """
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(checkout)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", self.CORE_PROBE, json.dumps(paths)],
+            cwd=str(checkout),
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, f"core probe failed: {proc.stderr[-2000:]}")
+        return json.loads(proc.stdout)
+
+    def test_core_checkout_vocabulary_matches_fixture_when_configured(self) -> None:
+        checkout = self.core_checkout()
+        if checkout is None:
+            self.skipTest(
+                "HARNESS_CORE_CHECKOUT is not set: core parity is optional, "
+                "fixture parity is mandatory and runs without it"
+            )
+        self.assertTrue(
+            (checkout / "verify" / "profiles.py").is_file(),
+            f"HARNESS_CORE_CHECKOUT={checkout} has no verify/profiles.py",
+        )
+        auto = self.auto_detect()
+        with tempfile.TemporaryDirectory() as tmp:
+            # Каждый слой снимается в отдельной копии: core-процесс читает
+            # все пути после завершения цикла, а не в момент снятия снимка.
+            root = Path(tmp) / "stage0"
+            root.mkdir()
+            self.priority_repo(root)
+            paths = [str(root)]
+            for index, layer in enumerate(auto["priority"], start=1):
+                root = Path(tmp) / f"stage{index}"
+                shutil.copytree(paths[-1], root)
+                self.strip_priority_layer(root, layer)
+                paths.append(str(root))
+            core = self.probe_core(checkout, paths)
+        expected = self.vocabulary()
+        expected["detect_mode"] = [*auto["priority"], auto["site_fallback"]]
+        drift = {
+            key: {"fah-verify": expected[key], "fah-core": core.get(key)}
+            for key in expected
+            if core.get(key) != expected[key]
+        }
+        self.assertEqual(drift, {}, f"profile vocabulary drift core vs verify: {drift}")
 
 
 if __name__ == "__main__":
