@@ -619,6 +619,21 @@ class ParseLeasesTest(unittest.TestCase):
         leases = parse_leases([_lease(900, 1), _lease(900, 1)], now_ts=now)
         self.assertEqual([l["lease_id"] for l in leases], [900])
 
+    def test_conflicting_duplicate_lease_rows_fail_closed(self) -> None:
+        # Один и тот же lease id с разными stream/key_env — противоречивый
+        # payload: выбор первой строки мог бы скрыть занятый поток.
+        now = time.time()
+        with self.assertRaises(LeasePayloadError):
+            parse_leases([_lease(901, 1), _lease(901, 4)], now_ts=now)
+        with self.assertRaises(LeasePayloadError):
+            parse_leases(
+                [
+                    _lease(902, 1),
+                    _lease(902, 1, title="stream=1 key_env=SUBQ_API_KEY"),
+                ],
+                now_ts=now,
+            )
+
 
 class SelectReviewStreamTest(unittest.TestCase):
     def test_no_busy_picks_subq_stream4_computed(self) -> None:

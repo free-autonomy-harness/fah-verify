@@ -1282,19 +1282,35 @@ def parse_leases(
     ``LeasePayloadError`` с причиной. Молчаливый пропуск сделал бы поток
     «свободным» и допустил бы второго держателя.
 
+    Дубли одной lease (id повторяется при сдвиге границы страниц
+    пагинации) считаются один раз. Если строки одного id противоречат
+    друг другу по ``stream``/``key_env``, это мусорный payload: явный
+    ``LeasePayloadError``, а не выбор первой строки (иначе занятый поток
+    мог бы потеряться).
+
     Возвращает ``[{"lease_id", "stream", "key_env", "created_at",
     "run_id"}]``.
     """
     leases: list[dict[str, Any]] = []
-    seen_ids: set[int] = set()
+    seen: dict[int, dict[str, Any]] = {}
     for run in check_runs:
         lease = _active_lease(run, now_ts=now_ts, ttl_seconds=ttl_seconds)
-        if lease is None or lease["lease_id"] in seen_ids:
-            # Одна lease может прийти дважды при сдвиге границы страниц
-            # пагинации: id учитывается один раз (иначе ёмкость ключа
-            # удвоилась бы).
+        if lease is None:
             continue
-        seen_ids.add(lease["lease_id"])
+        previous = seen.get(lease["lease_id"])
+        if previous is not None:
+            if (previous["stream"], previous["key_env"]) != (
+                lease["stream"],
+                lease["key_env"],
+            ):
+                raise LeasePayloadError(
+                    f"lease {lease['lease_id']} appears with conflicting "
+                    f"stream/key_env: {previous['stream']}/"
+                    f"{previous['key_env'] or '-'} vs {lease['stream']}/"
+                    f"{lease['key_env'] or '-'}"
+                )
+            continue
+        seen[lease["lease_id"]] = lease
         leases.append(lease)
     return leases
 

@@ -266,6 +266,10 @@ def acquire(
     берётся следующий свободный по свежему списку (или явная capacity-
     ошибка). Остаточная гонка между перечиткой и create разрешается
     тай-брейком по id: два держателя одного потока невозможны.
+
+    Сбой листинга/разбора lease'ов сразу после создания своей lease
+    освобождает её best-effort: поток не простаивает до TTL, а исходная
+    ошибка пробрасывается (release-ошибка её не маскирует).
     """
     last_error: StreamConfigError | None = None
     for attempt in range(1, max(1, attempts) + 1):
@@ -318,9 +322,23 @@ def acquire(
             run_id=run_id,
             run_attempt=run_attempt,
         )
-        leases_after = parse_leases(
-            gh.list_leases(repo), now_ts=float(now()), ttl_seconds=LEASE_TTL_SECONDS
-        )
+        try:
+            leases_after = parse_leases(
+                gh.list_leases(repo), now_ts=float(now()), ttl_seconds=LEASE_TTL_SECONDS
+            )
+        except StreamConfigError:
+            # Листинг после create сломался: best-effort освобождаем свою
+            # lease, иначе поток простаивал бы до TTL. Ошибка release не
+            # маскирует исходную ошибку листинга.
+            try:
+                gh.complete_lease(repo, lease_id)
+            except StreamConfigError as release_exc:
+                print(
+                    f"stream_lease: release of lease {lease_id} failed: "
+                    f"{release_exc}",
+                    file=sys.stderr,
+                )
+            raise
         if resolve_lease_race(
             my_lease_id=lease_id,
             my_stream=selection["stream"],

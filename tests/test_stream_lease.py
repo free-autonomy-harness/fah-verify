@@ -325,6 +325,37 @@ class AcquireTest(unittest.TestCase):
         self.assertEqual(gh.list_calls, 1)
         self.assertEqual(gh.created, [])
 
+    def test_listing_failure_after_create_releases_lease(self) -> None:
+        # Сбой листинга сразу после create не держит поток до TTL: своя
+        # lease освобождается best-effort, исходная ошибка пробрасывается.
+        class FailAfterCreate(FakeLeaseGH):
+            def list_leases(self, repo: str) -> list[dict]:
+                if self.created:
+                    raise review_streams.LeasePayloadError("garbage after create")
+                return super().list_leases(repo)
+
+        gh = FailAfterCreate()
+        with self.assertRaises(review_streams.LeasePayloadError):
+            self._acquire(gh)
+        self.assertEqual(len(gh.created), 1)
+        self.assertEqual(gh.completed, [gh.created[0][0]])
+        self.assertEqual(gh.leases, [])
+
+    def test_release_failure_after_create_does_not_mask_listing_error(self) -> None:
+        # Best-effort release: его ошибка не подменяет исходную ошибку.
+        class FailRelease(FakeLeaseGH):
+            def list_leases(self, repo: str) -> list[dict]:
+                if self.created:
+                    raise review_streams.LeasePayloadError("garbage after create")
+                return super().list_leases(repo)
+
+            def complete_lease(self, repo: str, lease_id: int) -> None:
+                raise review_streams.StreamConfigError("release down")
+
+        gh = FailRelease()
+        with self.assertRaises(review_streams.LeasePayloadError):
+            self._acquire(gh)
+
 
 class LeaseGitHubValidationTest(unittest.TestCase):
     def test_missing_token_fails_closed(self) -> None:
