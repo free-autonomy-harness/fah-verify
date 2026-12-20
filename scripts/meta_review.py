@@ -4240,6 +4240,34 @@ def _write_result(path: str | None, result: dict[str, Any]) -> None:
     )
 
 
+# Поля попыток, которые пишутся только в artifact JSON (--out): stdout шага
+# попадает в лог Actions, видимый всему репозиторию, и диагностика
+# исключений туда не дублируется.
+_ARTIFACT_ONLY_ATTEMPT_FIELDS = ("finish_reason", "error_detail")
+
+
+def _stdout_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Копия результата для stdout без artifact-only полей model_attempts.
+
+    ``finish_reason``/``error_detail`` остаются в artifact JSON, который
+    пишется через ``_write_result``; исходный result не мутируется.
+    """
+    view = dict(result)
+    attempts = view.get("model_attempts")
+    if isinstance(attempts, list):
+        view["model_attempts"] = [
+            {
+                key: value
+                for key, value in entry.items()
+                if key not in _ARTIFACT_ONLY_ATTEMPT_FIELDS
+            }
+            if isinstance(entry, dict)
+            else entry
+            for entry in attempts
+        ]
+    return view
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="owner/<work-repo>")
@@ -4344,7 +4372,7 @@ def main(argv: list[str] | None = None) -> int:
         _write_result(args.out, result)
         _write_output("check_posted", "true")
         _write_output("conclusion", "failure")
-        print(json.dumps(result, ensure_ascii=False))
+        print(json.dumps(_stdout_result(result), ensure_ascii=False))
         return 0
 
     if not args.pr:
@@ -4418,13 +4446,13 @@ def main(argv: list[str] | None = None) -> int:
         _write_output("check_posted", "true" if result["check_posted"] else "false")
         _write_output("conclusion", "failure")
         _write_result(args.out, result)
-        print(json.dumps(result, ensure_ascii=False))
+        print(json.dumps(_stdout_result(result), ensure_ascii=False))
         return 2
 
     _write_output("check_posted", "true" if result.get("check_posted") else "false")
     _write_output("conclusion", str(result.get("conclusion") or "failure"))
     _write_result(args.out, result)
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(_stdout_result(result), ensure_ascii=False))
     # Non-zero при любом вердикте кроме approve: failure check run не должен
     # выглядеть как успешный прогон workflow.
     return 0 if result.get("conclusion") == "success" else 1

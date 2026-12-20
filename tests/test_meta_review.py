@@ -290,6 +290,46 @@ class GitHubCreateCheckRunTest(unittest.TestCase):
         self.assertEqual(posts[0]["payload"]["head_sha"], HEAD_SHA)
 
 
+class GitHubGetPullDiffTest(unittest.TestCase):
+    """e2-пин источника diff'а на уровне самого клиента.
+
+    ``test_diff_source_remains_pull_diff`` ловит смену call site, но FakeGH
+    перекрывает ``get_pull_diff``: если compare-эндпоинт включат ВНУТРИ
+    ``GitHub.get_pull_diff``, тот тест останется зелёным. Здесь проверяется
+    реальный HTTP-запрос клиента: pulls/{n} + Accept diff.
+    """
+
+    def test_get_pull_diff_uses_pulls_endpoint_with_diff_accept(self) -> None:
+        captured: dict[str, object] = {}
+
+        class Response:
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b"diff --git a/x b/x\n"
+
+        def fake_urlopen(req: object, timeout: int = 0) -> Response:
+            captured["url"] = req.full_url  # type: ignore[attr-defined]
+            captured["accept"] = req.get_header("Accept")  # type: ignore[attr-defined]
+            captured["method"] = req.get_method()  # type: ignore[attr-defined]
+            return Response()
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            diff = meta_review.GitHub("token").get_pull_diff(REPO, 7)
+
+        self.assertEqual(diff, "diff --git a/x b/x\n")
+        self.assertEqual(
+            captured["url"],
+            f"https://api.github.com/repos/{REPO}/pulls/7",
+        )
+        self.assertEqual(captured["accept"], "application/vnd.github.diff")
+        self.assertEqual(captured["method"], "GET")
+
+
 class FakeSSEResponse:
     """Минимальный ответ urllib для SSE: readline() из списка строк.
 
@@ -6622,6 +6662,8 @@ class ArtifactDiagnosticsTest(unittest.TestCase):
         summary = gh.check_runs[0]["summary"]
         self.assertNotIn("error_detail", summary)
         self.assertNotIn("модель не выдала финальный ответ", summary)
+        # И значение finish_reason тоже не публикуется, не только имя поля.
+        self.assertNotIn("length", summary)
 
     def test_detail_absent_without_env_gate(self) -> None:
         exc = self._annotated("NVIDIA stream ended before completion")
@@ -6643,6 +6685,31 @@ class ArtifactDiagnosticsTest(unittest.TestCase):
         self.assertIn("[REDACTED]", detail)
         self.assertLessEqual(len(detail), meta_review.ERROR_DETAIL_MAX_CHARS)
         self.assertNotIn("\n", detail)
+
+    def test_detail_redacts_secret_shapes_absent_from_secrets(self) -> None:
+        # Redaction не должен зависеть только от exact-значения secrets:
+        # ключ чужой формы (не equals review_api_key) тоже вырезается
+        # паттернами. Тексты короткие, чтобы обрезка ничего не скрыла.
+        cases = [
+            ("sk-live-ZZZZ9999", "key=sk-live-ZZZZ9999"),
+            ("unrelated-token-abcdef", "auth=Bearer unrelated-token-abcdef"),
+            (
+                "0123456789abcdef0123456789abcdef01234567",
+                "digest=0123456789abcdef0123456789abcdef01234567",
+            ),
+        ]
+        for secret, text in cases:
+            with self.subTest(secret=secret):
+                _gh, result = self._review(
+                    self._annotated("upstream: " + text),
+                    env={"REVIEW_ERROR_DETAIL": "1"},
+                )
+                detail = result["model_attempts"][0]["error_detail"]
+                self.assertNotIn(secret, detail)
+                self.assertIn("[REDACTED]", detail)
+                self.assertLessEqual(
+                    len(detail), meta_review.ERROR_DETAIL_MAX_CHARS
+                )
 
     def test_timeout_attempt_keeps_finish_reason_without_detail(self) -> None:
         exc = TimeoutError("NVIDIA stream deadline exceeded")
@@ -6701,8 +6768,46 @@ class ArtifactDiagnosticsTest(unittest.TestCase):
         gh, result = self._run_review(llm)
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["model_attempts"][0].get("finish_reason"), "stop")
-        # Artifact ≠ публичный check-run.
+        # Artifact ≠ публичный check-run: в summary нет ни поля, ни значения.
         self.assertNotIn("finish_reason", gh.check_runs[0]["summary"])
+        self.assertNotIn("stop", gh.check_runs[0]["summary"])
+
+    def test_stdout_dump_strips_artifact_only_fields(self) -> None:
+        # stdout шага попадает в лог Actions: diagnostic-поля печатаются
+        # только в artifact (--out), лог их не дублирует.
+        attempt = {
+            "model": self.MODEL,
+            "ok": False,
+            "finish_reason": "length",
+            "error_detail": "NVIDIA SSE: invalid event payload",
+        }
+        gh = FakeGH()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = str(Path(tmp) / "result.json")
+            captured = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {"GH_TOKEN": "t"}, clear=False
+            ), mock.patch.object(
+                meta_review, "GitHub", lambda token: gh
+            ), mock.patch.object(
+                meta_review,
+                "review_pull",
+                lambda gh, **kwargs: {
+                    "conclusion": "failure",
+                    "check_posted": True,
+                    "verdict": "unavailable",
+                    "model_attempts": [dict(attempt)],
+                },
+            ), redirect_stdout(captured):
+                rc = meta_review.main(["--repo", REPO, "--pr", "7", "--out", out])
+            self.assertEqual(rc, 1)
+            artifact = json.loads(Path(out).read_text(encoding="utf-8"))
+        # artifact получает поля целиком.
+        self.assertEqual(artifact["model_attempts"], [attempt])
+        stdout_text = captured.getvalue()
+        self.assertNotIn("finish_reason", stdout_text)
+        self.assertNotIn("error_detail", stdout_text)
+        self.assertNotIn(attempt["error_detail"], stdout_text)
 
     def test_transport_break_after_final_chunk_keeps_finish_reason(self) -> None:
         # H1: обрыв транспорта ПОСЛЕ чанка с finish_reason не должен терять
