@@ -11,9 +11,8 @@ SubQ-поток добавлен по предложению владельца 
 - Поток 2: ``thinkingmachines/inkling-2-small``, затем
   ``mistralai/mistral-large-4-1t-a52b``;
 - Поток 3: ``moonshotai/kimi-k3.1-pro``;
-- Поток 4: ``subq/subq-savant-1.4`` (прямой провайдер SubQ,
-  ``SUBQ_API_KEY``; префикс ``subq/`` — маркер маршрутизации в
-  meta_review.call_nvidia на https://api.subq.ai/v1/chat/completions).
+- Поток 4: ``z-ai/glm-5.3-flash`` (NVIDIA, ``NVIDIA_API_KEY_2``;
+  SubQ/Savant убран 2026-12-21 срочной заменой владельца).
 
 Мульти-ключ (канон MULTI_KEY_SUPPORT 2026-12-19): поток несёт ЯВНЫЙ
 ``key_env`` — имя env-переменной со своим ключом. Если ``key_env`` не задан,

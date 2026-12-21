@@ -403,14 +403,14 @@ class ReviewerKeyChainTest(unittest.TestCase):
 
     def test_chain_main_reads_bounded_env_only(self) -> None:
         env = {
-            "SUBQ_API_KEY_6": "subq-six",
+            "NVIDIA_API_KEY_2": "nvidia-two",
             "UNRELATED_SECRET": "must-not-be-read",
         }
         with mock.patch.dict(os.environ, env, clear=True), mock.patch(
             "sys.argv", ["nvidia_key.py", "--chain", "review"]
         ), contextlib.redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(main(), 0)
-        self.assertEqual(stdout.getvalue().strip(), "SUBQ_API_KEY_6")
+        self.assertEqual(stdout.getvalue().strip(), "NVIDIA_API_KEY_2")
         self.assertNotIn("must-not-be-read", stdout.getvalue())
 
     def test_main_reads_chain_order_from_config_file(self) -> None:
@@ -455,7 +455,8 @@ class WorkflowKeyContractTest(unittest.TestCase):
         self.assertIn("queue: service", config)
         self.assertIn("secret: SUBQ_API_KEY", config)
         # Порядок reviewer-цепочки задаёт владелец: только имена, не значения.
-        self.assertIn("key_chain: [subq-6, subq-5, nvidia]", config)
+        self.assertIn("key_chain: [nvidia]", config)
+        self.assertIn("key_env: NVIDIA_API_KEY_2", config)
         self.assertNotIn("NVIDIA_API_KEY_2\"", config)
 
 

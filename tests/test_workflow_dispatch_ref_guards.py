@@ -100,7 +100,7 @@ class WorkflowDispatchRefGuardTest(unittest.TestCase):
                 (
                     "secrets.REVIEWER_APP_ID",
                     "secrets.APP_PRIVATE_KEY",
-                    "secrets.SUBQ_API_KEY",
+                    "secrets.NVIDIA_API_KEY_2",
                 ),
             ),
             (

@@ -359,13 +359,11 @@ jobs:
 
       # Reviewer-ключ: единый selector-формат scripts/nvidia_key.py по
       # декларативному fah.config.yml. Порядок задаёт владелец в
-      # review.key_chain (сейчас subq-6 -> subq-5 -> nvidia), а explicit
-      # REVIEW_API_KEY остаётся первым override'ом. Запись subq = base
-      # (ключ 1), subq-<n> = SUBQ_API_KEY_<n>, nvidia = service-очередь
+      # review.key_chain (сейчас только nvidia), а explicit
+      # REVIEW_API_KEY остаётся первым override'ом. nvidia = service-очередь
       # NVIDIA Q2 (repo-алиас VERIFY_NVIDIA_API_KEY или чётный
-      # NVIDIA_API_KEY_2..16) и всегда последний fallback.
-      # SubQ-семейство перечисляется ТОЛЬКО явными каноническими именами
-      # (base + _2..16, ASCII-цифры): полный дамп secrets-контекста запрещён.
+      # NVIDIA_API_KEY_2..16). SubQ/Savant убран 2026-12-21 (срочная замена).
+      # Полный дамп secrets-контекста запрещён: только явные имена ниже.
       # Q1 NVIDIA (base/нечётные) сюда не передаётся: service-очередь без
       # Q1-fallback. Наружу отдаётся только ИМЯ ключа; значение не печатается
       # и не попадает в env-файл: Review PR достаёт его динамически через
@@ -378,23 +376,6 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.pr }}
           # Явный override ревьюера приоритетнее; тоже отдаётся только именем.
           REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
-          # SubQ family: base = ключ 1, _2..16 = service-очередь.
-          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
-          SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
-          SUBQ_API_KEY_3: ${{ secrets.SUBQ_API_KEY_3 }}
-          SUBQ_API_KEY_4: ${{ secrets.SUBQ_API_KEY_4 }}
-          SUBQ_API_KEY_5: ${{ secrets.SUBQ_API_KEY_5 }}
-          SUBQ_API_KEY_6: ${{ secrets.SUBQ_API_KEY_6 }}
-          SUBQ_API_KEY_7: ${{ secrets.SUBQ_API_KEY_7 }}
-          SUBQ_API_KEY_8: ${{ secrets.SUBQ_API_KEY_8 }}
-          SUBQ_API_KEY_9: ${{ secrets.SUBQ_API_KEY_9 }}
-          SUBQ_API_KEY_10: ${{ secrets.SUBQ_API_KEY_10 }}
-          SUBQ_API_KEY_11: ${{ secrets.SUBQ_API_KEY_11 }}
-          SUBQ_API_KEY_12: ${{ secrets.SUBQ_API_KEY_12 }}
-          SUBQ_API_KEY_13: ${{ secrets.SUBQ_API_KEY_13 }}
-          SUBQ_API_KEY_14: ${{ secrets.SUBQ_API_KEY_14 }}
-          SUBQ_API_KEY_15: ${{ secrets.SUBQ_API_KEY_15 }}
-          SUBQ_API_KEY_16: ${{ secrets.SUBQ_API_KEY_16 }}
           VERIFY_NVIDIA_API_KEY: ${{ secrets.VERIFY_NVIDIA_API_KEY }}
           NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
           NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
@@ -458,27 +439,10 @@ jobs:
           REVIEW_API_KEY: ${{ secrets[steps.review-key.outputs.name] }}
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
           REVIEW_FALLBACK_MODELS: z-ai/glm-5.3-flash
-          # SubQ family для маршрута subq/*: base = ключ 1, _2..16 = очередь.
-          # meta_review выбирает живой ключ семейства и НИКОГДА не отправляет
-          # SubQ-ключ на NVIDIA-endpoint (и наоборот): чужая подстановка
-          # запрещена. Нет SubQ-ключа — попытка SubQ быстро падает, цепочка
-          # уходит в NVIDIA-потоки.
-          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
-          SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
-          SUBQ_API_KEY_3: ${{ secrets.SUBQ_API_KEY_3 }}
-          SUBQ_API_KEY_4: ${{ secrets.SUBQ_API_KEY_4 }}
-          SUBQ_API_KEY_5: ${{ secrets.SUBQ_API_KEY_5 }}
-          SUBQ_API_KEY_6: ${{ secrets.SUBQ_API_KEY_6 }}
-          SUBQ_API_KEY_7: ${{ secrets.SUBQ_API_KEY_7 }}
-          SUBQ_API_KEY_8: ${{ secrets.SUBQ_API_KEY_8 }}
-          SUBQ_API_KEY_9: ${{ secrets.SUBQ_API_KEY_9 }}
-          SUBQ_API_KEY_10: ${{ secrets.SUBQ_API_KEY_10 }}
-          SUBQ_API_KEY_11: ${{ secrets.SUBQ_API_KEY_11 }}
-          SUBQ_API_KEY_12: ${{ secrets.SUBQ_API_KEY_12 }}
-          SUBQ_API_KEY_13: ${{ secrets.SUBQ_API_KEY_13 }}
-          SUBQ_API_KEY_14: ${{ secrets.SUBQ_API_KEY_14 }}
-          SUBQ_API_KEY_15: ${{ secrets.SUBQ_API_KEY_15 }}
-          SUBQ_API_KEY_16: ${{ secrets.SUBQ_API_KEY_16 }}
+          # Поток 4 (glm) ходит своим ключом NVIDIA_API_KEY_2; потоки 1-3 --
+          # выбранным REVIEW_API_KEY выше. SubQ-ключей в job нет (убраны
+          # 2026-12-21): чужая подстановка ключа на чужой endpoint запрещена.
+          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
           REVIEW_MAX_ATTEMPTS: '2'
           REVIEW_BUDGET_SECONDS: '2100'
           REVIEW_LLM_TIMEOUT: '900'

@@ -4773,7 +4773,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
     S2A = "thinkingmachines/inkling-2-small"
     S2B = "mistralai/mistral-large-4-1t-a52b"
     S3 = "moonshotai/kimi-k3.1-pro"
-    S4 = "subq/subq-savant-1.4"
+    S4 = "z-ai/glm-5.3-flash"
     APPROVE = json.dumps({"verdict": "approve", "reasons": ["ок"]})
 
     def _llm(self, answers: dict[str, object]) -> tuple[Any, list[str]]:
@@ -4827,16 +4827,19 @@ class MetaReviewStreamsTest(unittest.TestCase):
         with mock.patch.dict(os.environ, merged, clear=True):
             return meta_review.review_pull(fake_gh, **params)
 
-    def test_subq_401_is_not_fatal_fails_over_to_nvidia(self) -> None:
-        # SubQ 401 — невалиден только SUBQ_API_KEY; NVIDIA-потоки с ним не
-        # связаны и НЕНОВНО fail-closed, как при общем NVIDIA 401.
+    def test_stream4_401_is_fatal_without_failover(self) -> None:
+        # Поток 4 теперь NVIDIA (glm на NVIDIA_API_KEY_2): 401 — невалиден
+        # ключ маршрута, fail-closed немедленно, без failover на потоки 1-3
+        # (как у остальных NVIDIA-потоков). Раньше поток 4 был SubQ, и его
+        # 401 не был фатален.
         llm, calls = self._llm(
             {self.S4: meta_review.NvidiaHTTPError(401, "invalid_api_key"), self.S1A: self.APPROVE}
         )
         result = self._review(llm, stream=4)
-        self.assertEqual(calls, [self.S4, self.S1A])
-        self.assertEqual(result["verdict"], "approve")
-        self.assertEqual(result["stream_chain"], [4, 1, 2, 3])
+        self.assertEqual(calls, [self.S4])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("auth error (HTTP 401)", result["reasons"][0])
 
     def test_stream1_chain_is_minimax_then_glm(self) -> None:
         # Выбор потока 1: цепочка = minimax, затем glm (порядок владельца).
@@ -5188,7 +5191,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
     # Модели потоков 2–4 (1-е уже объявлены выше: S1A/S1B/S2A).
     S2B = "mistralai/mistral-large-4-1t-a52b"
     S3 = "moonshotai/kimi-k3.1-pro"
-    S4 = "subq/subq-savant-1.4"
+    S4 = "z-ai/glm-5.3-flash"
 
     MATRIX: tuple[dict[str, Any], ...] = (
         {

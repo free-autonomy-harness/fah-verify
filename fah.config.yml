@@ -13,16 +13,15 @@ providers:
     # Решение владельца 2026-12-19: 1 задача на NVIDIA-ключ.
     # Единое имя лимита; env-override: HARNESS_KEY_LIMIT_NVIDIA.
     limit: 1
+
   subq:
-    # Прямой провайдер SubQ: ключ 1 = Q4, ключ 2 = Q5.
+    # Спящий провайдер: активных SubQ-маршрутов/ключей нет (убраны
+    # 2026-12-21). Блок оставлен для канона семейства в коде/тестах;
+    # workflow секреты SUBQ_* больше не прокидывает.
     secret: SUBQ_API_KEY
     key_family: SUBQ_API_KEY
-    # SubQ нумеруется с _2: SUBQ_API_KEY = ключ 1, дальше SUBQ_API_KEY_2..16
-    # (MULTI_KEY_SUPPORT); SUBQ_API_KEY_1 не существует и игнорируется.
     key_index_start: 2
     queue: service
-    # 5 задач на SubQ-ключ (пока; лимит декларативный, не константа в коде).
-    # env-override: HARNESS_KEY_LIMIT_SUBQ.
     limit: 5
 
 # Потоки ревью meta-review: число потоков декларативно (в коде нет
@@ -31,14 +30,13 @@ providers:
 # внутри потока, порядок потоков = приоритет между потоками.
 review:
   # Декларативный порядок reviewer-ключа (только ИМЕНА, значения живут в
-  # GitHub secrets): subq = SUBQ_API_KEY (ключ 1), subq-2..16 =
-  # SUBQ_API_KEY_2..16 (канон allowlist'а), nvidia = service-очередь
-  # NVIDIA Q2 (repo-алиас/чётный динамический ключ). Порядок списка =
-  # приоритет владельца: 6 -> 5 -> NVIDIA. nvidia всегда резолвится
-  # последним fallback'ом; explicit REVIEW_API_KEY остаётся первым
-  # override'ом. Отсутствующий ключ пропускается к следующему, пустая
-  # цепочка = fail-closed.
-  key_chain: [subq-6, subq-5, nvidia]
+  # GitHub secrets): nvidia = service-очередь NVIDIA Q2 (repo-алиас
+  # VERIFY_NVIDIA_API_KEY или чётный динамический ключ, в т.ч.
+  # NVIDIA_API_KEY_2). SubQ/Savant убран 2026-12-21 (срочная замена
+  # владельца, баланс SubQ исчерпан): активных SubQ-ключей нет.
+  # explicit REVIEW_API_KEY остаётся первым override'ом. Отсутствующий
+  # ключ пропускается к следующему, пустая цепочка = fail-closed.
+  key_chain: [nvidia]
   streams:
     - stream_id: 1
       models:
@@ -56,5 +54,5 @@ review:
       key_env: REVIEW_API_KEY
     - stream_id: 4
       models:
-        - subq/subq-savant-1.4
-      key_env: SUBQ_API_KEY
+        - z-ai/glm-5.3-flash
+      key_env: NVIDIA_API_KEY_2

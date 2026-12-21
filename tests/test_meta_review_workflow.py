@@ -388,11 +388,10 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(
             env["VERIFY_NVIDIA_API_KEY"], "${{ secrets.VERIFY_NVIDIA_API_KEY }}"
         )
-        # SubQ family: base + канонические _2..16 (ASCII-цифры).
-        self.assertEqual(env["SUBQ_API_KEY"], "${{ secrets.SUBQ_API_KEY }}")
+        # SubQ убран 2026-12-21: ни одного SUBQ-имени в селекторе нет.
+        self.assertNotIn("SUBQ_API_KEY", env)
         for index in range(2, 17):
-            name = f"SUBQ_API_KEY_{index}"
-            self.assertEqual(env[name], "${{ secrets.%s }}" % name)
+            self.assertNotIn(f"SUBQ_API_KEY_{index}", env)
         # Чётные NVIDIA-имена 2..16: _4 становится видимым без правок workflow.
         for index in range(2, 17, 2):
             name = f"NVIDIA_API_KEY_{index}"
@@ -457,8 +456,15 @@ class MetaReviewWorkflowTest(unittest.TestCase):
                 continue
             blob = json.dumps(step)
             self.assertNotIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
-            for index in range(2, 17, 2):
+            # Review-шаг: разрешён только ключ потока 4 (NVIDIA_API_KEY_2).
+            evens = (
+                [i for i in range(2, 17, 2) if i != 2]
+                if step.get("id") == "review"
+                else list(range(2, 17, 2))
+            )
+            for index in evens:
                 self.assertNotIn(f"secrets.NVIDIA_API_KEY_{index}", blob)
+            self.assertNotIn("secrets.SUBQ_API_KEY", blob)
         # Ключи агента/мерджера в ревьюере не используются.
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("AGENT_API_KEY", text)
@@ -703,22 +709,23 @@ class ReviewerKeySelectorScriptTest(unittest.TestCase):
         self.assertNotIn("override-value", proc.stdout + proc.stderr)
         self.assertNotIn("alias-value", proc.stdout + proc.stderr)
 
-    def test_declared_subq_key_wins_over_nvidia_fallback(self) -> None:
+    def test_declared_nvidia_key_wins_and_subq_is_ignored(self) -> None:
+        # Цепочка только nvidia (SubQ убран 2026-12-21): живой SUBQ-секрет
+        # в env селектор больше не выбирает.
         proc, outputs = self._run(
             SUBQ_API_KEY_6="subq-six-value", NVIDIA_API_KEY_2="nvidia-value"
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(outputs, "name=SUBQ_API_KEY_6\n")
+        self.assertEqual(outputs, "name=NVIDIA_API_KEY_2\n")
         self.assertNotIn("subq-six-value", proc.stdout + proc.stderr)
         self.assertNotIn("nvidia-value", proc.stdout + proc.stderr)
 
-    def test_subq_five_wins_when_six_missing(self) -> None:
-        # Порядок владельца: subq-6 -> subq-5 -> nvidia (не ascending).
+    def test_nvidia_key_wins_when_subq_present(self) -> None:
         proc, outputs = self._run(
             SUBQ_API_KEY_5="subq-five-value", NVIDIA_API_KEY_2="nvidia-value"
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(outputs, "name=SUBQ_API_KEY_5\n")
+        self.assertEqual(outputs, "name=NVIDIA_API_KEY_2\n")
         self.assertNotIn("subq-five-value", proc.stdout + proc.stderr)
 
     def test_missing_chain_fails_closed_without_value_leak(self) -> None:

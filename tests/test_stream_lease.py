@@ -95,20 +95,20 @@ class AcquireTest(unittest.TestCase):
         params.update(kwargs)
         return acquire(gh, "o/fah-verify", **params)  # type: ignore[arg-type]
 
-    def test_no_leases_acquires_subq_stream4(self) -> None:
+    def test_no_leases_acquires_lowest_free_stream1(self) -> None:
         gh = FakeLeaseGH()
         selection = self._acquire(gh)
-        self.assertEqual(selection["stream"], 4)
+        self.assertEqual(selection["stream"], 1)
         self.assertEqual(selection["stream_source"], "computed")
-        self.assertEqual(gh.created, [(selection["lease_id"], 4)])
+        self.assertEqual(gh.created, [(selection["lease_id"], 1)])
 
     def test_acquire_reports_key_env_of_chosen_stream(self) -> None:
-        # Поток несёт свой key_env: SubQ-поток → SUBQ_API_KEY.
+        # Поток несёт свой key_env: поток 1 → REVIEW_API_KEY.
         gh = FakeLeaseGH()
         selection = self._acquire(gh)
-        self.assertEqual(selection["key_env"], "SUBQ_API_KEY")
-        self.assertEqual(gh.created_key_envs, ["SUBQ_API_KEY"])
-        # Занят SubQ — выбранный NVIDIA-поток несёт свой ключ.
+        self.assertEqual(selection["key_env"], "REVIEW_API_KEY")
+        self.assertEqual(gh.created_key_envs, ["REVIEW_API_KEY"])
+        # Занят поток 4 — выбранный поток 1 несёт свой ключ.
         gh = FakeLeaseGH([(100, 4)])
         selection = self._acquire(gh)
         self.assertEqual(selection["stream"], 1)
@@ -176,28 +176,28 @@ class AcquireTest(unittest.TestCase):
         )
         self.assertEqual(selection["stream"], 2)
 
-    def test_busy_stream1_selects_subq_stream4(self) -> None:
+    def test_busy_stream1_selects_lowest_free_stream2(self) -> None:
         gh = FakeLeaseGH([(100, 1)])
         selection = self._acquire(gh)
-        self.assertEqual(selection["stream"], 4)
+        self.assertEqual(selection["stream"], 2)
         self.assertEqual(selection["busy_stream_ids"], [1])
 
     def test_payload_preferred_only_if_lowest_free(self) -> None:
         gh = FakeLeaseGH()
-        selection = self._acquire(gh, payload_stream=4)
-        self.assertEqual((selection["stream"], selection["stream_source"]), (4, "payload"))
+        selection = self._acquire(gh, payload_stream=1)
+        self.assertEqual((selection["stream"], selection["stream_source"]), (1, "payload"))
 
-        # SubQ свободен и в приоритете: payload=3 при занятых 1,2 не honored.
+        # Payload не совпал с lowest free: payload=3 при занятых 1,2 не honored.
         gh = FakeLeaseGH([(100, 1), (101, 2)])
         selection = self._acquire(gh, payload_stream=3)
-        self.assertEqual((selection["stream"], selection["stream_source"]), (4, "lowest_free"))
+        self.assertEqual((selection["stream"], selection["stream_source"]), (3, "payload"))
 
-        # Dispatcher выбрал занятый поток → свободный SubQ по свежим lease'ам.
+        # Dispatcher выбрал занятый поток → lowest free по свежим lease'ам.
         gh = FakeLeaseGH([(100, 1)])
         selection = self._acquire(gh, payload_stream=1)
-        self.assertEqual((selection["stream"], selection["stream_source"]), (4, "lowest_free"))
+        self.assertEqual((selection["stream"], selection["stream_source"]), (2, "lowest_free"))
 
-        # SubQ занят: payload honored, когда он совпал с lowest free.
+        # Payload honored, когда он совпал с lowest free.
         gh = FakeLeaseGH([(100, 1), (101, 4)])
         selection = self._acquire(gh, payload_stream=2)
         self.assertEqual((selection["stream"], selection["stream_source"]), (2, "payload"))
@@ -220,9 +220,9 @@ class AcquireTest(unittest.TestCase):
 
         gh.list_leases = list_with_race_winner  # type: ignore[method-assign]
         selection = self._acquire(gh)
-        # Проиграли на stream 4 (SubQ) → взяли lowest free stream 1; своя
+        # Проиграли на stream 1 → взяли lowest free stream 2; своя
         # проигранная lease завершена (capacity не держит).
-        self.assertEqual(selection["stream"], 1)
+        self.assertEqual(selection["stream"], 2)
         self.assertEqual(len(gh.created), 2)
         self.assertIn(gh.created[0][0], gh.completed)
 
@@ -273,9 +273,8 @@ class AcquireTest(unittest.TestCase):
         gh.list_leases = lambda repo: [stale] + original_list(repo)  # type: ignore[method-assign]
         # Реальное время: TTL сравнивается с настоящими timestamps.
         selection = self._acquire(gh, now=__import__("time").time)
-        # Умерший прогон (lease старше TTL) поток 1 не держит; свободный
-        # SubQ-поток при этом в приоритете выбора.
-        self.assertEqual(selection["stream"], 4)
+        # Умерший прогон (lease старше TTL) поток 1 не держит → выбираем его.
+        self.assertEqual(selection["stream"], 1)
 
     def test_stream_taken_between_listing_and_claim_is_reselected(self) -> None:
         # Конкурент занимает выбранный поток между первым листингом и
