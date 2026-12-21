@@ -290,6 +290,74 @@ class GitHubCreateCheckRunTest(unittest.TestCase):
         self.assertEqual(posts[0]["payload"]["head_sha"], HEAD_SHA)
 
 
+class GitHubGetPullFilesPaginationTest(unittest.TestCase):
+    """get_pull_files: пагинация ограничена MAX_PR_FILES (hostile server).
+
+    Сервер, который всегда отдаёт полную страницу (прокси игнорирует
+    ``page``, повторяет страницу, hostile endpoint), не должен крутить
+    бесконечный цикл: ровно cap-страницы + одна проверочная, затем явная
+    ReviewError. Молча «полный» список при этом не возвращается.
+    """
+
+    class _EndlessPagesGH(meta_review.GitHub):
+        def __init__(self) -> None:
+            super().__init__("token")
+            self.paths: list[str] = []
+
+        def get(self, path: str) -> list[dict]:
+            self.paths.append(path)
+            if len(self.paths) > meta_review.MAX_PR_FILES // 100 + 5:
+                # Старый неограниченный цикл повис бы здесь навсегда.
+                raise AssertionError("pagination is unbounded")
+            return [
+                {"filename": f"f{len(self.paths)}_{i}"} for i in range(100)
+            ]
+
+    def test_endless_full_pages_stop_at_cap_with_explicit_error(self) -> None:
+        gh = self._EndlessPagesGH()
+        with self.assertRaises(meta_review.ReviewError) as ctx:
+            gh.get_pull_files(REPO, 7)
+        # 30 полных страниц по 100 (= MAX_PR_FILES) + одна проверочная:
+        # без неё «ровно 3000» неотличимо от «больше 3000».
+        self.assertEqual(len(gh.paths), meta_review.MAX_PR_FILES // 100 + 1)
+        self.assertIn("more than", str(ctx.exception))
+        self.assertIn(str(meta_review.MAX_PR_FILES), str(ctx.exception))
+
+    def test_exactly_cap_files_are_complete(self) -> None:
+        class ExactGH(meta_review.GitHub):
+            def __init__(self) -> None:
+                super().__init__("token")
+                self.page = 0
+
+            def get(self, path: str) -> list[dict]:
+                self.page += 1
+                if self.page > meta_review.MAX_PR_FILES // 100:
+                    return []
+                return [
+                    {"filename": f"p{self.page}_{i}"} for i in range(100)
+                ]
+
+        files = ExactGH().get_pull_files(REPO, 7)
+        self.assertEqual(len(files), meta_review.MAX_PR_FILES)
+
+    def test_partial_page_beyond_cap_is_not_treated_as_complete(self) -> None:
+        class OverGH(meta_review.GitHub):
+            def __init__(self) -> None:
+                super().__init__("token")
+                self.page = 0
+
+            def get(self, path: str) -> list[dict]:
+                self.page += 1
+                if self.page > meta_review.MAX_PR_FILES // 100:
+                    return [{"filename": "extra"}]
+                return [
+                    {"filename": f"p{self.page}_{i}"} for i in range(100)
+                ]
+
+        with self.assertRaises(meta_review.ReviewError):
+            OverGH().get_pull_files(REPO, 7)
+
+
 class GitHubGetPullDiffTest(unittest.TestCase):
     """e2-пин источника diff'а на уровне самого клиента.
 

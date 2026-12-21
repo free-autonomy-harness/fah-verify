@@ -361,19 +361,36 @@ class GitHub:
         return data
 
     def get_pull_files(self, repo: str, number: int) -> list[dict[str, Any]]:
+        """Все изменённые файлы PR (files API, по 100 на страницу).
+
+        Пагинация жёстко ограничена ``MAX_PR_FILES``: 30 полных страниц по
+        100 = cap, плюс одна проверочная страница, доказывающая, что список
+        закончился ровно на cap, а не продолжался. Сервер, который всегда
+        отдаёт полную страницу (прокси игнорирует ``page``, повторяет
+        страницу, hostile endpoint), получает явную ``ReviewError``, а не
+        бесконечный цикл и не молча «полный» список: ревью неполного набора
+        файлов запрещено.
+        """
         out: list[dict[str, Any]] = []
-        page = 1
-        while True:
+        max_pages = MAX_PR_FILES // 100 + 1
+        for page in range(1, max_pages + 1):
             data = self.get(
                 f"/repos/{repo}/pulls/{number}/files?per_page=100&page={page}"
             )
             if not isinstance(data, list):
                 raise ReviewError("GitHub returned a non-list PR files payload")
             out.extend(item for item in data if isinstance(item, dict))
+            if len(out) > MAX_PR_FILES:
+                raise ReviewError(
+                    f"PR files API returned more than {MAX_PR_FILES} files; "
+                    "refusing to review a partial file list"
+                )
             if len(data) < 100:
-                break
-            page += 1
-        return out
+                return out
+        raise ReviewError(
+            f"PR files API pagination did not end within {max_pages} pages "
+            f"(cap {MAX_PR_FILES} files); refusing to review a partial file list"
+        )
 
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:
         data = self.get(f"/repos/{repo}/issues/{number}")
