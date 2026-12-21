@@ -359,6 +359,18 @@ class ParseStreamsTest(unittest.TestCase):
             parse_streams(None, config={"review": {"streams": "garbage"}})
 
 
+    def test_huge_stream_id_fails_closed(self) -> None:
+        # JSON с числом длиннее int()-предела: StreamConfigError, не ValueError.
+        raw = '[{"stream_id": ' + "9" * 4301 + ', "models": ["a/b"]}]'
+        with self.assertRaises(StreamConfigError):
+            parse_streams(raw)
+
+    def test_deep_nesting_fails_closed(self) -> None:
+        # Глубокая вложенность: StreamConfigError, не RecursionError.
+        with self.assertRaises(StreamConfigError):
+            parse_streams("[" * 100_000)
+
+
 class SelectStreamTest(unittest.TestCase):
     def test_lowest_free_stream_wins(self) -> None:
         # Канон UVA-12: lowest-numbered СВОБОДНЫЙ поток — но свободный
@@ -470,6 +482,12 @@ class ParseStreamIdsTest(unittest.TestCase):
             with self.subTest(raw=raw):
                 with self.assertRaises(StreamConfigError):
                     parse_stream_ids(raw)
+
+    def test_huge_stream_number_fails_closed(self) -> None:
+        # int()-предел цифр (Python 3.11+): огромное число — это мусор,
+        # явная StreamConfigError, а не ValueError наружу.
+        with self.assertRaises(StreamConfigError):
+            parse_stream_ids("9" * 4301)
 
 
 class OrderedStreamIdsTest(unittest.TestCase):
@@ -635,7 +653,32 @@ class ParseLeasesTest(unittest.TestCase):
             )
 
 
+    def test_huge_stream_number_fails_closed(self) -> None:
+        # int() в Python 3.11+ ограничен 4300 цифрами: мусорный title с
+        # огромным числом обязан быть LeasePayloadError, а не ValueError.
+        now = time.time()
+        with self.assertRaises(LeasePayloadError):
+            parse_leases(
+                [_lease(800, 1, title="stream=" + "9" * 4301)], now_ts=now
+            )
+        # Огромное число с ведущими нулями — тот же мусор.
+        with self.assertRaises(LeasePayloadError):
+            parse_leases(
+                [_lease(801, 1, title="stream=" + "0" * 4300 + "7")],
+                now_ts=now,
+            )
+
+
 class SelectReviewStreamTest(unittest.TestCase):
+    def test_payload_non_number_fails_closed(self) -> None:
+        # inf/nan/произвольный объект: int() не должен вылетать
+        # OverflowError/ValueError/TypeError трейсбеком.
+        for payload in (float("inf"), float("nan"), object()):
+            with self.subTest(payload=type(payload).__name__):
+                with self.assertRaises(StreamConfigError):
+                    select_review_stream(
+                        payload_stream=payload, busy_stream_ids=[]
+                    )
     def test_no_busy_picks_subq_stream4_computed(self) -> None:
         selection = select_review_stream(payload_stream=None, busy_stream_ids=[])
         self.assertEqual(
@@ -985,6 +1028,12 @@ class MultiKeyTest(unittest.TestCase):
         # Опечатка в имени провайдера не игнорируется молча.
         with self.assertRaises(StreamConfigError):
             provider_limits(config, env={"HARNESS_KEY_LIMIT_NVIDA": "2"})
+
+    def test_limit_env_override_huge_number_fails_closed(self) -> None:
+        # int()-предел цифр в env-override: StreamConfigError, не ValueError.
+        config = load_config()
+        with self.assertRaises(StreamConfigError):
+            provider_limits(config, env={"HARNESS_KEY_LIMIT_SUBQ": "9" * 4301})
 
     def test_provider_with_keys_requires_declarative_limit(self) -> None:
         # Провайдер с ключами без limit — fail-closed (docstring и код

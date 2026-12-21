@@ -471,6 +471,48 @@ class ReleaseTest(unittest.TestCase):
 
 
 class CliAcquireTest(unittest.TestCase):
+    def test_huge_payload_stream_is_clean_error(self) -> None:
+        # parse_stream_ids на огромном числе: exit 2, не ValueError.
+        import contextlib
+        import io
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = stream_lease.main(
+                [
+                    "acquire",
+                    "--repo",
+                    "o/fah-verify",
+                    "--payload-stream",
+                    "9" * 5000,
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("too many digits", stderr.getvalue())
+
+    def test_release_cli_garbage_lease_id_is_clean_error(self) -> None:
+        # int(args.lease_id) не должен вылетать трейсбеком из CLI.
+        import contextlib
+        import io
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            for bad in ("abc", "9" * 5000):
+                with self.subTest(bad=bad[:8]):
+                    self.assertEqual(
+                        stream_lease.main(
+                            [
+                                "release",
+                                "--repo",
+                                "o/fah-verify",
+                                "--lease-id",
+                                bad,
+                            ]
+                        ),
+                        2,
+                    )
+        self.assertIn("must be an integer", stderr.getvalue())
+
     def test_enforce_capacity_honors_review_streams_override(self) -> None:
         # Оба пути (с флагом и без) читают одну конфигурацию потоков:
         # REVIEW_STREAMS-override приоритетнее review.streams из файла.

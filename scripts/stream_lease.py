@@ -429,13 +429,22 @@ def _cmd_release(args: argparse.Namespace) -> int:
     token = os.environ.get("GH_TOKEN", "").strip()
     gh = LeaseGitHub(token)
     try:
-        gh.complete_lease(args.repo, int(args.lease_id))
+        lease_id = int(args.lease_id)
+    except (TypeError, ValueError):
+        # Не число или число длиннее int()-предела: явная ошибка CLI.
+        print(
+            "stream_lease: --lease-id must be an integer",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        gh.complete_lease(args.repo, lease_id)
     except StreamConfigError as exc:
         # Сбой release не фатален: lease стареет по TTL (fail-safe).
         print(f"stream_lease: release failed (lease ages out by TTL): {exc}", file=sys.stderr)
         return 0
-    print(f"released={args.lease_id}")
-    _write_output("released", str(args.lease_id))
+    print(f"released={lease_id}")
+    _write_output("released", str(lease_id))
     return 0
 
 

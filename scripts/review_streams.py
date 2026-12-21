@@ -513,12 +513,20 @@ def provider_limits(
         raw = entry.get("limit")
         override = str(source.get(_provider_limit_env(name)) or "").strip()
         if override:
-            if not re.fullmatch(r"[0-9]+", override) or int(override) < 1:
+            try:
+                # regex сохраняет прежнюю строгость (без "+1"/пробелов), int
+                # ограничен 4300 цифрами в Python 3.11+: мусор → не 500.
+                raw = int(override) if re.fullmatch(r"[0-9]+", override) else 0
+            except ValueError as exc:
+                raise StreamConfigError(
+                    f"env {_provider_limit_env(name)} must be a positive "
+                    "integer"
+                ) from exc
+            if raw < 1:
                 raise StreamConfigError(
                     f"env {_provider_limit_env(name)} must be a positive "
                     "integer"
                 )
-            raw = int(override)
         if raw is None:
             if (
                 entry.get("key_family") is not None
@@ -1045,6 +1053,13 @@ def parse_streams(
         raise StreamConfigError(
             f"invalid {_STREAMS_ENV} {text[:200]!r}: not valid JSON: {exc}"
         ) from exc
+    except (ValueError, RecursionError) as exc:
+        # int()-предел на огромном числе и глубокая вложенность: мусор,
+        # не трейсбек (JSONDecodeError уже пойман выше).
+        raise StreamConfigError(
+            f"invalid {_STREAMS_ENV} {text[:200]!r}: invalid number or "
+            f"nesting: {exc}"
+        ) from exc
     return _streams_from_payload(
         payload, source=_STREAMS_ENV, config=config
     )
@@ -1093,7 +1108,13 @@ def parse_stream_ids(raw: str | None) -> list[int] | None:
                 f"invalid fallback streams {raw!r}: "
                 f"{token!r} is not a stream number"
             )
-        value = int(token)
+        try:
+            value = int(token)
+        except ValueError as exc:
+            # int()-предел цифр (Python 3.11+): мусор, не StreamConfigError.
+            raise StreamConfigError(
+                "invalid fallback streams: stream number has too many digits"
+            ) from exc
         if value < 1:
             raise StreamConfigError(
                 f"invalid fallback streams {raw!r}: stream numbers are >= 1"
@@ -1244,7 +1265,14 @@ def _active_lease(
             f"lease {lease_id} output.title {title!r} is not exactly "
             "'stream=<N>[ key_env=<ENV>]'"
         )
-    sid = int(match.group(1))
+    try:
+        sid = int(match.group(1))
+    except ValueError as exc:
+        # int() в Python 3.11+ ограничен 4300 цифрами: мусорный title с
+        # огромным числом — LeasePayloadError, а не трейсбек листинга.
+        raise LeasePayloadError(
+            f"lease {lease_id} output.title stream number is invalid: {exc}"
+        ) from exc
     if sid < 1:
         return None
     key_env = match.group(2) or ""
@@ -1533,7 +1561,14 @@ def select_review_stream(
                 f"invalid payload stream {payload_stream!r}: expected an integer"
             )
         else:
-            normalized_payload = int(payload_stream)
+            try:
+                normalized_payload = int(payload_stream)
+            except (TypeError, ValueError, OverflowError) as exc:
+                # inf/nan/нечисловой объект: явная конфиг-ошибка, не трейсбек.
+                raise StreamConfigError(
+                    f"invalid payload stream {payload_stream!r}: "
+                    "expected an integer"
+                ) from exc
         stream_by_id(ordered, normalized_payload)  # unknown — StreamConfigError
     if normalized_payload is None:
         source = "computed"
