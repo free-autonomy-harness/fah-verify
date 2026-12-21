@@ -4,13 +4,17 @@
 Атомарно-достаточный захват свободного потока meta-review:
 
 1. список активных lease'ов на закреплённом anchor-коммите fah-verify
-   (см. ``review_streams.LEASE_*``);
+   (см. ``review_streams.STREAM_ANCHOR``): все страницы листинга
+   (``filter=all``, ``per_page``+``page``), мусорный payload lease'а —
+   явный ``LeasePayloadError``, а не тихий «свободный» поток;
 2. выбор lowest free по фактическим занятым id; исчерпание всех потоков —
    явная ``StreamCapacityError`` (fail-closed, канон UVA-12), без
    shared-потоков;
-3. создание своей lease (check run ``meta-review-stream-lease``,
+3. TOCTOU-перечитка lease'ов непосредственно перед claim'ом: поток,
+   занятый между листингом и созданием, не забирается по устаревшему списку;
+4. создание своей lease (check run ``meta-review-stream-lease``,
    status=in_progress, ``output.title`` = ``stream=<N>``);
-4. тай-брейк гонки по id check run: побеждает меньший id; проигравший
+5. тай-брейк гонки по id check run: побеждает меньший id; проигравший
    завершает свою lease и повторяет захват (bounded ``LEASE_MAX_ATTEMPTS``).
 
 CLI:
@@ -42,7 +46,9 @@ from review_streams import (  # noqa: E402
     LEASE_ANCHOR_SHA,
     LEASE_CHECK_NAME,
     LEASE_MAX_ATTEMPTS,
+    LEASE_PER_PAGE,
     LEASE_TTL_SECONDS,
+    LeasePayloadError,
     StreamCapacityError,
     StreamConfigError,
     busy_key_counts,
@@ -55,6 +61,9 @@ from review_streams import (  # noqa: E402
 
 USER_AGENT = "harness-stream-lease/1.0"
 API_TIMEOUT = 30
+# Fail-closed граница пагинации: бесконечный листинг не маскируется
+# частичным списком (потерянная страница = ложный «свободный» поток).
+_LEASE_MAX_PAGES = 100
 
 
 class LeaseGitHub:
@@ -105,20 +114,42 @@ class LeaseGitHub:
         ``filter=all`` обязателен: дефолт check-runs API (``filter=latest``)
         вернул бы только последний check run на каждое имя и спрятал
         одновременные lease'ы других потоков.
+
+        Пагинация обязательна: читаются ВСЕ страницы (``per_page=100``,
+        цикл до неполной страницы), а не только первая. Активная lease на
+        второй странице иначе потерялась бы, и поток выглядел бы свободным.
+        Non-object ответ и non-list ``check_runs`` не маскируются:
+        ``StreamConfigError``/``LeasePayloadError``.
         """
         runs: list[Any] = []
         for status in ("in_progress", "queued"):
-            data = self._request(
-                "GET",
-                f"/repos/{repo}/commits/{LEASE_ANCHOR_SHA}/check-runs"
-                f"?check_name={LEASE_CHECK_NAME}&status={status}"
-                f"&filter=all&per_page=100",
-            )
-            if not isinstance(data, dict):
-                raise StreamConfigError(
-                    f"unexpected check-runs payload for {LEASE_CHECK_NAME}"
+            page = 1
+            while True:
+                if page > _LEASE_MAX_PAGES:
+                    raise StreamConfigError(
+                        f"check-runs pagination did not terminate for "
+                        f"{LEASE_CHECK_NAME} (>{_LEASE_MAX_PAGES} pages)"
+                    )
+                data = self._request(
+                    "GET",
+                    f"/repos/{repo}/commits/{LEASE_ANCHOR_SHA}/check-runs"
+                    f"?check_name={LEASE_CHECK_NAME}&status={status}"
+                    f"&filter=all&per_page={LEASE_PER_PAGE}&page={page}",
                 )
-            runs.extend(item for item in (data.get("check_runs") or []) )
+                if not isinstance(data, dict):
+                    raise StreamConfigError(
+                        f"unexpected check-runs payload for {LEASE_CHECK_NAME}"
+                    )
+                page_runs = data.get("check_runs")
+                if not isinstance(page_runs, list):
+                    raise LeasePayloadError(
+                        f"check-runs payload has non-list check_runs: "
+                        f"{page_runs!r}"
+                    )
+                runs.extend(page_runs)
+                if len(page_runs) < LEASE_PER_PAGE:
+                    break
+                page += 1
         return runs
 
     def create_lease(
@@ -166,6 +197,45 @@ class LeaseGitHub:
         )
 
 
+def _select_from_leases(
+    leases: list[dict[str, Any]],
+    *,
+    payload_stream: int | str | None,
+    streams: Sequence[review_streams.ReviewStream] | None,
+    key_limits: Mapping[str, int] | None,
+    identity: Mapping[str, str] | None,
+) -> dict[str, Any]:
+    """Выбор потока по lease-списку (одна точка для select и TOCTOU-перечитки)."""
+    return select_review_stream(
+        payload_stream=payload_stream,
+        busy_stream_ids=busy_stream_ids(leases),
+        streams=streams,
+        key_limits=key_limits,
+        busy_key_counts=(
+            busy_key_counts(leases, streams, identity=identity)
+            if key_limits is not None
+            else None
+        ),
+        identity=identity,
+    )
+
+
+def _lease_state(
+    leases: list[dict[str, Any]],
+    *,
+    streams: Sequence[review_streams.ReviewStream] | None,
+    key_limits: Mapping[str, int] | None,
+    identity: Mapping[str, str] | None,
+) -> tuple[set[int], dict[str, int] | None]:
+    """Сравнимое состояние занятости: потоки + (при лимитах) счётчики ключей."""
+    return (
+        busy_stream_ids(leases),
+        busy_key_counts(leases, streams, identity=identity)
+        if key_limits is not None
+        else None,
+    )
+
+
 def acquire(
     gh: LeaseGitHub,
     repo: str,
@@ -190,6 +260,16 @@ def acquire(
     подменяется. ``identity`` (см. review_streams.key_identity_map)
     схлопывает alias-имена одного ключа, чтобы лимит не удваивался.
     ``None`` (default) — прежняя lease только по потокам.
+
+    TOCTOU между листингом и claim'ом закрывается перечиткой lease'ов
+    непосредственно перед созданием своей lease: если поток заняли,
+    берётся следующий свободный по свежему списку (или явная capacity-
+    ошибка). Остаточная гонка между перечиткой и create разрешается
+    тай-брейком по id: два держателя одного потока невозможны.
+
+    Сбой листинга/разбора lease'ов сразу после создания своей lease
+    освобождает её best-effort: поток не простаивает до TTL, а исходная
+    ошибка пробрасывается (release-ошибка её не маскирует).
     """
     last_error: StreamConfigError | None = None
     for attempt in range(1, max(1, attempts) + 1):
@@ -197,21 +277,38 @@ def acquire(
             leases = parse_leases(
                 gh.list_leases(repo), now_ts=float(now()), ttl_seconds=LEASE_TTL_SECONDS
             )
-            selection = select_review_stream(
+            selection = _select_from_leases(
+                leases,
                 payload_stream=payload_stream,
-                busy_stream_ids=busy_stream_ids(leases),
                 streams=streams,
                 key_limits=key_limits,
-                busy_key_counts=(
-                    busy_key_counts(leases, streams, identity=identity)
-                    if key_limits is not None
-                    else None
-                ),
                 identity=identity,
             )
+            # TOCTOU: непосредственно перед claim'ом перечитать все lease'ы.
+            # Поток могли занять между первым листингом и create; тогда
+            # выбор пересчитывается по свежему списку, а не по устаревшему.
+            fresh = parse_leases(
+                gh.list_leases(repo), now_ts=float(now()), ttl_seconds=LEASE_TTL_SECONDS
+            )
+            if _lease_state(
+                fresh, streams=streams, key_limits=key_limits, identity=identity
+            ) != _lease_state(
+                leases, streams=streams, key_limits=key_limits, identity=identity
+            ):
+                selection = _select_from_leases(
+                    fresh,
+                    payload_stream=payload_stream,
+                    streams=streams,
+                    key_limits=key_limits,
+                    identity=identity,
+                )
         except StreamCapacityError:
             # Канон UVA-12: все потоки заняты — явная fail-closed ошибка,
             # без shared и без ожидания внутри ревьюера.
+            raise
+        except LeasePayloadError:
+            # Мусорный payload lease'ов не ретраится и не уводит в fallback:
+            # явный отказ с причиной (verdict unavailable на уровне ревью).
             raise
         except StreamConfigError as exc:
             # Ошибка API/конфига на стороне lease-списка: ретраим в границах
@@ -225,9 +322,23 @@ def acquire(
             run_id=run_id,
             run_attempt=run_attempt,
         )
-        leases_after = parse_leases(
-            gh.list_leases(repo), now_ts=float(now()), ttl_seconds=LEASE_TTL_SECONDS
-        )
+        try:
+            leases_after = parse_leases(
+                gh.list_leases(repo), now_ts=float(now()), ttl_seconds=LEASE_TTL_SECONDS
+            )
+        except StreamConfigError:
+            # Листинг после create сломался: best-effort освобождаем свою
+            # lease, иначе поток простаивал бы до TTL. Ошибка release не
+            # маскирует исходную ошибку листинга.
+            try:
+                gh.complete_lease(repo, lease_id)
+            except StreamConfigError as release_exc:
+                print(
+                    f"stream_lease: release of lease {lease_id} failed: "
+                    f"{release_exc}",
+                    file=sys.stderr,
+                )
+            raise
         if resolve_lease_race(
             my_lease_id=lease_id,
             my_stream=selection["stream"],
@@ -318,13 +429,22 @@ def _cmd_release(args: argparse.Namespace) -> int:
     token = os.environ.get("GH_TOKEN", "").strip()
     gh = LeaseGitHub(token)
     try:
-        gh.complete_lease(args.repo, int(args.lease_id))
+        lease_id = int(args.lease_id)
+    except (TypeError, ValueError):
+        # Не число или число длиннее int()-предела: явная ошибка CLI.
+        print(
+            "stream_lease: --lease-id must be an integer",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        gh.complete_lease(args.repo, lease_id)
     except StreamConfigError as exc:
         # Сбой release не фатален: lease стареет по TTL (fail-safe).
         print(f"stream_lease: release failed (lease ages out by TTL): {exc}", file=sys.stderr)
         return 0
-    print(f"released={args.lease_id}")
-    _write_output("released", str(args.lease_id))
+    print(f"released={lease_id}")
+    _write_output("released", str(lease_id))
     return 0
 
 

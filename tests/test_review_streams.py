@@ -20,9 +20,14 @@ sys.path.insert(0, str(SCRIPTS))
 
 import review_streams  # noqa: E402
 from review_streams import (  # noqa: E402
+    LEASE_ANCHOR_SHA,
     LEASE_CHECK_NAME,
+    LEASE_MAX_ATTEMPTS,
+    LEASE_PER_PAGE,
     LEASE_TTL_SECONDS,
+    STREAM_ANCHOR,
     KeyUnavailableError,
+    LeasePayloadError,
     ReviewStream,
     StreamCapacityError,
     StreamConfigError,
@@ -45,6 +50,7 @@ from review_streams import (  # noqa: E402
     resolve_stream_key,
     select_review_stream,
     select_stream,
+    stream_anchor_payload,
     stream_by_id,
     stream_key_env,
     stream_key_limits,
@@ -75,6 +81,81 @@ def _lease(
         "output": {"title": title if title is not None else f"stream={stream}"},
         "external_id": f"run-{lease_id}",
     }
+
+
+class StreamAnchorTest(unittest.TestCase):
+    def test_anchor_values_are_pinned(self) -> None:
+        # Один источник lease-констант: точные значения запинены. Смена
+        # anchor_sha/схемы обязана быть осознанной (drift трёх копий).
+        self.assertEqual(
+            STREAM_ANCHOR,
+            {
+                "anchor_sha": "886c68151da5851f26d4b49812c4dcaddc570253",
+                "lease_check_name": "meta-review-stream-lease",
+                "lease_ttl_seconds": 2700,
+                "lease_per_page": 100,
+                "lease_max_attempts": 3,
+            },
+        )
+        # Производные имена читают anchor, а не свои литералы.
+        self.assertEqual(LEASE_ANCHOR_SHA, STREAM_ANCHOR["anchor_sha"])
+        self.assertEqual(LEASE_CHECK_NAME, STREAM_ANCHOR["lease_check_name"])
+        self.assertEqual(LEASE_TTL_SECONDS, STREAM_ANCHOR["lease_ttl_seconds"])
+        self.assertEqual(LEASE_PER_PAGE, STREAM_ANCHOR["lease_per_page"])
+        self.assertEqual(LEASE_MAX_ATTEMPTS, STREAM_ANCHOR["lease_max_attempts"])
+
+    def test_anchor_sha_has_no_second_literal_in_scripts(self) -> None:
+        # anchor_sha задаёт ТОЛЬКО verify-копия (review_streams.py): в
+        # остальных скриптах репозитория второго литерала быть не должно.
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        holders = [
+            path.name
+            for path in sorted(scripts.glob("*.py"))
+            if path.name != "review_streams.py"
+            and LEASE_ANCHOR_SHA in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(holders, [])
+
+    def test_anchor_payload_pins_config_chain(self) -> None:
+        # Полный снимок для кросс-репо сверки: lease-константы из anchor,
+        # цепочка моделей/потоков — из единственного источника
+        # (fah.config.yml review.streams; второй копии в коде нет).
+        payload = stream_anchor_payload()
+        self.assertEqual(
+            [(entry["stream"], entry["models"]) for entry in payload["streams"]],
+            [
+                (1, ["minimaxai/minimax-m3.1-flash", "z-ai/glm-5.3-flash"]),
+                (
+                    2,
+                    [
+                        "thinkingmachines/inkling-2-small",
+                        "mistralai/mistral-large-4-1t-a52b",
+                    ],
+                ),
+                (3, ["moonshotai/kimi-k3.1-pro"]),
+                (4, ["subq/subq-savant-1.4"]),
+            ],
+        )
+        for key in STREAM_ANCHOR:
+            self.assertEqual(payload[key], STREAM_ANCHOR[key])
+
+    def test_invalid_anchor_fails_closed(self) -> None:
+        good = dict(STREAM_ANCHOR)
+        cases = [
+            None,
+            {},
+            {**good, "anchor_sha": "xyz"},
+            {**good, "anchor_sha": good["anchor_sha"].upper()},
+            {**good, "lease_check_name": ""},
+            {**good, "lease_ttl_seconds": 0},
+            {**good, "lease_per_page": True},
+            {**good, "lease_max_attempts": "3"},
+            {**good, "unknown": 1},
+        ]
+        for bad in cases:
+            with self.assertRaises(StreamConfigError, msg=repr(bad)):
+                review_streams.validate_stream_anchor(bad)
+        review_streams.validate_stream_anchor(good)
 
 
 class DefaultStreamsTest(unittest.TestCase):
@@ -278,6 +359,18 @@ class ParseStreamsTest(unittest.TestCase):
             parse_streams(None, config={"review": {"streams": "garbage"}})
 
 
+    def test_huge_stream_id_fails_closed(self) -> None:
+        # JSON с числом длиннее int()-предела: StreamConfigError, не ValueError.
+        raw = '[{"stream_id": ' + "9" * 4301 + ', "models": ["a/b"]}]'
+        with self.assertRaises(StreamConfigError):
+            parse_streams(raw)
+
+    def test_deep_nesting_fails_closed(self) -> None:
+        # Глубокая вложенность: StreamConfigError, не RecursionError.
+        with self.assertRaises(StreamConfigError):
+            parse_streams("[" * 100_000)
+
+
 class SelectStreamTest(unittest.TestCase):
     def test_lowest_free_stream_wins(self) -> None:
         # Канон UVA-12: lowest-numbered СВОБОДНЫЙ поток — но свободный
@@ -390,6 +483,12 @@ class ParseStreamIdsTest(unittest.TestCase):
                 with self.assertRaises(StreamConfigError):
                     parse_stream_ids(raw)
 
+    def test_huge_stream_number_fails_closed(self) -> None:
+        # int()-предел цифр (Python 3.11+): огромное число — это мусор,
+        # явная StreamConfigError, а не ValueError наружу.
+        with self.assertRaises(StreamConfigError):
+            parse_stream_ids("9" * 4301)
+
 
 class OrderedStreamIdsTest(unittest.TestCase):
     def test_default_fallbacks_are_other_streams_ascending(self) -> None:
@@ -420,13 +519,8 @@ class ParseLeasesTest(unittest.TestCase):
                 _lease(101, 3),
                 # completed lease потока не занимает
                 _lease(102, 2, status="completed"),
-                # чужой check run — не lease
-                _lease(103, 2, name="meta-review"),
                 # просроченная lease умершего прогона — capacity не держит
                 _lease(104, 2, age_seconds=LEASE_TTL_SECONDS + 30),
-                # lease без валидного stream в title — не резервирует
-                _lease(105, 9, title="broken"),
-                {"garbage": True},
             ],
             now_ts=now,
         )
@@ -447,33 +541,144 @@ class ParseLeasesTest(unittest.TestCase):
         self.assertEqual([l["lease_id"] for l in inside], [200])
         self.assertEqual(outside, [])
 
-    def test_garbage_timestamp_or_id_skipped(self) -> None:
+    def test_garbage_timestamp_or_id_fails_closed(self) -> None:
+        # Мусор у АКТИВНОЙ lease не пропускается молча (иначе поток
+        # выглядел бы свободным и его занял бы второй держатель) — явный
+        # LeasePayloadError.
         now = time.time()
         broken = dict(_lease(300, 1))
         broken["created_at"] = "not-a-date"
+        with self.assertRaises(LeasePayloadError):
+            parse_leases([broken], now_ts=now)
         no_id = dict(_lease(0, 2))
-        self.assertEqual(parse_leases([broken, no_id], now_ts=now), [])
+        with self.assertRaises(LeasePayloadError):
+            parse_leases([no_id], now_ts=now)
+        bool_id = dict(_lease(301, 2))
+        bool_id["id"] = True
+        with self.assertRaises(LeasePayloadError):
+            parse_leases([bool_id], now_ts=now)
+
+    def test_foreign_name_or_non_object_fails_closed(self) -> None:
+        now = time.time()
+        with self.assertRaises(LeasePayloadError):
+            parse_leases([_lease(103, 2, name="meta-review")], now_ts=now)
+        # Активный check-run без имени/формы lease — мусор, не «свободный».
+        with self.assertRaises(LeasePayloadError):
+            parse_leases([{"status": "in_progress", "garbage": True}], now_ts=now)
+        with self.assertRaises(LeasePayloadError):
+            parse_leases(["not-an-object"], now_ts=now)
 
     def test_stream_is_read_from_output_title_only(self) -> None:
         # Live-форма API: заголовок живёт в output.title. Top-level title
-        # (старая неверная форма) lease не резервирует, иначе тест
-        # закреплял бы несуществующее поле.
+        # (старая неверная форма) и non-object output не резервируют поток
+        # молча — это мусорный payload, явный отказ.
         now = time.time()
         flat = _lease(400, 1)
         flat["title"] = flat.pop("output")["title"]
-        self.assertEqual(parse_leases([flat], now_ts=now), [])
-        # output не объект (мусор) — тоже не lease.
+        with self.assertRaises(LeasePayloadError):
+            parse_leases([flat], now_ts=now)
         broken = _lease(401, 2)
         broken["output"] = "stream=2"
-        self.assertEqual(parse_leases([broken], now_ts=now), [])
+        with self.assertRaises(LeasePayloadError):
+            parse_leases([broken], now_ts=now)
         # А реальная вложенная форма парсится.
         real = _lease(402, 3)
         self.assertEqual(
             [l["stream"] for l in parse_leases([real], now_ts=now)], [3]
         )
 
+    def test_malformed_title_fails_closed(self) -> None:
+        # Обрезанный/лишний/неверный title не уводит в stream1 и не
+        # считается свободным потоком.
+        now = time.time()
+        for title in (
+            "",
+            "broken",
+            "stream=",
+            "stream=x",
+            "stream=1 trailing",
+            "stream=1 key_env=lowercase",
+            "stream=1 key_env=",
+        ):
+            with self.assertRaises(LeasePayloadError, msg=title):
+                parse_leases([_lease(500, 1, title=title)], now_ts=now)
+
+    def test_zero_or_negative_stream_does_not_hold_capacity(self) -> None:
+        # Мусорный stream=0/отрицательный не учитывается как занятость.
+        now = time.time()
+        self.assertEqual(
+            parse_leases([_lease(600, 0), _lease(601, -2)], now_ts=now), []
+        )
+
+    def test_started_at_accepted_when_created_at_absent(self) -> None:
+        # Live check-runs API может отдавать started_at вместо created_at:
+        # активная lease не должна выглядеть просроченной.
+        now = time.time()
+        run = _lease(700, 2)
+        run["started_at"] = run.pop("created_at")
+        self.assertEqual(
+            [(l["lease_id"], l["stream"]) for l in parse_leases([run], now_ts=now)],
+            [(700, 2)],
+        )
+
+    def test_key_env_parsed_from_title(self) -> None:
+        now = time.time()
+        leases = parse_leases(
+            [_lease(800, 2, title="stream=2 key_env=SUBQ_API_KEY")], now_ts=now
+        )
+        self.assertEqual(leases[0]["key_env"], "SUBQ_API_KEY")
+        # Старые lease'и без key_env валидны: поле остаётся пустым.
+        self.assertEqual(parse_leases([_lease(801, 1)], now_ts=now)[0]["key_env"], "")
+
+    def test_duplicate_lease_rows_count_once(self) -> None:
+        # Пагинация может вернуть одну и ту же lease дважды (сдвиг границы
+        # страниц): id учитывается один раз, иначе ёмкость ключа удвоится.
+        now = time.time()
+        leases = parse_leases([_lease(900, 1), _lease(900, 1)], now_ts=now)
+        self.assertEqual([l["lease_id"] for l in leases], [900])
+
+    def test_conflicting_duplicate_lease_rows_fail_closed(self) -> None:
+        # Один и тот же lease id с разными stream/key_env — противоречивый
+        # payload: выбор первой строки мог бы скрыть занятый поток.
+        now = time.time()
+        with self.assertRaises(LeasePayloadError):
+            parse_leases([_lease(901, 1), _lease(901, 4)], now_ts=now)
+        with self.assertRaises(LeasePayloadError):
+            parse_leases(
+                [
+                    _lease(902, 1),
+                    _lease(902, 1, title="stream=1 key_env=SUBQ_API_KEY"),
+                ],
+                now_ts=now,
+            )
+
+
+    def test_huge_stream_number_fails_closed(self) -> None:
+        # int() в Python 3.11+ ограничен 4300 цифрами: мусорный title с
+        # огромным числом обязан быть LeasePayloadError, а не ValueError.
+        now = time.time()
+        with self.assertRaises(LeasePayloadError):
+            parse_leases(
+                [_lease(800, 1, title="stream=" + "9" * 4301)], now_ts=now
+            )
+        # Огромное число с ведущими нулями — тот же мусор.
+        with self.assertRaises(LeasePayloadError):
+            parse_leases(
+                [_lease(801, 1, title="stream=" + "0" * 4300 + "7")],
+                now_ts=now,
+            )
+
 
 class SelectReviewStreamTest(unittest.TestCase):
+    def test_payload_non_number_fails_closed(self) -> None:
+        # inf/nan/произвольный объект: int() не должен вылетать
+        # OverflowError/ValueError/TypeError трейсбеком.
+        for payload in (float("inf"), float("nan"), object()):
+            with self.subTest(payload=type(payload).__name__):
+                with self.assertRaises(StreamConfigError):
+                    select_review_stream(
+                        payload_stream=payload, busy_stream_ids=[]
+                    )
     def test_no_busy_picks_subq_stream4_computed(self) -> None:
         selection = select_review_stream(payload_stream=None, busy_stream_ids=[])
         self.assertEqual(
@@ -823,6 +1028,12 @@ class MultiKeyTest(unittest.TestCase):
         # Опечатка в имени провайдера не игнорируется молча.
         with self.assertRaises(StreamConfigError):
             provider_limits(config, env={"HARNESS_KEY_LIMIT_NVIDA": "2"})
+
+    def test_limit_env_override_huge_number_fails_closed(self) -> None:
+        # int()-предел цифр в env-override: StreamConfigError, не ValueError.
+        config = load_config()
+        with self.assertRaises(StreamConfigError):
+            provider_limits(config, env={"HARNESS_KEY_LIMIT_SUBQ": "9" * 4301})
 
     def test_provider_with_keys_requires_declarative_limit(self) -> None:
         # Провайдер с ключами без limit — fail-closed (docstring и код
