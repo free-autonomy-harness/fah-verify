@@ -5471,6 +5471,22 @@ class DecodeBlobTextTest(unittest.TestCase):
         with self.assertRaises(meta_review.ReviewError):
             meta_review._decode_blob_text("docs/x.md", "!!!not-base64!!!")
 
+    def test_garbage_base64_is_rejected_not_ignored(self) -> None:
+        # b64decode без validate=True молча выбрасывает мусорные символы:
+        # "aG!!VsbG8gd29ybGQ=" декодировался бы в "hello world" (тихая
+        # порча контента). Строгий decode обязан упасть.
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review._decode_blob_text("docs/x.md", "aG!!VsbG8gd29ybGQ=")
+
+    def test_multiline_base64_decodes(self) -> None:
+        # GitHub contents API вставляет переводы строк в content; строгий
+        # decode не должен из-за этого падать.
+        raw = base64.b64encode("строка\n".encode()).decode()
+        wrapped = "\n".join(raw[i: i + 8] for i in range(0, len(raw), 8))
+        self.assertEqual(
+            meta_review._decode_blob_text("docs/x.md", wrapped), "строка\n"
+        )
+
     def test_invalid_utf8_fails_closed_with_filename(self) -> None:
         # errors='replace' маскировал разные невалидные байты одним U+FFFD:
         # base/head выглядели одинаково → пустой difflib → complete=True.
@@ -5533,6 +5549,21 @@ class GitHubBlobFetchTest(unittest.TestCase):
         self.assertEqual(text, "")
         self.assertEqual(len(urls), 1)
         self.assertIn("/contents/docs/empty.md", urls[0])
+
+    def test_oversized_inline_content_without_size_fails_closed(self) -> None:
+        # size отсутствует: гард по фактической длине и в contents-пути.
+        raw = b"x" * (meta_review.BLOB_FETCH_MAX_BYTES + 1)
+        payload = {
+            "encoding": "base64",
+            "content": base64.b64encode(raw).decode(),
+        }
+        with mock.patch("urllib.request.urlopen", self._urlopen(payload)):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.GitHub("token").get_blob_text(
+                    REPO, "docs/big.md", BASE_SHA
+                )
+        self.assertIn("docs/big.md", str(ctx.exception))
+        self.assertIn("too large", str(ctx.exception))
 
     def test_absent_content_without_sha_still_fails_closed(self) -> None:
         payload = {"size": 10, "encoding": "none"}
@@ -5780,6 +5811,22 @@ class SynthesizeMissingPatchSectionsTest(unittest.TestCase):
         self.assertEqual(result.incomplete, ())
         self.assertIn("-alpha", result.text)
         self.assertIn("-beta", result.text)
+
+    def test_empty_base_ref_fails_closed_with_filename(self) -> None:
+        # Пустой ref: contents API с ?ref= молча отдал бы дефолтную ветку,
+        # и base-сторона оказалась бы не той версией файла.
+        gh = FakeGH(blob_texts={"docs/gone.md": "alpha\n"})
+        with self.assertRaises(meta_review.ReviewError) as ctx:
+            meta_review.synthesize_missing_patch_sections(
+                gh,
+                repo=KERNEL_REPO,
+                base_ref="",
+                head_ref=HEAD_SHA,
+                files_raw=[{"filename": "docs/gone.md", "status": "removed"}],
+            )
+        self.assertIn("docs/gone.md", str(ctx.exception))
+        self.assertIn("base ref is empty", str(ctx.exception))
+        self.assertEqual(gh.blob_calls, [])
 
     def test_modified_with_head_is_fully_covered(self) -> None:
         gh = FakeGH(
