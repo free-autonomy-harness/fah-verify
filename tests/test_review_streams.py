@@ -133,7 +133,7 @@ class StreamAnchorTest(unittest.TestCase):
                     ],
                 ),
                 (3, ["moonshotai/kimi-k3.1-pro"]),
-                (4, ["subq/subq-savant-1.4"]),
+                (4, ["z-ai/glm-5.3-flash"]),
             ],
         )
         for key in STREAM_ANCHOR:
@@ -160,9 +160,9 @@ class StreamAnchorTest(unittest.TestCase):
 
 class DefaultStreamsTest(unittest.TestCase):
     def test_owner_stream_scheme_exact_models_and_order(self) -> None:
-        # Схема владельца: потоки 1–3 — NVIDIA-модели через NVIDIA-ключ;
-        # поток 4 — SubQ (прямой провайдер, отдельный ключ). Список
-        # декларативен (fah.config.yml), в коде константы 4 нет.
+        # Схема владельца: потоки 1–3 — NVIDIA-модели через REVIEW_API_KEY;
+        # поток 4 — glm через NVIDIA_API_KEY_2 (SubQ/Savant убран 2026-12-21).
+        # Список декларативен (fah.config.yml), в коде константы 4 нет.
         self.assertEqual(
             default_streams(),
             (
@@ -189,8 +189,8 @@ class DefaultStreamsTest(unittest.TestCase):
                 ),
                 ReviewStream(
                     stream_id=4,
-                    models=("subq/subq-savant-1.4",),
-                    key_env="SUBQ_API_KEY",
+                    models=("z-ai/glm-5.3-flash",),
+                    key_env="NVIDIA_API_KEY_2",
                 ),
             ),
         )
@@ -373,12 +373,11 @@ class ParseStreamsTest(unittest.TestCase):
 
 class SelectStreamTest(unittest.TestCase):
     def test_lowest_free_stream_wins(self) -> None:
-        # Канон UVA-12: lowest-numbered СВОБОДНЫЙ поток — но свободный
-        # SubQ-поток (4) предпочтительнее (безлимитный провайдер).
-        self.assertEqual(select_stream(set()), 4)
-        self.assertEqual(select_stream({1}), 4)
-        self.assertEqual(select_stream({1, 3}), 4)
-        # SubQ занят — прежнее lowest-free правило по NVIDIA-потокам.
+        # Канон UVA-12: lowest-numbered СВОБОДНЫЙ поток. SubQ-потока больше
+        # нет (убран 2026-12-21): предпочтения провайдера нет.
+        self.assertEqual(select_stream(set()), 1)
+        self.assertEqual(select_stream({1}), 2)
+        self.assertEqual(select_stream({1, 3}), 2)
         self.assertEqual(select_stream({4}), 1)
         self.assertEqual(select_stream({4, 1}), 2)
         self.assertEqual(select_stream({4, 1, 2}), 3)
@@ -399,8 +398,8 @@ class SelectStreamTest(unittest.TestCase):
             select_stream(["1"])
 
     def test_key_capacity_skips_full_key_without_substitution(self) -> None:
-        limits = {"REVIEW_API_KEY": 1, "SUBQ_API_KEY": 5}
-        # NVIDIA-ключ занят одной lease, SubQ свободен → выбран SubQ.
+        limits = {"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1}
+        # REVIEW-ключ занят одной lease, ключ потока 4 свободен → поток 4.
         self.assertEqual(
             select_stream(
                 {1}, key_limits=limits, busy_key_counts={"REVIEW_API_KEY": 1}
@@ -413,10 +412,10 @@ class SelectStreamTest(unittest.TestCase):
             select_stream(
                 {1, 4},
                 key_limits=limits,
-                busy_key_counts={"REVIEW_API_KEY": 1, "SUBQ_API_KEY": 5},
+                busy_key_counts={"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1},
             )
         self.assertIn("REVIEW_API_KEY 1/1", str(ctx.exception))
-        self.assertIn("SUBQ_API_KEY 5/5", str(ctx.exception))
+        self.assertIn("NVIDIA_API_KEY_2 1/1", str(ctx.exception))
 
     def test_key_without_declared_limit_fails_closed(self) -> None:
         with self.assertRaises(StreamConfigError):
@@ -679,41 +678,40 @@ class SelectReviewStreamTest(unittest.TestCase):
                     select_review_stream(
                         payload_stream=payload, busy_stream_ids=[]
                     )
-    def test_no_busy_picks_subq_stream4_computed(self) -> None:
+    def test_no_busy_picks_lowest_free_stream(self) -> None:
         selection = select_review_stream(payload_stream=None, busy_stream_ids=[])
         self.assertEqual(
             selection,
             {
-                "stream": 4,
+                "stream": 1,
                 "stream_source": "computed",
-                "key_env": "SUBQ_API_KEY",
+                "key_env": "REVIEW_API_KEY",
                 "busy_stream_ids": [],
-                "fallback_streams": "1,2,3",
+                "fallback_streams": "2,3,4",
             },
         )
 
     def test_lowest_free_by_actual_busy_ids(self) -> None:
-        # Фактически заняты 1 и 3 (по lease'ам) → свободный SubQ = 4.
+        # Фактически заняты 1 и 3 (по lease'ам) → lowest free = 2.
         selection = select_review_stream(payload_stream=None, busy_stream_ids={1, 3})
-        self.assertEqual(selection["stream"], 4)
+        self.assertEqual(selection["stream"], 2)
         self.assertEqual(selection["busy_stream_ids"], [1, 3])
-        # SubQ тоже занят → lowest free среди NVIDIA-потоков = 2.
         selection = select_review_stream(
             payload_stream=None, busy_stream_ids={1, 3, 4}
         )
         self.assertEqual(selection["stream"], 2)
 
     def test_payload_honored_only_when_it_is_lowest_free(self) -> None:
-        selection = select_review_stream(payload_stream=4, busy_stream_ids={1})
-        self.assertEqual(selection["stream"], 4)
+        selection = select_review_stream(payload_stream=2, busy_stream_ids={1})
+        self.assertEqual(selection["stream"], 2)
         self.assertEqual(selection["stream_source"], "payload")
 
-        # Dispatcher выбрал занятый поток → ревьюер берёт свободный SubQ.
+        # Dispatcher выбрал занятый поток → ревьюер берёт lowest free.
         selection = select_review_stream(payload_stream=1, busy_stream_ids={1})
-        self.assertEqual(selection["stream"], 4)
+        self.assertEqual(selection["stream"], 2)
         self.assertEqual(selection["stream_source"], "lowest_free")
 
-        # SubQ занят, dispatcher выбрал свободный, но не минимальный → lowest.
+        # Dispatcher выбрал свободный, но не минимальный → lowest.
         selection = select_review_stream(payload_stream=3, busy_stream_ids={1, 4})
         self.assertEqual(selection["stream"], 2)
         self.assertEqual(selection["stream_source"], "lowest_free")
@@ -1049,7 +1047,7 @@ class MultiKeyTest(unittest.TestCase):
     def test_stream_key_limits_declarative(self) -> None:
         self.assertEqual(
             stream_key_limits(default_streams(), load_config(), env={}),
-            {"REVIEW_API_KEY": 1, "SUBQ_API_KEY": 5},
+            {"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1},
         )
 
     def test_validate_streams_rejects_non_canonical_key_index(self) -> None:
@@ -1172,7 +1170,7 @@ class MultiKeyTest(unittest.TestCase):
         streams = default_streams()
         self.assertEqual(
             key_failover_chain(streams, [1, 2, 3, 4]),
-            ["REVIEW_API_KEY", "SUBQ_API_KEY"],
+            ["REVIEW_API_KEY", "NVIDIA_API_KEY_2"],
         )
         with self.assertRaises(StreamConfigError):
             key_failover_chain(streams, [1, 99])
