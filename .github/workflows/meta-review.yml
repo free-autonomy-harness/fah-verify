@@ -110,13 +110,13 @@ jobs:
       (github.event_name != 'workflow_dispatch' ||
        github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    # 40 мин = 2400s: бюджет цепочки 2100s + резерв публикации 60s + pre/post
-    # шаги ~150s ≈ 2280s, запас ~120s. LLM_TIMEOUT=900s: две полные попытки
-    # (2×900=1800 ≤ 2100-60=2040) и ещё 240s на третью модель/повтор или
-    # публикацию. 2400s + 300s = 2700s = LEASE_TTL_SECONDS (review_streams.py):
-    # job не переживает свой lease даже в худшем случае. При исчерпании
-    # бюджета job должен успеть опубликовать failure check run (fail-closed)
-    # и release lease.
+    # 40 мин = 2400s: бюджет цепочки 1800s + резерв публикации 60s +
+    # FreeLLMAPI-роутер (Start ≤300s + Stop ≤60s) + pre/post шаги ~180s
+    # ≈ 2400s. LLM_TIMEOUT=600s: две полные попытки (2×600=1200 ≤
+    # 1800-60=1740) и ещё 540s на другие модели/повторы. 2400s + 300s =
+    # 2700s = LEASE_TTL_SECONDS (review_streams.py): job не переживает
+    # свой lease даже в худшем случае. При исчерпании бюджета job должен
+    # успеть опубликовать failure check run (fail-closed) и release lease.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -465,7 +465,7 @@ jobs:
         # vars/secrets, поток 5 пропускается или уходит в failover; ресурсы
         # чистит Stop ниже.
         continue-on-error: true
-        timeout-minutes: 15
+        timeout-minutes: 5
         env:
           ANYAPI_API_KEY_1: ${{ secrets.ANYAPI_API_KEY_1 }}
           KIWI_API_KEY_1: ${{ secrets.KIWI_API_KEY_1 }}
@@ -566,52 +566,8 @@ jobs:
           } > "$ENV_FILE"
           chmod 600 "$ENV_FILE"
           redact() {
-            # N4: единый пайплайн Start/Stop. В stderr и артефакт не должны
-            # уходить секреты роутера: значения *_API_KEY(_N), ENCRYPTION_KEY и
-            # admin-пароль (env или файлы роутера), длинные первыми.
-            python3 -c '
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-
-
-          def read(path):
-              try:
-                  with open(path, encoding="utf-8", errors="replace") as fh:
-                      return fh.read()
-              except OSError:
-                  # $DIR принадлежит uid 1000 и закрыт 700: читаем через sudo.
-                  proc = subprocess.run(["sudo", "-n", "cat", path], capture_output=True, text=True)
-                  return proc.stdout if proc.returncode == 0 else ""
-
-
-          values = set()
-          for name, value in os.environ.items():
-              if not value:
-                  continue
-              if re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name) or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD", "FREELLMAPI_KEY", "UNIFIED_KEY"):
-                  values.add(value)
-          base, env_file = sys.argv[1], sys.argv[2]
-          try:
-              config = json.loads(read(os.path.join(base, "config.json")) or "{}")
-          except ValueError:
-              config = {}
-          admin = (config.get("admin") or {}).get("password")
-          if admin:
-              values.add(str(admin))
-          for item in config.get("keys") or []:
-              if isinstance(item, dict) and item.get("key"):
-                  values.add(str(item["key"]))
-          for line in read(env_file).splitlines():
-              if line.startswith("ENCRYPTION_KEY="):
-                  values.add(line.split("=", 1)[1])
-          data = sys.stdin.buffer.read()
-          for secret in sorted(values, key=len, reverse=True):
-              data = data.replace(secret.encode(), b"[REDACTED]")
-          sys.stdout.buffer.write(data)
-          ' "$DIR" "$ENV_FILE"
+            # N4: единый источник редакции -- scripts/freellmapi_redact.py.
+            python3 scripts/freellmapi_redact.py "$DIR" "$ENV_FILE"
           }
           IMAGE="ghcr.io/tashfeenahmed/freellmapi:v0.16.72@sha256:98bfe870c08b266a4494206738f872ea2662b3efd5331a42c8ebf56835e27c1c"
           docker pull "$IMAGE"
@@ -702,8 +658,8 @@ jobs:
           NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
           NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
           REVIEW_MAX_ATTEMPTS: '2'
-          REVIEW_BUDGET_SECONDS: '2100'
-          REVIEW_LLM_TIMEOUT: '900'
+          REVIEW_BUDGET_SECONDS: '1800'
+          REVIEW_LLM_TIMEOUT: '600'
           REVIEW_PUBLISH_RESERVE_SECONDS: '60'
           # e3 (VERIFY17_TIMEOUT_ANALYSIS): текст исключения для kind=error
           # и parse_error пишется в artifact JSON (model_attempts), не в
@@ -755,7 +711,7 @@ jobs:
         # always(): убрать контейнер/volume/секреты после успеха и после
         # падения Start; пропускаем только если Start не шёл.
         if: always() && steps.router.outcome != 'skipped'
-        timeout-minutes: 5
+        timeout-minutes: 1
         env:
           UNIFIED_KEY: ${{ steps.router.outputs.unified_key }}
         run: |
@@ -767,52 +723,8 @@ jobs:
           DIR="$RUNNER_TEMP/freellmapi"
           ENV_FILE="$RUNNER_TEMP/freellmapi.env"
           redact() {
-            # N4: единый пайплайн Start/Stop. В stderr и артефакт не должны
-            # уходить секреты роутера: значения *_API_KEY(_N), ENCRYPTION_KEY и
-            # admin-пароль (env или файлы роутера), длинные первыми.
-            python3 -c '
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-
-
-          def read(path):
-              try:
-                  with open(path, encoding="utf-8", errors="replace") as fh:
-                      return fh.read()
-              except OSError:
-                  # $DIR принадлежит uid 1000 и закрыт 700: читаем через sudo.
-                  proc = subprocess.run(["sudo", "-n", "cat", path], capture_output=True, text=True)
-                  return proc.stdout if proc.returncode == 0 else ""
-
-
-          values = set()
-          for name, value in os.environ.items():
-              if not value:
-                  continue
-              if re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name) or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD", "FREELLMAPI_KEY", "UNIFIED_KEY"):
-                  values.add(value)
-          base, env_file = sys.argv[1], sys.argv[2]
-          try:
-              config = json.loads(read(os.path.join(base, "config.json")) or "{}")
-          except ValueError:
-              config = {}
-          admin = (config.get("admin") or {}).get("password")
-          if admin:
-              values.add(str(admin))
-          for item in config.get("keys") or []:
-              if isinstance(item, dict) and item.get("key"):
-                  values.add(str(item["key"]))
-          for line in read(env_file).splitlines():
-              if line.startswith("ENCRYPTION_KEY="):
-                  values.add(line.split("=", 1)[1])
-          data = sys.stdin.buffer.read()
-          for secret in sorted(values, key=len, reverse=True):
-              data = data.replace(secret.encode(), b"[REDACTED]")
-          sys.stdout.buffer.write(data)
-          ' "$DIR" "$ENV_FILE"
+            # N4: единый источник редакции -- scripts/freellmapi_redact.py.
+            python3 scripts/freellmapi_redact.py "$DIR" "$ENV_FILE"
           }
           mkdir -p out
           # N4: артефакт пишется только через redaction-пайплайн.
@@ -887,6 +799,18 @@ jobs:
           # Утечка в артефакт — security-инцидент: шаг красный, но ресурсы и
           # секреты уже убраны, а Upload (always) увезёт уже чистый файл.
           exit "$scan_status"
+
+      # Лог роутера аплоадится ТОЛЬКО после Stop-редакции (redact + scan):
+      # сырой лог сюда не попадает. Роутер не стартовал или лога нет --
+      # шаг тихо пропускается (if-no-files-found: ignore).
+      - name: Upload FreeLLMAPI router log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: freellmapi-router-log
+          path: out/freellmapi.log
+          if-no-files-found: ignore
+
       # Страховка: если скрипт не успел опубликовать check run (не стартовал,
       # упал на import/интерпретаторе) — публикуем failure сами. Без ключа
       # approve невозможен в любом случае.

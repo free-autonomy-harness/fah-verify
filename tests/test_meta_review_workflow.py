@@ -541,6 +541,80 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn("::add-mask::", start_run)
         self.assertIn("REDACTED", stop["run"])
 
+    def test_freellmapi_endpoint_resolution_loopback_vs_external(self) -> None:
+        # Исполняем реальный сниппет: инвертированный тернарник поймается.
+        resolve = _step(_workflow(), "Resolve FreeLLMAPI endpoint")
+        cases = [
+            ("", "local"),
+            ("http://localhost:3001/v1", "local"),
+            ("http://127.0.0.1:3001/v1", "local"),
+            ("http://[::1]:3001/v1", "local"),
+            ("https://router.example/v1", "external"),
+        ]
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output = Path(tmp) / "output"
+                    output.touch()
+                    env = {
+                        **os.environ,
+                        "BASE_URL": base_url,
+                        "GITHUB_OUTPUT": str(output),
+                    }
+                    proc = subprocess.run(
+                        ["bash", "-c", resolve["run"]],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn(
+                        f"mode={expected}", output.read_text(encoding="utf-8")
+                    )
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.touch()
+            proc = subprocess.run(
+                ["bash", "-c", resolve["run"]],
+                env={
+                    **os.environ,
+                    "BASE_URL": "ftp://router.example/v1",
+                    "GITHUB_OUTPUT": str(output),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+
+    def test_freellmapi_router_log_upload_is_edited_and_optional(self) -> None:
+        doc = _workflow()
+        names = [step.get("name") for step in _steps(doc)]
+        upload = _step(doc, "Upload FreeLLMAPI router log")
+        self.assertIn("always()", upload["if"])
+        self.assertEqual(upload["with"]["path"], "out/freellmapi.log")
+        self.assertEqual(upload["with"]["if-no-files-found"], "ignore")
+        # Тот же закреплённый upload-artifact, что у остальных артефактов.
+        self.assertEqual(
+            upload["uses"], _step(doc, "Upload meta-review report")["uses"]
+        )
+        # Аплоадится только лог после Stop-редакции.
+        self.assertLess(
+            names.index("Stop FreeLLMAPI router"),
+            names.index("Upload FreeLLMAPI router log"),
+        )
+
+    def test_freellmapi_redact_logic_has_one_source(self) -> None:
+        doc = _workflow()
+        for name in ("Start FreeLLMAPI router", "Stop FreeLLMAPI router"):
+            self.assertIn(
+                'scripts/freellmapi_redact.py "$DIR" "$ENV_FILE"',
+                _step(doc, name)["run"],
+            )
+        # Тяжёлая логика редакции не дублируется в workflow.
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("for secret in sorted(values", text)
+        self.assertTrue((ROOT / "scripts" / "freellmapi_redact.py").is_file())
+
     def test_default_repo_uses_fah_work_after_rename(self) -> None:
         doc = _workflow()
         triggers = doc.get("on", doc.get(True))
@@ -695,8 +769,8 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             env["REVIEW_FALLBACK_MODELS"], "thinkingmachines/inkling-2-small"
         )
         self.assertEqual(env["REVIEW_MAX_ATTEMPTS"], "2")
-        self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "2100")
-        self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "900")
+        self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "1800")
+        self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "600")
         self.assertEqual(env["REVIEW_PUBLISH_RESERVE_SECONDS"], "60")
         # FreeLLMAPI-резерв: outputs роутера с fallback на vars/secrets;
         # только имена/выражения, пусто -> graceful skip потока.
@@ -714,10 +788,9 @@ class MetaReviewWorkflowTest(unittest.TestCase):
 
         Арифметика бюджета (``_run_attempt_chain``): timeout попытки =
         min(llm_timeout, remaining - reserve), reserve = 60s, цепочка
-        останавливается при remaining < 60s. ``LEASE_TTL_SECONDS = 2700``
-        объявлен в ``scripts/review_streams.py`` (PR #20); здесь TTL
-        зафиксирован контрактом, потому что workflow-тесты не импортируют
-        review-скрипты.
+        останавливается при remaining < 60s. ``LEASE_TTL_SECONDS`` читается
+        из ``scripts/review_streams.py`` (без импорта review-скриптов), чтобы
+        контракт TTL не дрейфовал от кода.
         """
         doc = _workflow()
         job_timeout = int(doc["jobs"]["review"]["timeout-minutes"]) * 60
@@ -725,10 +798,20 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         budget = int(env["REVIEW_BUDGET_SECONDS"])
         llm_timeout = int(env["REVIEW_LLM_TIMEOUT"])
         reserve = int(env["REVIEW_PUBLISH_RESERVE_SECONDS"])
-        lease_ttl = 2700
+        lease_ttl = int(
+            re.search(
+                r'"lease_ttl_seconds":\s*(\d+)',
+                (ROOT / "scripts" / "review_streams.py").read_text(encoding="utf-8"),
+            ).group(1)
+        )
+        router = (
+            int(_step(doc, "Start FreeLLMAPI router")["timeout-minutes"])
+            + int(_step(doc, "Stop FreeLLMAPI router")["timeout-minutes"])
+        ) * 60
 
-        # Резерв публикации и минимум на одну попытку помещаются в бюджет.
-        self.assertLessEqual(budget + reserve, job_timeout)
+        # Роутер + бюджет + резерв публикации помещаются в job timeout:
+        # в худшем случае у job остаётся время на вердикт, а не на kill.
+        self.assertLessEqual(router + budget + reserve, job_timeout)
         self.assertLessEqual(llm_timeout, budget - reserve)
         # Две полные попытки (primary + fallback) без «огрызка» второй модели.
         self.assertLessEqual(2 * llm_timeout, budget - reserve)
