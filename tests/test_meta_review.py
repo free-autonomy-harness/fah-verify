@@ -1791,12 +1791,12 @@ class FakeClock:
 
 
 class ReviewerFallbackTest(unittest.TestCase):
-    """Модель-цепочка ревьюера: primary → MiniMax, fail-closed при полном отказе."""
+    """Модель-цепочка: primary → живой default (Nemotron), fail-closed."""
 
     PRIMARY = "thinkingmachines/inkling-2-small"
-    FALLBACK = "minimaxai/minimax-m3.1-flash"
+    FALLBACK = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
-    def test_timeout_primary_falls_back_to_minimax(self) -> None:
+    def test_timeout_primary_falls_back_to_default(self) -> None:
         gh = FakeGH()
         calls: list[str] = []
         sleeps: list[float] = []
@@ -1901,7 +1901,7 @@ class ReviewerFallbackTest(unittest.TestCase):
             meta_review.reviewer_models(self.PRIMARY), [self.PRIMARY, self.FALLBACK]
         )
 
-    def test_garbage_primary_answer_falls_back_to_minimax_approve(self) -> None:
+    def test_garbage_primary_answer_falls_back_to_default_approve(self) -> None:
         # Непарсимый ответ — недоступность модели, а не вердикт: fallback
         # обязан попробовать следующую модель и вернуть её approve.
         gh = FakeGH()
@@ -2127,13 +2127,14 @@ class ReviewConfigEnvTest(unittest.TestCase):
         )
 
     def test_unset_env_uses_defaults(self) -> None:
-        self.assertEqual(meta_review.DEFAULT_MODEL, "minimaxai/minimax-m3.1-flash")
+        nemotron = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        self.assertEqual(meta_review.DEFAULT_MODEL, nemotron)
         self.assertEqual(
             meta_review.parse_fallback_models(None),
-            ["minimaxai/minimax-m3.1-flash"],
+            [nemotron],
         )
         cfg = meta_review.review_config_from_env({})
-        self.assertEqual(cfg.fallback_models, ("minimaxai/minimax-m3.1-flash",))
+        self.assertEqual(cfg.fallback_models, (nemotron,))
         self.assertEqual(cfg.budget_seconds, 1500)
         self.assertEqual(cfg.llm_timeout, 600)
         self.assertEqual(cfg.max_attempts, 2)
@@ -2773,7 +2774,7 @@ class MetaReviewRetry5xxTest(unittest.TestCase):
     """5xx/read timeout: один повтор ТОЙ ЖЕ модели в бюджете, fail-closed."""
 
     PRIMARY = "z-ai/glm-5.3-flash"
-    FALLBACK = "minimaxai/minimax-m3.1-flash"
+    FALLBACK = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
     def _advancing_sleeper(self, clock: FakeClock, sleeps: list[float]):
         def sleep_fn(seconds: float) -> None:
@@ -4989,7 +4990,9 @@ class HardeningRegressionTest(unittest.TestCase):
 
     # M12: дефолтная модель не Kimi.
     def test_default_model_is_allowed_model(self) -> None:
-        self.assertEqual(meta_review.DEFAULT_MODEL, "minimaxai/minimax-m3.1-flash")
+        nemotron = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        self.assertEqual(meta_review.DEFAULT_MODEL, nemotron)
+        self.assertEqual(meta_review.FALLBACK_MODELS, (nemotron,))
         self.assertNotIn("kimi", meta_review.DEFAULT_MODEL)
 
     # L5: уже усечённый diff не усекается повторно (legacy-вызов без флага).

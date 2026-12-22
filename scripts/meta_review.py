@@ -94,9 +94,9 @@ SUBQ_MODEL_PREFIX = "subq/"
 FREELLMAPI_URL_ENV = "HARNESS_FREELLMAPI_BASE_URL"
 FREELLMAPI_URL_DEFAULT = "http://localhost:3001/v1"
 FREELLMAPI_MODEL_PREFIX = "freellmapi/"
-DEFAULT_MODEL = "minimaxai/minimax-m3.1-flash"
+DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 # Fallback-цепочка ревьюера: REVIEW_MODEL (--model) — первичная модель, затем
-# известные рабочие модели (по умолчанию MiniMax; env
+# известные рабочие модели (по умолчанию Nemotron; env
 # REVIEW_FALLBACK_MODELS — comma-list). Нужна для больших diff, где
 # первичная модель уходит в read timeout (живой факт 2026-12-12:
 # inkling-2-small на ~48KB > 600s).
@@ -104,7 +104,7 @@ DEFAULT_MODEL = "minimaxai/minimax-m3.1-flash"
 # непарсимом ответе; распарсенный вердикт reject/approve уже полученной
 # модели не переспрашивается у другой, а недоступность всех моделей даёт
 # conclusion=failure, не approve.
-FALLBACK_MODELS = ("minimaxai/minimax-m3.1-flash",)
+FALLBACK_MODELS = ("nvidia/nemotron-3.5-super-vl-120b-a12b",)
 # Deadline-aware бюджет цепочки (PR-3): бюджет считается от начала review,
 # timeout каждой попытки ограничен остатком за вычетом резерва на
 # публикацию результата. Env-переопределения — REVIEW_BUDGET_SECONDS /
@@ -2763,7 +2763,7 @@ def review_config_from_env(
 ) -> ReviewLLMConfig:
     """Собрать конфигурацию цепочки: явный аргумент > env > default.
 
-    Env: ``REVIEW_FALLBACK_MODELS`` (default MiniMax), ``REVIEW_MAX_ATTEMPTS``
+    Env: ``REVIEW_FALLBACK_MODELS`` (default Nemotron), ``REVIEW_MAX_ATTEMPTS``
     (default 2), ``REVIEW_BUDGET_SECONDS`` (default 1500 — бюджет от начала
     review), ``REVIEW_LLM_TIMEOUT`` (default 600 на попытку),
     ``REVIEW_PUBLISH_RESERVE_SECONDS`` (default 60; алиас
@@ -2845,7 +2845,7 @@ def reviewer_models(
     """Упорядоченный список моделей ревьюера: primary, затем fallback.
 
     Без явного ``fallback_models`` fallback берётся из
-    ``REVIEW_FALLBACK_MODELS`` (default — ``FALLBACK_MODELS``, MiniMax).
+    ``REVIEW_FALLBACK_MODELS`` (default — ``FALLBACK_MODELS``, Nemotron).
     Дубликаты убираются (если primary уже равен fallback'у, цепочка короче),
     порядок = приоритет: первая доступная модель, давшая разборчивый
     вердикт, побеждает. Невалидные имена — ``ReviewError`` (fail-closed).
