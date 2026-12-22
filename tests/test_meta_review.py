@@ -5864,6 +5864,10 @@ class GitPathQuotingTest(unittest.TestCase):
         "файл.md",
         "x b/victim.py",
         "tab\tname.md",
+        # Кавычка в конце имени: strip('"') в _section_path съедал её вместе
+        # с закрывающей кавычкой и оставлял висячий обратный слэш.
+        'ends"quote"',
+        'ends"quote" ',
     )
 
     def _section_paths(self, sections: list[str]) -> set[str]:
@@ -5901,6 +5905,24 @@ class GitPathQuotingTest(unittest.TestCase):
                     path, "base line\n", None, head_error="404"
                 )
                 self.assertEqual(self._section_paths([section]), {path})
+
+    def test_lone_surrogate_fails_closed_without_traceback(self) -> None:
+        # Одиночный суррогат не кодируется в UTF-8: _quote_git_path оставляет
+        # текстовый escape, путь секции не совпадает с манифестом -> файл
+        # считается непокрытым, approve запрещён (fail-closed), без падения.
+        path = "bad\ud800name.md"
+        for sections in (
+            meta_review._removed_file_sections(path, "alpha\nbeta\n"),
+            meta_review._modified_file_sections(path, "old line\n", "new line\n")[0],
+        ):
+            with self.subTest(sections=sections[0].splitlines()[0]):
+                self.assertNotIn(path, self._section_paths(sections))
+                self.assertEqual(
+                    meta_review.manifest_files_outside_source(
+                        [path], "\n".join(sections)
+                    ),
+                    [path],
+                )
 
 
 class PlanDiffChunksForceFullTest(unittest.TestCase):

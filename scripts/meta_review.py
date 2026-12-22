@@ -1049,10 +1049,19 @@ def _section_path(header: str, segment: str) -> str:
         content = content[len("diff --git "):]
     if content.startswith('"'):
         # git квотирует имена со спецсимволами: "a/old name" "b/new name".
-        parts = content.split('" "')
-        if len(parts) == 2:
-            content = parts[1]
-        content = _unescape_git_path(content.strip('"'))
+        # Имена разбираются токенайзером, а не split('" "')+strip('"'):
+        # кавычка внутри имени экранирована как \", и наивная разборка
+        # путала путь ('x"' -> 'x\', 'x" ' -> склейка обоих имён).
+        names = re.findall(r'"(?:\\.|[^"\\])*"', content)
+        if len(names) >= 2:
+            content = names[1]
+        elif names:
+            content = names[0]
+        if len(content) >= 2 and content.startswith('"') and content.endswith('"'):
+            content = content[1:-1]
+        elif content.startswith('"'):
+            content = content[1:]
+        content = _unescape_git_path(content)
     if content.startswith("b/"):
         return content[2:]
     marker = content.rfind(" b/")
