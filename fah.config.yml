@@ -52,10 +52,11 @@ review:
   # маршрутизации по провайдерам, и FREELLMAPI_KEY мог бы уйти на
   # NVIDIA-endpoint. FreeLLMAPI подключён отдельным потоком со своим key_env.
   key_chain: [nvidia]
-  # Стек владельца (2026-12-22): minimax и inkling-2-small -- основные
-  # модели потоков; glm -- только ПОСЛЕДНИЙ резерв. Владелец 2026-12-22:
-  # glm запрещён только как модель OpenCode-субагентов, в харнес-цепочках
-  # (fah-work/fah-verify) допустим.
+  # Стек владельца (2026-12-22): NVIDIA-потоки 1-4 идут на стабильную
+  # Nemotron (nvidia/nemotron-3.5-super-vl-120b-a12b) -- качество ниже
+  # minimax/inkling, но она всегда отвечает и гейт не встаёт; glm -- только
+  # ПОСЛЕДНИЙ резерв. Владелец 2026-12-22: glm запрещён только как модель
+  # OpenCode-субагентов, в харнес-цепочках (fah-work/fah-verify) допустим.
   #   * deepseek подключается только декларативно через CHEAPLLM_API_KEY
   #     и с graceful skip при отсутствии секрета -- маршрута в ревьюере
   #     пока нет, поэтому в потоках его нет;
@@ -67,23 +68,19 @@ review:
   streams:
     - stream_id: 1
       models:
-        - minimaxai/minimax-m3.1-flash
-        - thinkingmachines/inkling-2-small
+        - nvidia/nemotron-3.5-super-vl-120b-a12b
       key_env: REVIEW_API_KEY
     - stream_id: 2
       models:
-        - minimaxai/minimax-m3.1-flash
-        - thinkingmachines/inkling-2-small
+        - nvidia/nemotron-3.5-super-vl-120b-a12b
       key_env: REVIEW_API_KEY
     - stream_id: 3
       models:
-        - minimaxai/minimax-m3.1-flash
-        - thinkingmachines/inkling-2-small
+        - nvidia/nemotron-3.5-super-vl-120b-a12b
       key_env: REVIEW_API_KEY
     - stream_id: 4
       models:
-        - minimaxai/minimax-m3.1-flash
-        - thinkingmachines/inkling-2-small
+        - nvidia/nemotron-3.5-super-vl-120b-a12b
       key_env: NVIDIA_API_KEY_2
     # Резервный маршрут FreeLLMAPI (модель auto): ключ FREELLMAPI_KEY,
     # endpoint -- HARNESS_FREELLMAPI_BASE_URL. Нет ключа -- поток

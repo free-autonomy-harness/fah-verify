@@ -658,7 +658,7 @@ jobs:
           # цепочке review.key_chain из fah.config.yml; здесь только lookup
           # по имени из outputs. Значение не печатается и не идёт в env-файл.
           REVIEW_API_KEY: ${{ secrets[steps.review-key.outputs.name] }}
-          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}
           REVIEW_FALLBACK_MODELS: thinkingmachines/inkling-2-small
           # Ключи потоков: meta_review резолвит key_env каждого потока из
           # этой явной allowlist-карты (поток 4 -- NVIDIA_API_KEY_2; при

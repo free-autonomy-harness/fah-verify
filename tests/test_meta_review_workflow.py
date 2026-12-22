@@ -102,11 +102,11 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         # Q1 (base/нечётные) не передаётся нигде: service-очередь без Q1-fallback.
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotRegex(text, r"secrets\.NVIDIA_API_KEY(?!_)")
-        # M12: дефолт модели — из разрешённой цепочки main (MiniMax primary,
-        # Inkling fallback), не Kimi.
+        # M12: legacy-дефолт модели — стабильная Nemotron (владелец
+        # 2026-12-22), не Kimi. Потоковые модели живут в fah.config.yml.
         self.assertEqual(
             env["REVIEW_MODEL"],
-            "${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}",
+            "${{ vars.REVIEW_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}",
         )
         self.assertNotIn("kimi", env["REVIEW_MODEL"])
 
@@ -787,7 +787,7 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         env = review["env"]
         self.assertEqual(
             env["REVIEW_MODEL"],
-            "${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}",
+            "${{ vars.REVIEW_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}",
         )
         self.assertEqual(
             env["REVIEW_FALLBACK_MODELS"], "thinkingmachines/inkling-2-small"

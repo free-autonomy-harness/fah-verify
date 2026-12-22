@@ -153,10 +153,11 @@ Branch protection для `fah-verify` применяется автоматич�
 единственным merge-гейтом остаётся check run `meta-review`.
 
 Потоки ревью (`scripts/review_streams.py` — единый источник правды,
-`review.streams` в `fah.config.yml`): потоки 1–4 —
-`minimaxai/minimax-m3.1-flash` (primary) → `thinkingmachines/inkling-2-small`
-(failover), поток 5 — резерв-роутер `freellmapi/auto`, поток 6 — финальный
-резерв `z-ai/glm-5.3-flash` ПОСЛЕДНИМ (владелец 2026-12-22: glm запрещён
+`review.streams` в `fah.config.yml`): потоки 1–4 несут стабильную
+`nvidia/nemotron-3.5-super-vl-120b-a12b` (владелец 2026-12-22: качество ниже
+minimax/inkling, но модель всегда работает и гейт не встаёт), поток 5 —
+резерв-роутер `freellmapi/auto`, поток 6 — финальный резерв
+`z-ai/glm-5.3-flash` ПОСЛЕДНИМ (владелец 2026-12-22: glm запрещён
 только в OpenCode-субагентах, в харнес-цепочках допустим). deepseek/mistral
 dormant: deepseek подключается только декларативно через `CHEAPLLM_API_KEY`
 с graceful skip без секрета, mistral на NVIDIA мёртв (HTTP 410) и не
@@ -207,7 +208,7 @@ Review PR получает только имя через `secrets[steps.review-
 
 | Параметр | Workflow env (`meta-review.yml`) | Script defaults (`meta_review.py`) |
 |---|---|---|
-| legacy primary, `REVIEW_MODEL` | `vars.REVIEW_MODEL` или `minimaxai/minimax-m3.1-flash` | `minimaxai/minimax-m3.1-flash` (`DEFAULT_MODEL`) |
+| legacy primary, `REVIEW_MODEL` | `vars.REVIEW_MODEL` или `nvidia/nemotron-3.5-super-vl-120b-a12b` | `minimaxai/minimax-m3.1-flash` (`DEFAULT_MODEL`) |
 | legacy fallback, `REVIEW_FALLBACK_MODELS` | `thinkingmachines/inkling-2-small` | `minimaxai/minimax-m3.1-flash` |
 | попытки, `REVIEW_MAX_ATTEMPTS` | `2` | `2` |
 | бюджет review, `REVIEW_BUDGET_SECONDS` | `1800` с от начала review | `1500` с |

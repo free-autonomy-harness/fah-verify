@@ -121,10 +121,7 @@ class StreamAnchorTest(unittest.TestCase):
         # цепочка моделей/потоков — из единственного источника
         # (fah.config.yml review.streams; второй копии в коде нет).
         payload = stream_anchor_payload()
-        active_chain = [
-            "minimaxai/minimax-m3.1-flash",
-            "thinkingmachines/inkling-2-small",
-        ]
+        active_chain = ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
         self.assertEqual(
             [(entry["stream"], entry["models"]) for entry in payload["streams"]],
             [
@@ -159,17 +156,14 @@ class StreamAnchorTest(unittest.TestCase):
 
 class DefaultStreamsTest(unittest.TestCase):
     def test_owner_stream_scheme_exact_models_and_order(self) -> None:
-        # Схема владельца 2026-12-22: потоки 1–4 — minimax (primary) →
-        # inkling-2-small (failover); поток 5 — резерв-роутер
-        # freellmapi/auto; поток 6 — glm ПОСЛЕДНИМ резервом (glm запрещён
-        # только в OpenCode-субагентах). Потоки 1–3 и 6 объявлены с
-        # REVIEW_API_KEY, поток 4 — с NVIDIA_API_KEY_2 (lease/ёмкость),
-        # поток 5 — с FREELLMAPI_KEY. Список декларативен (fah.config.yml),
-        # в коде числа потоков нет.
-        active_chain = (
-            "minimaxai/minimax-m3.1-flash",
-            "thinkingmachines/inkling-2-small",
-        )
+        # Схема владельца 2026-12-22: потоки 1–4 — стабильная Nemotron
+        # (nvidia/nemotron-3.5-super-vl-120b-a12b; качество ниже, но всегда
+        # работает); поток 5 — резерв-роутер freellmapi/auto; поток 6 — glm
+        # ПОСЛЕДНИМ резервом (glm запрещён только в OpenCode-субагентах).
+        # Потоки 1–3 и 6 объявлены с REVIEW_API_KEY, поток 4 — с
+        # NVIDIA_API_KEY_2 (lease/ёмкость), поток 5 — с FREELLMAPI_KEY.
+        # Список декларативен (fah.config.yml), в коде числа потоков нет.
+        active_chain = ("nvidia/nemotron-3.5-super-vl-120b-a12b",)
         self.assertEqual(
             default_streams(),
             (
@@ -208,8 +202,7 @@ class DefaultStreamsTest(unittest.TestCase):
         self.assertEqual(
             models,
             {
-                "minimaxai/minimax-m3.1-flash",
-                "thinkingmachines/inkling-2-small",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
                 "freellmapi/auto",
                 "z-ai/glm-5.3-flash",
             },
@@ -233,7 +226,7 @@ class DefaultStreamsTest(unittest.TestCase):
         for stream in streams[:-1]:
             self.assertNotIn("z-ai/glm-5.3-flash", stream.models)
         self.assertEqual(
-            streams[0].models[0], "minimaxai/minimax-m3.1-flash"
+            streams[0].models[0], "nvidia/nemotron-3.5-super-vl-120b-a12b"
         )
         for dormant in (
             "deepseek",
