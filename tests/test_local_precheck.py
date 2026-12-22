@@ -181,6 +181,64 @@ class InvalidTokenTest(unittest.TestCase):
                 review_pull.assert_not_called()
                 client_cls.assert_not_called()
 
+    def _assert_token_rejected(self, bad: str) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(os, "environ", {"GH_TOKEN": bad}),
+            mock.patch.object(local_precheck.mr, "review_pull") as review_pull,
+            mock.patch.object(local_precheck, "NoPublishGitHub") as client_cls,
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid GH_TOKEN", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertNotIn("UnicodeEncodeError", err.getvalue())
+        self.assertNotIn(bad, err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        review_pull.assert_not_called()
+        client_cls.assert_not_called()
+
+    def test_token_with_cyrillic_fails_closed_without_value(self) -> None:
+        # Кириллица проходила прежний guard (нет управляющих символов), но
+        # http.client кодирует заголовок в latin-1 -> UnicodeEncodeError.
+        # Теперь: rc=2, без трейсбека, без публикаций, значение не печатается.
+        self._assert_token_rejected("секрет-токен")
+
+    def test_token_with_lone_surrogate_fails_closed_without_value(self) -> None:
+        # Lone surrogate тоже не кодируется в latin-1. Настоящий os.environ
+        # его не принимает (POSIX кодирует utf-8/surrogateescape), поэтому в
+        # этом тесте environ подменяется целиком.
+        self._assert_token_rejected("abc\ud800def")
+
+    def test_ascii_and_long_ascii_tokens_pass_guard(self) -> None:
+        # Обычный и очень длинный ASCII-токен кодируются в latin-1 - guard
+        # их не отбрасывает.
+        for token in ("dummy-token", "A" * 8192):
+            with self.subTest(length=len(token)):
+                seen: dict = {}
+
+                def fake_review_pull(gh, **kwargs):
+                    seen["token"] = gh.token
+                    return {"verdict": "approve"}
+
+                out = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"GH_TOKEN": token}),
+                    mock.patch.object(
+                        local_precheck.mr, "review_pull", fake_review_pull
+                    ),
+                    redirect_stdout(out),
+                ):
+                    rc = local_precheck.main(
+                        ["free-autonomy-harness/fah-verify", "36"]
+                    )
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(seen["token"], token)
+
     def test_surrounding_whitespace_is_stripped_and_token_used(self) -> None:
         # Ведущий/хвостовой "\n" без внутренних управляющих символов - это
         # нормальный токен после strip.

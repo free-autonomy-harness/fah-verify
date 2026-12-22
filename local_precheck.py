@@ -50,8 +50,20 @@ def _error_message(exc: BaseException, token: str) -> str:
 
 
 def _invalid_token(token: str) -> bool:
-    """Непригодный для HTTP-заголовка токен: управляющие символы (\\n, \\r)."""
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token)
+    """Непригодный для HTTP-заголовка токен.
+
+    Управляющие символы (\\n, \\r) и всё, что не кодируется в latin-1:
+    http.client собирает заголовок в latin-1, и кириллица или lone
+    surrogate давали UnicodeEncodeError с трейсбеком. Значение токена
+    здесь не печатается.
+    """
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+        return True
+    try:
+        token.encode("latin-1")
+    except UnicodeEncodeError:
+        return True
+    return False
 
 
 class NoPublishGitHub(mr.GitHub):
