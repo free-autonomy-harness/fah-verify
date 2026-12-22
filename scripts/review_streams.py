@@ -8,14 +8,15 @@ SubQ-поток добавлен по предложению владельца 
 текущая схема владельца:
 
 - Потоки 1–4: ``minimaxai/minimax-m3.1-flash`` (primary), затем
-  ``thinkingmachines/inkling-2-small`` (failover) — активный стек
-  владельца 2026-12-21: только minimax и inkling. GLM в активных потоках
-  не используется; deepseek/mistral dormant (deepseek — только
-  декларативно через ``CHEAPLLM_API_KEY`` с graceful skip без секрета;
-  mistral на NVIDIA мёртв, HTTP 410, и не воскрешается). Поток 4 объявлен
-  с ``key_env: NVIDIA_API_KEY_2`` (lease/ёмкость), потоки 1–3 — с
-  ``REVIEW_API_KEY``; вызов LLM идёт с единым ``REVIEW_API_KEY``, который
-  выбирает ``review.key_chain``.
+  ``thinkingmachines/inkling-2-small`` (failover) — основные модели
+  владельца 2026-12-22; поток 5 — резерв ``z-ai/glm-5.3-flash``
+  ПОСЛЕДНИМ (glm запрещён только в OpenCode-субагентах, в харнес-цепочках
+  допустим). deepseek/mistral dormant (deepseek — только декларативно
+  через ``CHEAPLLM_API_KEY`` с graceful skip без секрета; mistral на
+  NVIDIA мёртв, HTTP 410, и не воскрешается). Поток 4 объявлен с
+  ``key_env: NVIDIA_API_KEY_2`` (lease/ёмкость), остальные — с
+  ``REVIEW_API_KEY``; вызов LLM идёт с ключом потока, а при его
+  отсутствии/401 — со следующим живым ключом цепочки.
 
 Мульти-ключ (канон MULTI_KEY_SUPPORT 2026-12-19): поток несёт ЯВНЫЙ
 ``key_env`` — имя env-переменной со своим ключом. Если ``key_env`` не задан,

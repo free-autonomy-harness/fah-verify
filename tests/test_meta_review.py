@@ -4957,7 +4957,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["conclusion"], "success")
         self.assertEqual(result["stream"], 1)
-        self.assertEqual(result["stream_chain"], [1, 2, 3, 4])
+        self.assertEqual(result["stream_chain"], [1, 2, 3, 4, 5])
         self.assertEqual(result["verdict_stream"], 1)
         self.assertEqual(
             [(a["stream"], a["model"], a["ok"]) for a in result["model_attempts"]],
@@ -4980,7 +4980,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         result = self._review(llm, stream=2)
         self.assertEqual(calls, [self.MINIMAX, self.MINIMAX, self.INKLING])
         self.assertEqual(result["stream"], 2)
-        self.assertEqual(result["stream_chain"], [2, 1, 3, 4])
+        self.assertEqual(result["stream_chain"], [2, 1, 3, 4, 5])
 
     def test_failover_between_streams_is_ordered(self) -> None:
         # Исчерпан поток 1 → поток 2 → поток 3; approve приходит в потоке 3.
@@ -5000,7 +5000,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
             ],
         )
         self.assertEqual(result["stream"], 1)
-        self.assertEqual(result["stream_chain"], [1, 2, 3, 4])
+        self.assertEqual(result["stream_chain"], [1, 2, 3, 4, 5])
         self.assertEqual(result["verdict_stream"], 3)
         self.assertEqual(
             [a["stream"] for a in result["model_attempts"]],
@@ -5022,7 +5022,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
             ],
         )
         self.assertEqual(result["stream"], 3)
-        self.assertEqual(result["stream_chain"], [3, 1, 2, 4])
+        self.assertEqual(result["stream_chain"], [3, 1, 2, 4, 5])
 
     def test_explicit_fallback_streams_override(self) -> None:
         # Явный fallback-список сохраняет порядок: 1 → 3 → 2.
@@ -5319,6 +5319,8 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
     S2B = "thinkingmachines/inkling-2-small"
     S3 = "minimaxai/minimax-m3.1-flash"
     S4 = "thinkingmachines/inkling-2-small"
+    # Резервный поток 5: glm последним fallback'ом (владелец 2026-12-22).
+    GLM = "z-ai/glm-5.3-flash"
 
     MATRIX: tuple[dict[str, Any], ...] = (
         {
@@ -5478,8 +5480,9 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "answers": {
                 S1A: meta_review.NvidiaHTTPError(429, "rate limited"),
                 S1B: meta_review.NvidiaHTTPError(429, "rate limited"),
+                GLM: meta_review.NvidiaHTTPError(429, "rate limited"),
             },
-            "calls": (MINIMAX, INKLING) * 4,
+            "calls": (MINIMAX, INKLING) * 4 + (GLM,),
             "attempts": (
                 (1, MINIMAX, 1, False, "http_429"),
                 (1, INKLING, 1, False, "http_429"),
@@ -5489,10 +5492,11 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 (3, INKLING, 1, False, "http_429"),
                 (4, MINIMAX, 1, False, "http_429"),
                 (4, INKLING, 1, False, "http_429"),
+                (5, GLM, 1, False, "http_429"),
             ),
             "failover": True,
             "verdict": "unavailable",
-            "reason": "streams [1, 2, 3, 4]",
+            "reason": "streams [1, 2, 3, 4, 5]",
         },
     )
 

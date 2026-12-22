@@ -153,15 +153,16 @@ Branch protection для `fah-verify` применяется автоматич�
 единственным merge-гейтом остаётся check run `meta-review`.
 
 Потоки ревью (`scripts/review_streams.py` — единый источник правды,
-`review.streams` в `fah.config.yml`): 4 потока, в каждом
+`review.streams` в `fah.config.yml`): потоки 1–4 —
 `minimaxai/minimax-m3.1-flash` (primary) → `thinkingmachines/inkling-2-small`
-(failover) — активный стек владельца 2026-12-21. GLM в активных потоках не
-используется; deepseek/mistral dormant: deepseek подключается только
+(failover), поток 5 — резерв `z-ai/glm-5.3-flash` ПОСЛЕДНИМ (владелец
+2026-12-22: glm запрещён только в OpenCode-субагентах, в харнес-цепочках
+допустим). deepseek/mistral dormant: deepseek подключается только
 декларативно через `CHEAPLLM_API_KEY` с graceful skip без секрета, mistral
 на NVIDIA мёртв (HTTP 410) и не воскрешается. Поток 4 объявлен с
-`key_env: NVIDIA_API_KEY_2` (lease/ёмкость), потоки 1–3 — с `REVIEW_API_KEY`;
-вызов LLM во всех потоках идёт с единым `REVIEW_API_KEY`, который выбирает
-`review.key_chain`. `select_stream` берёт
+`key_env: NVIDIA_API_KEY_2` (lease/ёмкость), остальные — с `REVIEW_API_KEY`;
+вызов LLM идёт с ключом потока (при отсутствии/401 — следующий живой ключ).
+`select_stream` берёт
 свободный поток с наименьшим номером; все заняты — явная fail-closed
 ошибка. Workflow
 (`.github/workflows/meta-review.yml`, шаг «Select review stream») выбирает
@@ -177,9 +178,9 @@ Branch protection для `fah-verify` применяется автоматич�
 запуске скрипта без выбранного потока. CI primary — первая модель выбранного
 потока (`select_stream`: lowest-numbered free); модели потоков перечислены
 выше (`review.streams`).
-Ключи: потоки 1–3 объявлены с `REVIEW_API_KEY`, поток 4 — с
-`NVIDIA_API_KEY_2` (lease/ёмкость); вызов LLM идёт с единым
-`REVIEW_API_KEY`, который выбирает `review.key_chain`.
+Ключи: потоки 1–3 и 5 объявлены с `REVIEW_API_KEY`, поток 4 — с
+`NVIDIA_API_KEY_2`; вызов LLM идёт с ключом потока (при отсутствии/401 —
+следующий живой ключ цепочки).
 Reviewer-ключ собирается декларативной цепочкой в шаге «Select reviewer
 key» (`scripts/nvidia_key.py --chain review`): explicit `REVIEW_API_KEY` →
 порядок `review.key_chain` из `fah.config.yml` (сейчас `[nvidia]` —

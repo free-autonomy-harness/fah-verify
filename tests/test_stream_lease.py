@@ -228,7 +228,7 @@ class AcquireTest(unittest.TestCase):
 
     def test_all_busy_is_explicit_capacity_error(self) -> None:
         # Канон UVA-12: исчерпание всех потоков = явная ошибка, без shared.
-        gh = FakeLeaseGH([(100, 1), (101, 2), (102, 3), (103, 4)])
+        gh = FakeLeaseGH([(100, 1), (101, 2), (102, 3), (103, 4), (104, 5)])
         with self.assertRaises(Exception) as ctx:
             self._acquire(gh)
         self.assertIn("all review streams are busy", str(ctx.exception))

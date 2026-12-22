@@ -2678,7 +2678,8 @@ def reviewer_models(
 
 # Потоки ревью: cap числа потоков в цепочке failover (primary + fallback'и).
 # Env ``REVIEW_MAX_STREAMS``; мусор — ReviewError (fail-closed), не default.
-DEFAULT_MAX_STREAMS = 4
+# Без env цепочка покрывает ВСЕ объявленные потоки (число потоков
+# декларативно; резервный поток в конце не теряется), но не больше cap.
 _MAX_STREAMS_CAP = 10
 
 
@@ -2700,7 +2701,7 @@ def _resolve_attempt_chain(
       (``fallback_streams``/``REVIEW_FALLBACK_STREAMS``, default — все
       остальные потоки по возрастанию). Distinct-моделей на поток — не
       больше ``max_attempts``; потоков в цепочке — не больше
-      ``REVIEW_MAX_STREAMS`` (default 4).
+      ``REVIEW_MAX_STREAMS`` (default — все объявленные потоки, cap 10).
     - **legacy**: ``stream`` не задан — прежняя цепочка
       ``reviewer_models(model, cfg.fallback_models)`` (primary + fallback
       из env), stream_id у попыток None.
@@ -2732,7 +2733,7 @@ def _resolve_attempt_chain(
         max_streams = _parse_int_env(
             os.environ.get("REVIEW_MAX_STREAMS"),
             name="REVIEW_MAX_STREAMS",
-            default=DEFAULT_MAX_STREAMS,
+            default=min(len(streams), _MAX_STREAMS_CAP),
             minimum=1,
             maximum=_MAX_STREAMS_CAP,
         )
@@ -2816,7 +2817,7 @@ def _resolve_key_chain(
     max_streams = _parse_int_env(
         env.get("REVIEW_MAX_STREAMS"),
         name="REVIEW_MAX_STREAMS",
-        default=DEFAULT_MAX_STREAMS,
+        default=min(len(streams), _MAX_STREAMS_CAP),
         minimum=1,
         maximum=_MAX_STREAMS_CAP,
     )

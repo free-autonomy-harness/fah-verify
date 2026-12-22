@@ -405,8 +405,8 @@ jobs:
       # берёт следующий свободный. Payload-поток от dispatcher'а —
       # предпочтение. Исчерпание всех потоков — ЯВНАЯ fail-closed ошибка
       # (exit 2 → fallback failure check run → verdict unavailable), без
-      # shared-потоков. Список потоков/моделей — только в
-      # scripts/review_streams.py (единый источник правды ревьюера).
+      # shared-потоков. Список потоков/моделей декларативен: fah.config.yml
+      # review.streams (scripts/review_streams.py только читает его).
       #
       # Шаг стоит ПОСЛЕ выпуска App-токена: при исчерпании потоков или
       # сбое lease API Fallback failure check run должен опубликовать

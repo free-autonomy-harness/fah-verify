@@ -121,18 +121,16 @@ class StreamAnchorTest(unittest.TestCase):
         # цепочка моделей/потоков — из единственного источника
         # (fah.config.yml review.streams; второй копии в коде нет).
         payload = stream_anchor_payload()
+        active_chain = [
+            "minimaxai/minimax-m3.1-flash",
+            "thinkingmachines/inkling-2-small",
+        ]
         self.assertEqual(
             [(entry["stream"], entry["models"]) for entry in payload["streams"]],
             [
-                (
-                    stream_id,
-                    [
-                        "minimaxai/minimax-m3.1-flash",
-                        "thinkingmachines/inkling-2-small",
-                    ],
-                )
-                for stream_id in (1, 2, 3, 4)
-            ],
+                (stream_id, active_chain) for stream_id in (1, 2, 3, 4)
+            ]
+            + [(5, ["z-ai/glm-5.3-flash"])],
         )
         for key in STREAM_ANCHOR:
             self.assertEqual(payload[key], STREAM_ANCHOR[key])
@@ -158,10 +156,12 @@ class StreamAnchorTest(unittest.TestCase):
 
 class DefaultStreamsTest(unittest.TestCase):
     def test_owner_stream_scheme_exact_models_and_order(self) -> None:
-        # Схема владельца 2026-12-21: в каждом потоке minimax (primary) →
-        # inkling-2-small (failover); потоки 1–3 объявлены с REVIEW_API_KEY,
-        # поток 4 — с NVIDIA_API_KEY_2 (lease/ёмкость).
-        # Список декларативен (fah.config.yml), в коде константы 4 нет.
+        # Схема владельца 2026-12-22: потоки 1–4 — minimax (primary) →
+        # inkling-2-small (failover); поток 5 — glm ПОСЛЕДНИМ резервом
+        # (glm запрещён только в OpenCode-субагентах). Потоки 1–3 и 5
+        # объявлены с REVIEW_API_KEY, поток 4 — с NVIDIA_API_KEY_2
+        # (lease/ёмкость). Список декларативен (fah.config.yml), в коде
+        # числа потоков нет.
         active_chain = (
             "minimaxai/minimax-m3.1-flash",
             "thinkingmachines/inkling-2-small",
@@ -181,24 +181,47 @@ class DefaultStreamsTest(unittest.TestCase):
                 ReviewStream(
                     stream_id=4, models=active_chain, key_env="NVIDIA_API_KEY_2"
                 ),
+                ReviewStream(
+                    stream_id=5,
+                    models=("z-ai/glm-5.3-flash",),
+                    key_env="REVIEW_API_KEY",
+                ),
             ),
         )
 
-    def test_active_streams_exclude_glm_and_other_dormant_models(self) -> None:
-        # GLM убран из активных потоков (владелец 2026-12-21); deepseek и
-        # mistral dormant: deepseek -- только декларативно через
-        # CHEAPLLM_API_KEY с graceful skip, mistral на NVIDIA мёртв (410).
-        # Kimi в стек владельца не входит.
-        models = {model for stream in default_streams() for model in stream.models}
+    def test_glm_is_only_last_fallback_not_primary(self) -> None:
+        # Владелец 2026-12-22: glm запрещён только в OpenCode-субагентах,
+        # в харнес-цепочках допустим, но ТОЛЬКО последним резервом.
+        # deepseek/mistral dormant; kimi в стек владельца не входит.
+        streams = default_streams()
+        model_lists = [stream.models for stream in streams]
+        models = {model for chain in model_lists for model in chain}
         self.assertEqual(
             models,
             {
                 "minimaxai/minimax-m3.1-flash",
                 "thinkingmachines/inkling-2-small",
+                "z-ai/glm-5.3-flash",
             },
         )
+        glm_positions = [
+            (stream.stream_id, index)
+            for stream in streams
+            for index, model in enumerate(stream.models)
+            if model == "z-ai/glm-5.3-flash"
+        ]
+        # Ровно один glm и только последний элемент последнего потока.
+        self.assertEqual(
+            glm_positions,
+            [(streams[-1].stream_id, len(streams[-1].models) - 1)],
+        )
+        # glm нет ни в одном основном потоке: только в последнем резервном.
+        for stream in streams[:-1]:
+            self.assertNotIn("z-ai/glm-5.3-flash", stream.models)
+        self.assertEqual(
+            streams[0].models[0], "minimaxai/minimax-m3.1-flash"
+        )
         for dormant in (
-            "z-ai/glm-5.3-flash",
             "deepseek",
             "mistralai/mistral-large-4-1t-a52b",
             "moonshotai/kimi-k3.1-pro",
@@ -399,9 +422,9 @@ class SelectStreamTest(unittest.TestCase):
         # Канон UVA-12: исчерпание всех потоков = явная ошибка, а не
         # общий занятый поток (никаких shared).
         with self.assertRaises(StreamCapacityError) as ctx:
-            select_stream({1, 2, 3, 4})
+            select_stream({1, 2, 3, 4, 5})
         self.assertIn("all review streams are busy", str(ctx.exception))
-        self.assertIn("[1, 2, 3, 4]", str(ctx.exception))
+        self.assertIn("[1, 2, 3, 4, 5]", str(ctx.exception))
 
     def test_busy_ids_validated(self) -> None:
         with self.assertRaises(StreamConfigError):
@@ -503,10 +526,11 @@ class ParseStreamIdsTest(unittest.TestCase):
 
 class OrderedStreamIdsTest(unittest.TestCase):
     def test_default_fallbacks_are_other_streams_ascending(self) -> None:
-        self.assertEqual(ordered_stream_ids(1), [1, 2, 3, 4])
-        self.assertEqual(ordered_stream_ids(2), [2, 1, 3, 4])
-        self.assertEqual(ordered_stream_ids(3), [3, 1, 2, 4])
-        self.assertEqual(ordered_stream_ids(4), [4, 1, 2, 3])
+        self.assertEqual(ordered_stream_ids(1), [1, 2, 3, 4, 5])
+        self.assertEqual(ordered_stream_ids(2), [2, 1, 3, 4, 5])
+        self.assertEqual(ordered_stream_ids(3), [3, 1, 2, 4, 5])
+        self.assertEqual(ordered_stream_ids(4), [4, 1, 2, 3, 5])
+        self.assertEqual(ordered_stream_ids(5), [5, 1, 2, 3, 4])
 
     def test_explicit_fallback_order_preserved(self) -> None:
         self.assertEqual(ordered_stream_ids(1, [3, 2]), [1, 3, 2])
@@ -699,7 +723,7 @@ class SelectReviewStreamTest(unittest.TestCase):
                 "stream_source": "computed",
                 "key_env": "REVIEW_API_KEY",
                 "busy_stream_ids": [],
-                "fallback_streams": "2,3,4",
+                "fallback_streams": "2,3,4,5",
             },
         )
 
@@ -730,9 +754,13 @@ class SelectReviewStreamTest(unittest.TestCase):
 
     def test_all_busy_is_explicit_capacity_error(self) -> None:
         with self.assertRaises(StreamCapacityError):
-            select_review_stream(payload_stream=None, busy_stream_ids={1, 2, 3, 4})
+            select_review_stream(
+                payload_stream=None, busy_stream_ids={1, 2, 3, 4, 5}
+            )
         with self.assertRaises(StreamCapacityError):
-            select_review_stream(payload_stream=1, busy_stream_ids={1, 2, 3, 4})
+            select_review_stream(
+                payload_stream=1, busy_stream_ids={1, 2, 3, 4, 5}
+            )
 
     def test_unknown_payload_stream_fails_closed(self) -> None:
         with self.assertRaises(StreamConfigError):
