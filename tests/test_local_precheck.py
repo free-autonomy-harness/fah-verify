@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
@@ -63,14 +64,27 @@ class NoPublishGitHubTest(unittest.TestCase):
         self.assertEqual(check_payload["output"]["title"], "meta-review: approve")
 
     def test_read_methods_stay_real(self) -> None:
-        # Подавляются только записи: чтения наследуются от настоящего клиента.
+        # Подавляются только записи: сами чтения наследуются от настоящего
+        # клиента. get_pull переопределён лишь как валидирующая обёртка и
+        # делегирует реальное чтение в super() (см. следующий тест).
         self.assertIs(
             local_precheck.NoPublishGitHub.get, local_precheck.mr.GitHub.get
         )
-        self.assertIs(
-            local_precheck.NoPublishGitHub.get_pull,
-            local_precheck.mr.GitHub.get_pull,
-        )
+
+    def test_get_pull_delegates_to_real_read_and_validates_shape(self) -> None:
+        gh = local_precheck.NoPublishGitHub("dummy-token")
+        payload = {"head": {"sha": "a" * 40, "ref": "harness/issue-1"}}
+        with mock.patch.object(
+            local_precheck.mr.GitHub, "get", return_value=payload
+        ) as get:
+            self.assertEqual(gh.get_pull("o/r", 36), payload)
+        get.assert_called_once_with("/repos/o/r/pulls/36")
+
+        with mock.patch.object(
+            local_precheck.mr.GitHub, "get", return_value={"head": "oops"}
+        ):
+            with self.assertRaises(local_precheck.mr.ReviewError):
+                gh.get_pull("o/r", 36)
 
 
 class MainWiringTest(unittest.TestCase):
@@ -135,13 +149,111 @@ class MissingTokenTest(unittest.TestCase):
         review_pull.assert_not_called()
 
 
+class InvalidTokenTest(unittest.TestCase):
+    def test_token_with_control_chars_fails_closed_without_value(self) -> None:
+        # GH_TOKEN с "\n"/"\r" давал ValueError: Invalid header value из
+        # http.client. Теперь: rc=2, «invalid GH_TOKEN», значение не печатается.
+        for bad in ("good\nbad", "good\rbad", "abc\ndef\rghi"):
+            with self.subTest(token=repr(bad)):
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"GH_TOKEN": bad}),
+                    mock.patch.object(
+                        local_precheck.mr, "review_pull"
+                    ) as review_pull,
+                    mock.patch.object(
+                        local_precheck, "NoPublishGitHub"
+                    ) as client_cls,
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                ):
+                    rc = local_precheck.main(
+                        ["free-autonomy-harness/fah-verify", "36"]
+                    )
+
+                self.assertEqual(rc, 2)
+                self.assertIn("invalid GH_TOKEN", err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertNotIn("ValueError", err.getvalue())
+                self.assertNotIn("good", err.getvalue())
+                self.assertNotIn("abc", err.getvalue())
+                self.assertEqual(out.getvalue(), "")
+                review_pull.assert_not_called()
+                client_cls.assert_not_called()
+
+    def test_surrounding_whitespace_is_stripped_and_token_used(self) -> None:
+        # Ведущий/хвостовой "\n" без внутренних управляющих символов - это
+        # нормальный токен после strip.
+        seen: dict = {}
+
+        def fake_review_pull(gh, **kwargs):
+            seen["token"] = gh.token
+            return {"verdict": "approve"}
+
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"GH_TOKEN": "\n  dummy-token \r\n"}),
+            mock.patch.object(local_precheck.mr, "review_pull", fake_review_pull),
+            redirect_stdout(out),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["token"], "dummy-token")
+
+
+class MalformedPayloadTest(unittest.TestCase):
+    def test_non_dict_head_is_domain_error_not_attribute_error(self) -> None:
+        # {"head": "oops"} раньше давал AttributeError: 'str' object has no
+        # attribute 'get'. Теперь - доменная ошибка, rc=2, без трейсбека.
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                local_precheck.NoPublishGitHub,
+                "get",
+                return_value={"head": "oops"},
+            ),
+            mock.patch.dict(os.environ, {"GH_TOKEN": "dummy-token"}),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertNotIn("AttributeError", err.getvalue())
+        self.assertIn("malformed PR payload", err.getvalue())
+
+    def test_head_without_string_sha_is_domain_error(self) -> None:
+        for payload in ({"head": {}}, {"head": {"sha": 123}}, {"head": None}):
+            with self.subTest(payload=payload):
+                err = io.StringIO()
+                with (
+                    mock.patch.object(
+                        local_precheck.NoPublishGitHub,
+                        "get",
+                        return_value=payload,
+                    ),
+                    mock.patch.dict(os.environ, {"GH_TOKEN": "dummy-token"}),
+                    redirect_stdout(io.StringIO()),
+                    redirect_stderr(err),
+                ):
+                    rc = local_precheck.main(
+                        ["free-autonomy-harness/fah-verify", "36"]
+                    )
+                self.assertEqual(rc, 2)
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertNotIn("AttributeError", err.getvalue())
+
+
 class GitHubApiErrorTest(unittest.TestCase):
     """Мусорный токен/сбой GitHub API: rc=2, один формат, без публикаций."""
 
     TOKEN = "secret-token"
 
     def _run_with_read_error(
-        self, exc: Exception
+        self, exc: Exception, token: str | None = None
     ) -> tuple[int, str, str, local_precheck.NoPublishGitHub]:
         clients: list[local_precheck.NoPublishGitHub] = []
 
@@ -156,7 +268,9 @@ class GitHubApiErrorTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.object(local_precheck, "NoPublishGitHub", FailingGitHub),
-            mock.patch.dict(os.environ, {"GH_TOKEN": self.TOKEN}),
+            mock.patch.dict(
+                os.environ, {"GH_TOKEN": self.TOKEN if token is None else token}
+            ),
             redirect_stdout(out),
             redirect_stderr(err),
         ):
@@ -181,6 +295,14 @@ class GitHubApiErrorTest(unittest.TestCase):
             "review": local_precheck.mr.ReviewError(
                 "network error for https://api.github.com: timed out"
             ),
+            # Сырые транспортные ошибки urllib перебрасывает как есть:
+            # TimeoutError/ConnectionResetError - подклассы OSError,
+            # IncompleteRead - подкласс http.client.HTTPException.
+            "timeout": TimeoutError("timed out"),
+            "connection-reset": ConnectionResetError(
+                104, "Connection reset by peer"
+            ),
+            "incomplete-read": http.client.IncompleteRead(b"partial body"),
         }
         for name, exc in cases.items():
             with self.subTest(name=name):
@@ -204,6 +326,24 @@ class GitHubApiErrorTest(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(gh.suppressed, [])
         self.assertNotIn(self.TOKEN, err)
+        self.assertIn("***", err)
+
+    def test_token_at_truncation_boundary_is_fully_redacted(self) -> None:
+        # GitHubError усекает тело до 400 символов. Токен, начинающийся до
+        # границы, раньше редактировался лишь частично (виден префикс).
+        # Теперь: сначала редакция полного тела, потом усечение.
+        token = "Q7zXk2Lm9Np4Rt8Vw3Yb6"
+        body = "x" * (400 - 10) + token + " tail"
+        exc = local_precheck.mr.GitHubError(500, body, "https://api.github.com/x")
+        # Санити: в исходном сообщении префикс токена действительно есть.
+        self.assertIn(token[:10], str(exc))
+
+        rc, _, err, gh = self._run_with_read_error(exc, token=token)
+        self.assertEqual(rc, 2)
+        self.assertEqual(gh.suppressed, [])
+        self.assertNotIn("Traceback", err)
+        for i in range(1, len(token)):
+            self.assertNotIn(token[:i], err, f"leaked token prefix {token[:i]!r}")
         self.assertIn("***", err)
 
 

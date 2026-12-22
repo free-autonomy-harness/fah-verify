@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -21,6 +22,36 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "scripts"))
 
 import meta_review as mr  # noqa: E402
+
+REDACTED = "***"
+
+
+def _redact(text: str, token: str) -> str:
+    """Заменить токен на ``***``; пустой токен ничего не меняет."""
+    if token:
+        return text.replace(token, REDACTED)
+    return text
+
+
+def _error_message(exc: BaseException, token: str) -> str:
+    """Однострочное сообщение об ошибке без токена.
+
+    ``GitHubError`` уже усекает тело ответа до 400 символов в своём
+    сообщении, поэтому при усечении до редакции токен на границе уцелел бы
+    префиксом. Здесь сообщение собирается из ПОЛНОГО тела, сначала
+    редактируется, и только потом усекается.
+    """
+    if isinstance(exc, mr.GitHubError):
+        return (
+            f"GitHub API {exc.status} for {exc.url}: "
+            f"{_redact(exc.body, token)[:400]}"
+        )
+    return _redact(str(exc), token)
+
+
+def _invalid_token(token: str) -> bool:
+    """Непригодный для HTTP-заголовка токен: управляющие символы (\\n, \\r)."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token)
 
 
 class NoPublishGitHub(mr.GitHub):
@@ -39,6 +70,22 @@ class NoPublishGitHub(mr.GitHub):
         self.suppressed.append({"path": path, "payload": data})
         return {}
 
+    def get_pull(self, repo: str, number: int) -> dict[str, Any]:
+        """Прочитать PR и провалидировать вложенную форму ``head``.
+
+        Без этой проверки кривой payload (``{"head": "oops"}``) падал бы
+        ``AttributeError`` внутри ``review_pull``; здесь это доменная ошибка.
+        """
+        data = super().get_pull(repo, number)
+        head = data.get("head")
+        if (
+            not isinstance(head, dict)
+            or not isinstance(head.get("sha"), str)
+            or not head.get("sha")
+        ):
+            raise mr.ReviewError(f"malformed PR payload for {repo}#{number}: head")
+        return data
+
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
@@ -53,9 +100,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--issue-number", type=int, default=0)
     args = parser.parse_args(argv)
 
-    token = os.environ.get("GH_TOKEN", "")
+    token = os.environ.get("GH_TOKEN", "").strip()
     if not token:
         print("local_precheck: GH_TOKEN is not set", file=sys.stderr)
+        return 2
+    if _invalid_token(token):
+        # Значение токена не печатаем: сообщение нейтрально.
+        print("local_precheck: invalid GH_TOKEN", file=sys.stderr)
         return 2
     gh = NoPublishGitHub(token)
     try:
@@ -75,13 +126,18 @@ def main(argv: list[str]) -> int:
             issue_number=args.issue_number,
             run_url="local://precheck",
         )
-    except (mr.GitHubError, mr.ReviewError) as exc:
-        # Garbage token / API failure / read error: same single concise error
-        # format as the missing-token guard, never the token itself. Writes are
-        # captured by NoPublishGitHub, so nothing was published.
-        message = str(exc)
-        if gh.token:
-            message = message.replace(gh.token, "***")
+    except (
+        mr.GitHubError,
+        mr.ReviewError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
+        # Доменные ошибки и сырые транспортные сбои (TimeoutError и
+        # ConnectionResetError - это OSError, IncompleteRead -
+        # http.client.HTTPException): один сжатый формат, без трейсбека.
+        # Токен никогда не печатается. Записи перехвачены NoPublishGitHub,
+        # поэтому ничего не опубликовано.
+        message = _error_message(exc, gh.token)
         print(f"local_precheck: GitHub API error: {message}", file=sys.stderr)
         return 2
     print(
