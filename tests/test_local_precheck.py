@@ -1,7 +1,7 @@
 """Тесты локального precheck meta-review (fah-verify).
 
 Инварианты:
-- NoPublishGitHub перехватывает ЛЮБУЮ запись на choke point ``GitHub.post``
+- NoPublishGitHub перехватывает ЛЮБУЮ запись на choke point ``GitHub.request``
   (check run, комментарий и будущие publish-пути), ничего не отправляя;
 - чтения остаются настоящими методами ``meta_review.GitHub``;
 - CLI (``main``) реально подключает NoPublishGitHub и печатает перехваченное.
@@ -62,6 +62,32 @@ class NoPublishGitHubTest(unittest.TestCase):
         self.assertEqual(check_payload["name"], local_precheck.mr.CHECK_RUN_NAME)
         self.assertEqual(check_payload["conclusion"], "success")
         self.assertEqual(check_payload["output"]["title"], "meta-review: approve")
+
+    def test_direct_non_get_request_is_suppressed(self) -> None:
+        # post - не единственный путь к request(): прямой request("POST"/
+        # "PATCH", ...) тоже не должен уйти в сеть (fail-closed).
+        gh = local_precheck.NoPublishGitHub("dummy-token")
+        with mock.patch.object(
+            local_precheck.mr.GitHub, "request", return_value={"sent": True}
+        ) as request:
+            self.assertEqual(gh.request("POST", "/repos/o/r/x", {"a": 1}), {})
+            self.assertEqual(gh.request("patch", "/repos/o/r/x", {"b": 2}), {})
+            self.assertEqual(gh.request("GET", "/repos/o/r/x"), {"sent": True})
+        request.assert_called_once_with("GET", "/repos/o/r/x", None)
+        self.assertEqual(
+            [entry["method"] for entry in gh.suppressed], ["POST", "PATCH"]
+        )
+
+    def test_suppressed_payload_is_copied_and_kwargs_recorded(self) -> None:
+        # Payload хранится копией (мутация вызывающим кодом после вызова не
+        # меняет отчёт), а kwargs записываются вместе с ним.
+        gh = local_precheck.NoPublishGitHub("dummy-token")
+        payload = {"body": "x"}
+        gh.post("/repos/o/r/issues/1/comments", payload, allow_invalid_json=True)
+        payload["body"] = "mutated"
+        entry = gh.suppressed[0]
+        self.assertEqual(entry["payload"], {"body": "x"})
+        self.assertEqual(entry["kwargs"], {"allow_invalid_json": True})
 
     def test_read_methods_stay_real(self) -> None:
         # Подавляются только записи: сами чтения наследуются от настоящего
@@ -443,9 +469,15 @@ class GitHubApiErrorTest(unittest.TestCase):
                 self.assertEqual(gh.suppressed, [])
                 self.assertNotIn("Traceback", err)
                 self.assertNotIn(self.TOKEN, err)
-                self.assertTrue(
-                    err.startswith("local_precheck: GitHub API error: "), err
+                # «GitHub API error» - только для настоящего ответа GitHub;
+                # ReviewError мог прийти из LLM-маршрута, транспортный сбой -
+                # вообще не ответ API: у них нейтральный префикс.
+                prefix = (
+                    "local_precheck: GitHub API error: "
+                    if isinstance(exc, local_precheck.mr.GitHubError)
+                    else "local_precheck: error: "
                 )
+                self.assertTrue(err.startswith(prefix), err)
 
     def test_local_oserror_is_not_masked_as_github_api_error(self) -> None:
         # FileNotFoundError - подкласс OSError, но это локальный I/O-сбой,
@@ -490,6 +522,76 @@ class GitHubApiErrorTest(unittest.TestCase):
         for i in range(1, len(token)):
             self.assertNotIn(token[:i], err, f"leaked token prefix {token[:i]!r}")
         self.assertIn("***", err)
+
+    def test_multiline_error_is_collapsed_to_one_line(self) -> None:
+        # GitHubError.body - сырое тело ответа с переводами строк: сообщение
+        # должно остаться одной строкой (формат + защита от инъекции в лог).
+        exc = local_precheck.mr.GitHubError(
+            500,
+            '{\n  "message": "boom",\n  "hint": "second"\n}',
+            "https://api.github.com/repos/o/r/pulls/36",
+        )
+        rc, out, err, gh = self._run_with_read_error(exc)
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(gh.suppressed, [])
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("\n", err.strip())
+        self.assertIn("boom", err)
+        self.assertIn("second", err)
+
+    def test_llm_keys_echoed_by_upstream_are_redacted(self) -> None:
+        # Редактируется не только GH_TOKEN: LLM-ключи тоже.
+        review_key, subq_key = "rv-secret-123", "sq-secret-456"
+        exc = local_precheck.mr.ReviewError(
+            f"LLM auth failed: {review_key} / {subq_key}"
+        )
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                os,
+                "environ",
+                {
+                    "GH_TOKEN": "dummy-token",
+                    "REVIEW_API_KEY": review_key,
+                    "SUBQ_API_KEY": subq_key,
+                },
+            ),
+            mock.patch.object(local_precheck.mr, "review_pull", side_effect=exc),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+        self.assertEqual(rc, 2)
+        text = err.getvalue()
+        self.assertNotIn(review_key, text)
+        self.assertNotIn(subq_key, text)
+        self.assertIn("***", text)
+        self.assertTrue(text.startswith("local_precheck: error: "), text)
+
+
+class SurrogateOutputTest(unittest.TestCase):
+    class StrictUtf8Stream(io.StringIO):
+        def write(self, s: str) -> int:
+            # Реальный UTF-8 stdout падает на lone surrogate.
+            s.encode("utf-8")
+            return super().write(s)
+
+    def test_surrogate_in_result_does_not_crash_stdout(self) -> None:
+        out = self.StrictUtf8Stream()
+        with (
+            mock.patch.object(
+                local_precheck.mr,
+                "review_pull",
+                return_value={"verdict": "reject", "reasons": ["bad \ud800"]},
+            ),
+            mock.patch.dict(os.environ, {"GH_TOKEN": "dummy-token"}),
+            redirect_stdout(out),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+
+        self.assertEqual(rc, 0)
+        self.assertIn("\\ud800", out.getvalue())
 
 
 if __name__ == "__main__":

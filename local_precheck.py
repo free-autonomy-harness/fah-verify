@@ -2,7 +2,7 @@
 """Run meta_review.review_pull locally WITHOUT publishing to GitHub.
 
 Reads (PR, files, diff, issues) go through the real GitHub API using
-GH_TOKEN; writes are captured at the GitHub.post choke point instead of sent.
+GH_TOKEN; writes are captured at the GitHub.request choke point instead of sent.
 
 Usage:
   local_precheck.py <owner/repo> <pr> [--stream N] [--fallback-streams X]
@@ -26,27 +26,45 @@ import meta_review as mr  # noqa: E402
 REDACTED = "***"
 
 
-def _redact(text: str, token: str) -> str:
-    """Заменить токен на ``***``; пустой токен ничего не меняет."""
-    if token:
-        return text.replace(token, REDACTED)
+def _redact(text: str, *secrets: str) -> str:
+    """Заменить каждый непустой секрет на ``***``."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, REDACTED)
     return text
 
 
-def _error_message(exc: BaseException, token: str) -> str:
-    """Однострочное сообщение об ошибке без токена.
+def _error_message(exc: BaseException, *secrets: str) -> str:
+    """Однострочное сообщение об ошибке без секретов.
 
     ``GitHubError`` уже усекает тело ответа до 400 символов в своём
     сообщении, поэтому при усечении до редакции токен на границе уцелел бы
     префиксом. Здесь сообщение собирается из ПОЛНОГО тела, сначала
     редактируется, и только потом усекается.
+
+    Тело ответа GitHub и тексты LLM-ошибок могут содержать переводы строк:
+    сообщение схлопывается в одну строку, чтобы не ломать формат и не давать
+    инъекцию в лог.
     """
     if isinstance(exc, mr.GitHubError):
-        return (
+        message = (
             f"GitHub API {exc.status} for {exc.url}: "
-            f"{_redact(exc.body, token)[:400]}"
+            f"{_redact(exc.body, *secrets)[:400]}"
         )
-    return _redact(str(exc), token)
+    else:
+        message = _redact(str(exc), *secrets)
+    return " ".join(message.split())
+
+
+def _safe_text(text: str) -> str:
+    """Текст, безопасный для печати в UTF-8-поток.
+
+    ``json.dumps(..., ensure_ascii=False)`` сохраняет lone surrogate'ы из
+    враждебного payload как есть; печать такого текста в UTF-8-поток падает
+    ``UnicodeEncodeError`` уже вне try/except. Экранируем только то, что не
+    кодируется (``\\ud800``), читаемый текст (кириллица) не трогаем.
+    """
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _invalid_token(token: str) -> bool:
@@ -67,20 +85,37 @@ def _invalid_token(token: str) -> bool:
 
 
 class NoPublishGitHub(mr.GitHub):
-    """Real read client; every write is captured at the ``post`` choke point.
+    """Real read client; every write is captured at the ``request`` choke point.
 
-    ``meta_review.GitHub`` sends all publications (check run, comment and any
-    future write path) through ``post``. Overriding that one method keeps the
-    precheck fail-closed without enumerating individual publish methods.
+    ``meta_review.GitHub`` sends all publications through ``request`` (via
+    ``post``), but a future write path could call ``request`` directly.
+    Overriding ``request`` keeps the precheck fail-closed: anything that is
+    not a GET is suppressed without being sent.
     """
 
     def __init__(self, token: str) -> None:
         super().__init__(token)
         self.suppressed: list[dict[str, Any]] = []
 
+    def request(
+        self, method: str, path: str, data: Any = None, **kwargs: Any
+    ) -> Any:
+        if method.upper() != "GET":
+            self.suppressed.append(
+                {
+                    "method": method.upper(),
+                    "path": path,
+                    # Копия, не ссылка: вызывающий код может мутировать
+                    # payload после вызова, а отчёт должен хранить отправленное.
+                    "payload": dict(data) if isinstance(data, dict) else data,
+                    "kwargs": dict(kwargs),
+                }
+            )
+            return {}
+        return super().request(method, path, data, **kwargs)
+
     def post(self, path: str, data: Any = None, **kwargs: Any) -> Any:
-        self.suppressed.append({"path": path, "payload": data})
-        return {}
+        return self.request("POST", path, data, **kwargs)
 
     def get_pull(self, repo: str, number: int) -> dict[str, Any]:
         """Прочитать PR и провалидировать вложенную форму ``head`` и ``base``.
@@ -127,14 +162,20 @@ def main(argv: list[str]) -> int:
         print("local_precheck: invalid GH_TOKEN", file=sys.stderr)
         return 2
     gh = NoPublishGitHub(token)
+    # Секреты, которые могут попасть в текст ошибки (эхо upstream, отладочная
+    # строка LLM-клиента): редактируем все, не только GH_TOKEN.
+    llm_keys = (
+        os.environ.get("REVIEW_API_KEY", ""),
+        os.environ.get("SUBQ_API_KEY", ""),
+    )
+    secrets = (gh.token, *llm_keys)
     try:
         result = mr.review_pull(
             gh,
             repo=args.repo,
             pr_number=args.pr,
             head_sha_hint=args.head_sha,
-            review_api_key=os.environ.get("REVIEW_API_KEY", "")
-            or os.environ.get("SUBQ_API_KEY", ""),
+            review_api_key=llm_keys[0] or llm_keys[1],
             model=os.environ.get("REVIEW_MODEL", mr.DEFAULT_MODEL),
             stream=args.stream,
             fallback_streams=args.fallback_streams,
@@ -154,16 +195,23 @@ def main(argv: list[str]) -> int:
         # Доменные ошибки и транспортные сбои сети (TimeoutError и
         # ConnectionError - подклассы OSError, IncompleteRead -
         # http.client.HTTPException): один сжатый формат, без трейсбека.
-        # Токен никогда не печатается. Записи перехвачены NoPublishGitHub,
+        # Секреты никогда не печатаются. Записи перехвачены NoPublishGitHub,
         # поэтому ничего не опубликовано.
-        message = _error_message(exc, gh.token)
-        print(f"local_precheck: GitHub API error: {message}", file=sys.stderr)
+        message = _error_message(exc, *secrets)
+        # «GitHub API error» - только для настоящего ответа GitHub API;
+        # ReviewError мог прийти из LLM-маршрута, поэтому префикс нейтральный.
+        prefix = (
+            "GitHub API error"
+            if isinstance(exc, mr.GitHubError)
+            else "error"
+        )
+        print(f"local_precheck: {prefix}: {message}", file=sys.stderr)
         return 2
     except OSError as exc:
         # Прочий OSError - это локальный I/O-сбой (например, FileNotFoundError
         # из вспомогательного файла или subprocess), а не ответ GitHub API:
         # не маскируем его под сетевую ошибку, но формат и rc те же.
-        message = _error_message(exc, gh.token)
+        message = _error_message(exc, *secrets)
         print(f"local_precheck: error: {message}", file=sys.stderr)
         return 2
     # NoPublishGitHub перехватывает все публикации, поэтому review_pull
@@ -172,10 +220,12 @@ def main(argv: list[str]) -> int:
     result["check_posted"] = False
     result["comment_posted"] = False
     print(
-        json.dumps(
-            {"result": result, "suppressed_publications": gh.suppressed},
-            ensure_ascii=False,
-            indent=2,
+        _safe_text(
+            json.dumps(
+                {"result": result, "suppressed_publications": gh.suppressed},
+                ensure_ascii=False,
+                indent=2,
+            )
         )
     )
     return 0
