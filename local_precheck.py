@@ -53,7 +53,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--issue-number", type=int, default=0)
     args = parser.parse_args(argv)
 
-    gh = NoPublishGitHub(os.environ["GH_TOKEN"])
+    token = os.environ.get("GH_TOKEN", "")
+    if not token:
+        print("local_precheck: GH_TOKEN is not set", file=sys.stderr)
+        return 2
+    gh = NoPublishGitHub(token)
     result = mr.review_pull(
         gh,
         repo=args.repo,

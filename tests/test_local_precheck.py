@@ -13,7 +13,7 @@ import json
 import os
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -111,6 +111,28 @@ class MainWiringTest(unittest.TestCase):
             ["/repos/free-autonomy-harness/fah-verify/issues/36/comments",
              "/repos/free-autonomy-harness/fah-verify/check-runs"],
         )
+
+
+class MissingTokenTest(unittest.TestCase):
+    def test_missing_gh_token_fails_closed_without_traceback(self) -> None:
+        # env-missing-gh-token: без GH_TOKEN - понятная ошибка и rc=2,
+        # без KeyError/трейсбека и без единой публикации.
+        env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(local_precheck.mr, "review_pull") as review_pull,
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+
+        self.assertEqual(rc, 2)
+        self.assertIn("GH_TOKEN", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertNotIn("KeyError", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        review_pull.assert_not_called()
 
 
 if __name__ == "__main__":
