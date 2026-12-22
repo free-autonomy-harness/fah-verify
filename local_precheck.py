@@ -58,22 +58,32 @@ def main(argv: list[str]) -> int:
         print("local_precheck: GH_TOKEN is not set", file=sys.stderr)
         return 2
     gh = NoPublishGitHub(token)
-    result = mr.review_pull(
-        gh,
-        repo=args.repo,
-        pr_number=args.pr,
-        head_sha_hint=args.head_sha,
-        review_api_key=os.environ.get("REVIEW_API_KEY", "")
-        or os.environ.get("SUBQ_API_KEY", ""),
-        model=os.environ.get("REVIEW_MODEL", mr.DEFAULT_MODEL),
-        stream=args.stream,
-        fallback_streams=args.fallback_streams,
-        requested_mode=args.mode,
-        channel_id=args.channel_id,
-        issue_repo=args.issue_repo,
-        issue_number=args.issue_number,
-        run_url="local://precheck",
-    )
+    try:
+        result = mr.review_pull(
+            gh,
+            repo=args.repo,
+            pr_number=args.pr,
+            head_sha_hint=args.head_sha,
+            review_api_key=os.environ.get("REVIEW_API_KEY", "")
+            or os.environ.get("SUBQ_API_KEY", ""),
+            model=os.environ.get("REVIEW_MODEL", mr.DEFAULT_MODEL),
+            stream=args.stream,
+            fallback_streams=args.fallback_streams,
+            requested_mode=args.mode,
+            channel_id=args.channel_id,
+            issue_repo=args.issue_repo,
+            issue_number=args.issue_number,
+            run_url="local://precheck",
+        )
+    except (mr.GitHubError, mr.ReviewError) as exc:
+        # Garbage token / API failure / read error: same single concise error
+        # format as the missing-token guard, never the token itself. Writes are
+        # captured by NoPublishGitHub, so nothing was published.
+        message = str(exc)
+        if gh.token:
+            message = message.replace(gh.token, "***")
+        print(f"local_precheck: GitHub API error: {message}", file=sys.stderr)
+        return 2
     print(
         json.dumps(
             {"result": result, "suppressed_publications": gh.suppressed},

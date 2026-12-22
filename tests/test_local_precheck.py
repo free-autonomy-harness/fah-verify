@@ -135,5 +135,77 @@ class MissingTokenTest(unittest.TestCase):
         review_pull.assert_not_called()
 
 
+class GitHubApiErrorTest(unittest.TestCase):
+    """Мусорный токен/сбой GitHub API: rc=2, один формат, без публикаций."""
+
+    TOKEN = "secret-token"
+
+    def _run_with_read_error(
+        self, exc: Exception
+    ) -> tuple[int, str, str, local_precheck.NoPublishGitHub]:
+        clients: list[local_precheck.NoPublishGitHub] = []
+
+        class FailingGitHub(local_precheck.NoPublishGitHub):
+            def __init__(self, token: str) -> None:
+                super().__init__(token)
+                clients.append(self)
+
+            def get_pull(self, repo: str, number: int) -> dict:
+                raise exc
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(local_precheck, "NoPublishGitHub", FailingGitHub),
+            mock.patch.dict(os.environ, {"GH_TOKEN": self.TOKEN}),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+        return rc, out.getvalue(), err.getvalue(), clients[0]
+
+    def test_read_errors_fail_closed_without_traceback(self) -> None:
+        # 401 от мусорного GH_TOKEN и прочие сбои чтения: понятная ошибка в
+        # stderr, rc=2, без трейсбека, токена и единой публикации.
+        cases = {
+            "401": local_precheck.mr.GitHubError(
+                401,
+                '{"message": "Bad credentials"}',
+                "https://api.github.com/repos/o/r/pulls/36",
+            ),
+            "403": local_precheck.mr.GitHubError(
+                403, "rate limited", "https://api.github.com/repos/o/r/pulls/36"
+            ),
+            "500": local_precheck.mr.GitHubError(
+                500, "boom", "https://api.github.com/repos/o/r/pulls/36"
+            ),
+            "review": local_precheck.mr.ReviewError(
+                "network error for https://api.github.com: timed out"
+            ),
+        }
+        for name, exc in cases.items():
+            with self.subTest(name=name):
+                rc, out, err, gh = self._run_with_read_error(exc)
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertEqual(gh.suppressed, [])
+                self.assertNotIn("Traceback", err)
+                self.assertNotIn(self.TOKEN, err)
+                self.assertTrue(
+                    err.startswith("local_precheck: GitHub API error: "), err
+                )
+
+    def test_token_echoed_by_upstream_is_redacted(self) -> None:
+        exc = local_precheck.mr.GitHubError(
+            401,
+            f'{{"message": "bad {self.TOKEN}"}}',
+            "https://api.github.com/repos/o/r/pulls/36",
+        )
+        rc, _, err, gh = self._run_with_read_error(exc)
+        self.assertEqual(rc, 2)
+        self.assertEqual(gh.suppressed, [])
+        self.assertNotIn(self.TOKEN, err)
+        self.assertIn("***", err)
+
+
 if __name__ == "__main__":
     unittest.main()
