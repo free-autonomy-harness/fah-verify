@@ -4778,16 +4778,130 @@ class HardeningRegressionTest(unittest.TestCase):
         self.assertEqual(meta_review.extract_issue_number(pr, KERNEL_REPO), 42)
 
     def test_issue_number_body_must_be_anchored_to_repo(self) -> None:
-        pr = make_kernel_pr(
-            body="See https://github.com/other/repo/issues/7",
-            head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
-        )
-        self.assertIsNone(meta_review.extract_issue_number(pr, KERNEL_REPO))
+        # Чужой owner не «игнорируется»: явный отказ до любого GET.
+        for body in (
+            "See https://github.com/other/repo/issues/7",
+            "See other/repo#7",
+        ):
+            with self.subTest(body=body):
+                pr = make_kernel_pr(
+                    body=body,
+                    head={
+                        "sha": HEAD_SHA,
+                        "ref": "misc",
+                        "repo": {"full_name": KERNEL_REPO},
+                    },
+                )
+                with self.assertRaises(meta_review.ReviewError) as ctx:
+                    meta_review.extract_issue_number(pr, KERNEL_REPO)
+                self.assertIn("foreign owner", str(ctx.exception))
         pr = make_kernel_pr(
             body=f"See https://github.com/{KERNEL_REPO}/issues/7",
             head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
         )
         self.assertEqual(meta_review.extract_issue_number(pr, KERNEL_REPO), 7)
+
+    # M5: cross-repo issue -- резолв по явной ссылке из body.
+    def test_issue_ref_cross_repo_forms(self) -> None:
+        cross = "free-autonomy-harness/fah-work"
+        for body in (
+            f"Closes {cross}#42",
+            f"Closes https://github.com/{cross}/issues/42",
+            # URL и owner/repo#N одной и той же issue -- не неоднозначность.
+            f"Closes {cross}#42\nIssue: https://github.com/{cross}/issues/42",
+        ):
+            with self.subTest(body=body):
+                ref = meta_review.extract_issue_ref(make_kernel_pr(body=body), KERNEL_REPO)
+                self.assertEqual((ref.repo, ref.number), (cross, 42))
+
+    def test_issue_ref_cross_repo_review_fetches_that_repo(self) -> None:
+        cross = "free-autonomy-harness/fah-work"
+        pr = make_kernel_pr(
+            body=f"Closes {cross}#42",
+            head={
+                "sha": HEAD_SHA,
+                "ref": "harness/issue-42-continue",
+                "repo": {"full_name": KERNEL_REPO},
+            },
+        )
+        gh = FakeGH(
+            pr=pr,
+            files=["publish/run.py"],
+            diff=make_diff_section("publish/run.py", 400),
+            issues_by_repo={(cross, 42): {"title": "T", "body": "B"}},
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        # GET ушёл в репозиторий ссылки, а не в репозиторий PR.
+        self.assertEqual(gh.issue_calls, [(cross, 42)])
+        self.assertEqual(result["issue_repo"], cross)
+        self.assertEqual(result["issue_number"], 42)
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(len(calls), 1)
+
+    def test_issue_ref_two_different_refs_are_rejected(self) -> None:
+        for body in (
+            # разные репозитории
+            "free-autonomy-harness/fah-core#42 free-autonomy-harness/fah-work#42",
+            # разные номера
+            "free-autonomy-harness/fah-core#42 free-autonomy-harness/fah-core#43",
+            "https://github.com/free-autonomy-harness/fah-core/issues/42 "
+            "free-autonomy-harness/fah-work#43",
+        ):
+            with self.subTest(body=body):
+                with self.assertRaises(meta_review.ReviewError) as ctx:
+                    meta_review.extract_issue_ref(make_kernel_pr(body=body), KERNEL_REPO)
+                self.assertIn("ambiguous", str(ctx.exception))
+
+    def test_issue_ref_branch_conflict_is_rejected(self) -> None:
+        pr = make_kernel_pr(body="Closes free-autonomy-harness/fah-work#7")
+        with self.assertRaises(meta_review.ReviewError) as ctx:
+            meta_review.extract_issue_ref(pr, KERNEL_REPO)
+        self.assertIn("branch says 42", str(ctx.exception))
+
+    def test_issue_ref_absent_stays_fail_closed(self) -> None:
+        pr = make_kernel_pr(
+            body="no link",
+            head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
+        )
+        self.assertIsNone(meta_review.extract_issue_ref(pr, KERNEL_REPO))
+
+    def test_issue_ref_shorthand_stays_in_pr_repo(self) -> None:
+        # Ветка приоритетнее shorthand (прежнее поведение), репо -- PR.
+        ref = meta_review.extract_issue_ref(
+            make_kernel_pr(body="Closes #42"), KERNEL_REPO
+        )
+        self.assertEqual((ref.repo, ref.number), (KERNEL_REPO, 42))
+        # Без ветки shorthand -- единственный сигнал, тоже репо PR.
+        pr = make_kernel_pr(
+            body="Closes #7",
+            head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
+        )
+        ref = meta_review.extract_issue_ref(pr, KERNEL_REPO)
+        self.assertEqual((ref.repo, ref.number), (KERNEL_REPO, 7))
+        # Несколько разных shorthand без других сигналов -- неоднозначно.
+        pr = make_kernel_pr(
+            body="Closes #7, related #8",
+            head={"sha": HEAD_SHA, "ref": "misc", "repo": {"full_name": KERNEL_REPO}},
+        )
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.extract_issue_ref(pr, KERNEL_REPO)
+
+    def test_issue_ref_foreign_owner_fails_before_llm(self) -> None:
+        gh = FakeGH(
+            pr=make_kernel_pr(body="Closes other/repo#42"),
+            files=["publish/run.py"],
+            diff=make_diff_section("publish/run.py", 400),
+        )
+        llm, calls = self._llm()
+        result = meta_review.review_pull(
+            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(gh.issue_calls, [])
+        self.assertEqual(calls, [])
 
     def test_issue_number_ambiguity_is_rejected(self) -> None:
         pr = make_kernel_pr(
