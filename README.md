@@ -208,8 +208,8 @@ Review PR получает только имя через `secrets[steps.review-
 
 | Параметр | Workflow env (`meta-review.yml`) | Script defaults (`meta_review.py`) |
 |---|---|---|
-| legacy primary, `REVIEW_MODEL` | `vars.REVIEW_MODEL` или `nvidia/nemotron-3.5-super-vl-120b-a12b` | `minimaxai/minimax-m3.1-flash` (`DEFAULT_MODEL`) |
-| legacy fallback, `REVIEW_FALLBACK_MODELS` | `thinkingmachines/inkling-2-small` | `minimaxai/minimax-m3.1-flash` |
+| legacy primary, `REVIEW_MODEL` | `vars.REVIEW_MODEL` или `nvidia/nemotron-3.5-super-vl-120b-a12b` | `nvidia/nemotron-3.5-super-vl-120b-a12b` (`DEFAULT_MODEL`) |
+| legacy fallback, `REVIEW_FALLBACK_MODELS` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | `nvidia/nemotron-3.5-super-vl-120b-a12b` |
 | попытки, `REVIEW_MAX_ATTEMPTS` | `2` | `2` |
 | бюджет review, `REVIEW_BUDGET_SECONDS` | `1800` с от начала review | `1500` с |
 | timeout попытки, `REVIEW_LLM_TIMEOUT` | `600` с | `600` с |

@@ -790,8 +790,12 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             "${{ vars.REVIEW_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}",
         )
         self.assertEqual(
-            env["REVIEW_FALLBACK_MODELS"], "thinkingmachines/inkling-2-small"
+            env["REVIEW_FALLBACK_MODELS"], "nvidia/nemotron-3.5-super-vl-120b-a12b"
         )
+        # Живой fallback-дефолт workflow -- только Nemotron (владелец
+        # 2026-12-22); чужие NVIDIA-модели не возвращаются.
+        for foreign in ("inkling", "minimax", "glm", "kimi"):
+            self.assertNotIn(foreign, env["REVIEW_FALLBACK_MODELS"])
         self.assertEqual(env["REVIEW_MAX_ATTEMPTS"], "2")
         self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "1800")
         self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "600")
