@@ -376,6 +376,30 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn("stream", inputs)
         self.assertIn("fallback_streams", inputs)
 
+    def test_manual_stream_input_forces_lease_stream(self) -> None:
+        """Ручной workflow_dispatch с inputs.stream: поток авторитетен.
+
+        repository_dispatch payload остаётся предпочтением: force
+        выставляется только для workflow_dispatch, и lease получает
+        --force-stream. Номер потока не хардкодится -- только из input.
+        """
+        doc = _workflow()
+        resolve = _step(doc, "Resolve PR coordinates")
+        run = resolve["run"]
+        self.assertIn('if [ "$EVENT_NAME" = "workflow_dispatch" ]', run)
+        self.assertIn('force_stream="$MANUAL_STREAM"', run)
+        self.assertIn("printf 'force_stream=%s\\n'", run)
+        stream_step = _step(doc, "Select review stream")
+        self.assertEqual(
+            stream_step["env"]["FORCE_STREAM"],
+            "${{ steps.pr.outputs.force_stream }}",
+        )
+        self.assertIn(
+            'force_args+=(--force-stream "$FORCE_STREAM")', stream_step["run"]
+        )
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("--force-stream 5", text)
+
     def test_reviewer_key_selector_uses_explicit_allowlist(self) -> None:
         """Reviewer-цепочка: только явные имена секретов, без дампа."""
         selector = _step(_workflow(), "Select reviewer key (declarative chain)")
@@ -1012,6 +1036,38 @@ class ResolveCoordinatesScriptTest(unittest.TestCase):
         proc, _ = self._run(EVENT_NAME="pull_request")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("unsupported event", proc.stderr)
+
+    def test_manual_stream_sets_force_only_for_workflow_dispatch(self) -> None:
+        # Ручной запуск с явным inputs.stream: force_stream=5 (lease займёт
+        # именно поток 5). repository_dispatch payload остаётся
+        # предпочтением: force пуст, поведение прежнее.
+        manual = {
+            "EVENT_NAME": "workflow_dispatch",
+            "MANUAL_REPO": "free-autonomy-harness/fah-work",
+            "MANUAL_PR": "7",
+            "MANUAL_SHA": "",
+            "MANUAL_MODE": "auto",
+            "MANUAL_CHANNEL_ID": "",
+            "MANUAL_ISSUE_REPO": "",
+            "MANUAL_ISSUE_NUMBER": "",
+            "MANUAL_STREAM": "5",
+            "MANUAL_FALLBACK_STREAMS": "",
+        }
+        proc, outputs = self._run(**manual)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("stream=5", outputs)
+        self.assertIn("force_stream=5", outputs)
+
+        # Dispatch/merger payload: force не выставляется.
+        proc, outputs = self._run(DISPATCH_STREAM="5")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("stream=5", outputs)
+        self.assertIn("force_stream=\n", outputs)
+
+        # Ручной запуск без stream: прежний lowest-free, force пуст.
+        proc, outputs = self._run(**{**manual, "MANUAL_STREAM": ""})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("force_stream=\n", outputs)
 
 
 class MetaReviewTaskArtifactTest(unittest.TestCase):

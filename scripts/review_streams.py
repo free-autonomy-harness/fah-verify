@@ -63,6 +63,9 @@ id потоков, без аппроксимаций:
   и берёт следующий свободный поток (``resolve_lease_race``);
 - payload-поток от dispatcher'а — предпочтение, а не авторитет: ревьюер
   берёт lowest free по свежим lease'ам (аудит ``stream_source``);
+  исключение — ручной workflow_dispatch с явным inputs.stream:
+  ``force_stream`` авторитетен (``stream_source=forced``), занят/
+  неизвестен — явная ошибка без подмены другим потоком;
 - выбор потока выполняет и dispatcher (best-effort, fail-soft при ошибке
   API), и ревьюер (авторитетно, fail-closed: нельзя ни промолчать о
   занятости, ни занять чужой поток).
@@ -1455,6 +1458,46 @@ def _validated_key_limits(
     return limits, counts
 
 
+def _key_busy_note(
+    limits: Mapping[str, int] | None, key_busy: Mapping[str, int]
+) -> str:
+    """Audit-хвост «keys busy/limit» для capacity-ошибок (только имена)."""
+    if limits is None:
+        return ""
+    return "; keys busy/limit: " + ", ".join(
+        f"{name} {key_busy.get(name, 0)}/{limits[name]}"
+        for name in sorted(limits)
+    )
+
+
+def _stream_available(
+    stream: ReviewStream,
+    busy: set[int],
+    limits: Mapping[str, int] | None,
+    key_busy: Mapping[str, int],
+    identity: Mapping[str, str] | None,
+) -> bool:
+    """Доступен ли поток: не занят lease'ом и ключ не исчерпал лимит.
+
+    Единая проверка для lowest-free выбора и force-потока ручного теста:
+    занятый поток или исчерпанный ключ делает поток недоступным, а не
+    поводом подменить его другим.
+    """
+    if stream.stream_id in busy:
+        return False
+    if limits is None:
+        return True
+    name = stream_key_env(stream)
+    canonical = str(identity.get(name) or name) if identity is not None else name
+    limit = limits.get(canonical)
+    if limit is None:
+        raise StreamConfigError(
+            f"stream {stream.stream_id}: key {canonical} has no "
+            "declarative limit"
+        )
+    return key_busy.get(canonical, 0) < limit
+
+
 def select_stream(
     busy_stream_ids: Iterable[int],
     streams: Sequence[ReviewStream] | None = None,
@@ -1487,21 +1530,7 @@ def select_stream(
     limits, key_busy = _validated_key_limits(key_limits, busy_key_counts)
 
     def available(stream: ReviewStream) -> bool:
-        if stream.stream_id in busy:
-            return False
-        if limits is None:
-            return True
-        name = stream_key_env(stream)
-        canonical = (
-            str(identity.get(name) or name) if identity is not None else name
-        )
-        limit = limits.get(canonical)
-        if limit is None:
-            raise StreamConfigError(
-                f"stream {stream.stream_id}: key {canonical} has no "
-                "declarative limit"
-            )
-        return key_busy.get(canonical, 0) < limit
+        return _stream_available(stream, busy, limits, key_busy, identity)
 
     for stream in ordered:
         if available(stream) and stream_provider(stream) == "subq":
@@ -1510,20 +1539,41 @@ def select_stream(
         if available(stream):
             return stream.stream_id
     known = ", ".join(str(s.stream_id) for s in ordered)
-    key_note = ""
-    if limits is not None:
-        key_note = (
-            "; keys busy/limit: "
-            + ", ".join(
-                f"{name} {key_busy.get(name, 0)}/{limits[name]}"
-                for name in sorted(limits)
-            )
-        )
     raise StreamCapacityError(
         "all review streams are busy "
-        f"(occupied: {sorted(busy)}; known streams: {known}{key_note}); "
+        f"(occupied: {sorted(busy)}; known streams: {known}"
+        f"{_key_busy_note(limits, key_busy)}); "
         "no free stream — выбор невозможен, нужен свободный поток"
     )
+
+
+def _normalize_single_stream(value: Any, *, field: str) -> int | None:
+    """Нормализовать одиночный номер потока (payload/force) без трейсбеков.
+
+    ``None`` и пустая строка → ``None`` (значение не задано); строка —
+    comma-list ровно из одного номера (общий строгий ``parse_stream_ids``);
+    ``bool``/нечисловой объект/``inf``/``nan`` — ``StreamConfigError``,
+    а не ``ValueError``/``OverflowError``.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, str):
+        parsed = parse_stream_ids(value)
+        if parsed is None or len(parsed) != 1:
+            raise StreamConfigError(
+                f"invalid {field} {value!r}: expected a single stream number"
+            )
+        return parsed[0]
+    if isinstance(value, bool):
+        raise StreamConfigError(
+            f"invalid {field} {value!r}: expected an integer"
+        )
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise StreamConfigError(
+            f"invalid {field} {value!r}: expected an integer"
+        ) from exc
 
 
 def select_review_stream(
@@ -1534,6 +1584,7 @@ def select_review_stream(
     key_limits: Mapping[str, int] | None = None,
     busy_key_counts: Mapping[str, int] | None = None,
     identity: Mapping[str, str] | None = None,
+    force_stream: int | str | None = None,
 ) -> dict[str, Any]:
     """Выбор потока по ФАКТИЧЕСКИ занятым id (lease'и) — без аппроксимаций.
 
@@ -1552,12 +1603,39 @@ def select_review_stream(
       совпал с lowest free, ``stream_source=payload``; если dispatcher
       выбрал занятый/не-минимальный поток, ревьюер берёт lowest free
       (``stream_source=lowest_free``) — свежий список важнее payload;
-    - без payload — ``stream_source=computed``.
+    - без payload — ``stream_source=computed``;
+    - ``force_stream`` (ручной workflow_dispatch с явным inputs.stream) —
+      АВТОРИТЕТЕН: занимается именно он (``stream_source=forced``), если
+      свободен и его ключ не исчерпан. Занят/неизвестен/ключ исчерпан →
+      явная fail-closed ошибка (``StreamCapacityError``/
+      ``StreamConfigError``), без тихой подмены другим потоком. ``None``
+      (default) сохраняет прежнее поведение payload-предпочтения.
     """
     ordered = validate_streams(
         streams if streams is not None else load_streams()
     )
     busy = _busy_ids(busy_stream_ids)
+    limits, key_busy = _validated_key_limits(key_limits, busy_key_counts)
+    normalized_force = _normalize_single_stream(force_stream, field="force stream")
+    if normalized_force is not None:
+        forced = stream_by_id(ordered, normalized_force)
+        if not _stream_available(forced, busy, limits, key_busy, identity):
+            raise StreamCapacityError(
+                f"forced stream {forced.stream_id} is unavailable "
+                f"(occupied: {sorted(busy)}"
+                f"{_key_busy_note(limits, key_busy)}); refusing to silently "
+                "select another stream"
+            )
+        fallbacks = [
+            s.stream_id for s in ordered if s.stream_id != forced.stream_id
+        ]
+        return {
+            "stream": forced.stream_id,
+            "stream_source": "forced",
+            "key_env": stream_key_env(forced),
+            "busy_stream_ids": sorted(busy),
+            "fallback_streams": ",".join(str(s) for s in fallbacks),
+        }
     chosen = select_stream(
         busy,
         ordered,
@@ -1565,31 +1643,10 @@ def select_review_stream(
         busy_key_counts=busy_key_counts,
         identity=identity,
     )
-    normalized_payload: int | None = None
-    if payload_stream is not None and (
-        not isinstance(payload_stream, str) or payload_stream.strip()
-    ):
-        if isinstance(payload_stream, str):
-            parsed = parse_stream_ids(payload_stream)
-            if parsed is None or len(parsed) != 1:
-                raise StreamConfigError(
-                    f"invalid payload stream {payload_stream!r}: "
-                    "expected a single stream number"
-                )
-            normalized_payload = parsed[0]
-        elif isinstance(payload_stream, bool):
-            raise StreamConfigError(
-                f"invalid payload stream {payload_stream!r}: expected an integer"
-            )
-        else:
-            try:
-                normalized_payload = int(payload_stream)
-            except (TypeError, ValueError, OverflowError) as exc:
-                # inf/nan/нечисловой объект: явная конфиг-ошибка, не трейсбек.
-                raise StreamConfigError(
-                    f"invalid payload stream {payload_stream!r}: "
-                    "expected an integer"
-                ) from exc
+    normalized_payload = _normalize_single_stream(
+        payload_stream, field="payload stream"
+    )
+    if normalized_payload is not None:
         stream_by_id(ordered, normalized_payload)  # unknown — StreamConfigError
     if normalized_payload is None:
         source = "computed"

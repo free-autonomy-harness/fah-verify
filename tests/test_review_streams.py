@@ -802,6 +802,79 @@ class SelectReviewStreamTest(unittest.TestCase):
         with self.assertRaises(StreamConfigError):
             select_review_stream(payload_stream="1,2", busy_stream_ids=[])
 
+    def test_force_stream_is_authoritative_when_free(self) -> None:
+        # Факт run 51085933946: payload stream=5 не honored (lowest free 3).
+        # Ручной тест с force_stream обязан занять именно 5, а не lowest.
+        selection = select_review_stream(
+            payload_stream=None, busy_stream_ids=[], force_stream=5
+        )
+        self.assertEqual(selection["stream"], 5)
+        self.assertEqual(selection["stream_source"], "forced")
+        # key_env форсированного потока управляет стартом роутера.
+        self.assertEqual(selection["key_env"], "FREELLMAPI_KEY")
+        self.assertEqual(selection["fallback_streams"], "1,2,3,4,6")
+
+    def test_force_stream_wins_over_payload_preference(self) -> None:
+        selection = select_review_stream(
+            payload_stream=1, busy_stream_ids=[], force_stream=5
+        )
+        self.assertEqual(
+            (selection["stream"], selection["stream_source"]), (5, "forced")
+        )
+        # Строка "5" из workflow input нормализуется так же, как payload.
+        selection = select_review_stream(
+            payload_stream="1", busy_stream_ids=[], force_stream="5"
+        )
+        self.assertEqual(selection["stream"], 5)
+
+    def test_force_busy_stream_fails_closed_without_substitution(self) -> None:
+        # Поток 5 занят: никакого тихого выбора потока 1 -- явная ошибка.
+        with self.assertRaises(StreamCapacityError) as ctx:
+            select_review_stream(
+                payload_stream=None, busy_stream_ids=[5], force_stream=5
+            )
+        message = str(ctx.exception)
+        self.assertIn("forced stream 5", message)
+        self.assertIn("refusing to silently select another stream", message)
+
+    def test_force_stream_respects_key_limit(self) -> None:
+        # Ключ форсированного потока исчерпан -- та же fail-closed ошибка,
+        # а не подмена ключом другого потока.
+        streams = (
+            ReviewStream(1, ("a/b",), "REVIEW_API_KEY"),
+            ReviewStream(5, ("freellmapi/auto",), "FREELLMAPI_KEY"),
+        )
+        with self.assertRaises(StreamCapacityError) as ctx:
+            select_review_stream(
+                payload_stream=None,
+                busy_stream_ids=[],
+                streams=streams,
+                key_limits={"FREELLMAPI_KEY": 1},
+                busy_key_counts={"FREELLMAPI_KEY": 1},
+                force_stream=5,
+            )
+        self.assertIn("FREELLMAPI_KEY 1/1", str(ctx.exception))
+
+    def test_force_invalid_or_unknown_stream_fails_closed(self) -> None:
+        cases = (99, "1,2", True, float("inf"), float("nan"), object())
+        for bad in cases:
+            with self.subTest(bad=repr(bad)[:20]):
+                with self.assertRaises(StreamConfigError):
+                    select_review_stream(
+                        payload_stream=None, busy_stream_ids=[], force_stream=bad
+                    )
+
+    def test_no_force_keeps_payload_preference_semantics(self) -> None:
+        # Дефолт не изменился: payload остаётся предпочтением, а не силой.
+        selection = select_review_stream(payload_stream=5, busy_stream_ids=[])
+        self.assertEqual(
+            (selection["stream"], selection["stream_source"]), (1, "lowest_free")
+        )
+        selection = select_review_stream(payload_stream=5, busy_stream_ids=[1, 2, 3, 4])
+        self.assertEqual(
+            (selection["stream"], selection["stream_source"]), (5, "payload")
+        )
+
 
 class MultiKeyTest(unittest.TestCase):
     """Мульти-ключ: явные имена, fail-closed, ёмкость из конфига, без утечек."""
