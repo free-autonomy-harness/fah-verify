@@ -368,19 +368,36 @@ class GitHub:
         return data
 
     def get_pull_files(self, repo: str, number: int) -> list[dict[str, Any]]:
+        """Все изменённые файлы PR (files API, по 100 на страницу).
+
+        Пагинация жёстко ограничена ``MAX_PR_FILES``: 30 полных страниц по
+        100 = cap, плюс одна проверочная страница, доказывающая, что список
+        закончился ровно на cap, а не продолжался. Сервер, который всегда
+        отдаёт полную страницу (прокси игнорирует ``page``, повторяет
+        страницу, hostile endpoint), получает явную ``ReviewError``, а не
+        бесконечный цикл и не молча «полный» список: ревью неполного набора
+        файлов запрещено.
+        """
         out: list[dict[str, Any]] = []
-        page = 1
-        while True:
+        max_pages = MAX_PR_FILES // 100 + 1
+        for page in range(1, max_pages + 1):
             data = self.get(
                 f"/repos/{repo}/pulls/{number}/files?per_page=100&page={page}"
             )
             if not isinstance(data, list):
                 raise ReviewError("GitHub returned a non-list PR files payload")
             out.extend(item for item in data if isinstance(item, dict))
+            if len(out) > MAX_PR_FILES:
+                raise ReviewError(
+                    f"PR files API returned more than {MAX_PR_FILES} files; "
+                    "refusing to review a partial file list"
+                )
             if len(data) < 100:
-                break
-            page += 1
-        return out
+                return out
+        raise ReviewError(
+            f"PR files API pagination did not end within {max_pages} pages "
+            f"(cap {MAX_PR_FILES} files); refusing to review a partial file list"
+        )
 
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:
         data = self.get(f"/repos/{repo}/issues/{number}")
@@ -976,6 +993,51 @@ def _unescape_git_path(raw: str) -> str:
     return out.decode("utf-8", "replace")
 
 
+# Обратное отображение для _quote_git_path: реальные управляющие символы (и
+# кавычка/обратный слэш) в C-style escape'ы git, а не буквы 'a'/'b'/'t'...
+_GIT_QUOTE_ESCAPES = {
+    chr(value): "\\" + key for key, value in _C_ESCAPES.items()
+}
+
+
+def _quote_git_path(text: str) -> str:
+    """Заквотировать путь как git (core.quotePath=true), если это нужно.
+
+    Зеркало ``_unescape_git_path``: обычный ASCII-путь возвращается как есть,
+    путь с кавычками/обратными слэшами/управляющими или не-ASCII символами
+    оборачивается в кавычки с C-style escape'ами. Синтезированные секции
+    blob-fallback'а строятся из недоверенного ``filename`` files API:
+    сырой перевод строки (или другой разделитель ``str.splitlines``) в имени
+    вставил бы в diff фальшивые строки ``diff --git``/``+++ b/...`` и подорвал
+    бы проверку покрытия манифеста (``content_complete``).
+    """
+    if not any(
+        ch in '"\\' or ch.isspace() or ord(ch) < 0x20 or ord(ch) >= 0x7F
+        for ch in text
+    ):
+        return text
+    out: list[str] = ['"']
+    for ch in text:
+        escaped = _GIT_QUOTE_ESCAPES.get(ch)
+        if escaped is not None:
+            out.append(escaped)
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\{ord(ch):03o}")
+        elif ord(ch) < 0x7F:
+            out.append(ch)
+        else:
+            # Не-ASCII кодируется UTF-8 байтами в octal, как у git; суррогат
+            # (невалидный UTF-8) не роняет ревью: остаётся текстовым escape,
+            # путь не совпадёт с манифестом -> fail-closed.
+            out.append(
+                "".join(
+                    f"\\{b:03o}" for b in ch.encode("utf-8", "backslashreplace")
+                )
+            )
+    out.append('"')
+    return "".join(out)
+
+
 def _section_path(header: str, segment: str) -> str:
     """Имя файла секции: ``+++ b/...`` → ``rename to`` → заголовок ``diff --git``."""
     for line in segment.splitlines():
@@ -994,10 +1056,19 @@ def _section_path(header: str, segment: str) -> str:
         content = content[len("diff --git "):]
     if content.startswith('"'):
         # git квотирует имена со спецсимволами: "a/old name" "b/new name".
-        parts = content.split('" "')
-        if len(parts) == 2:
-            content = parts[1]
-        content = _unescape_git_path(content.strip('"'))
+        # Имена разбираются токенайзером, а не split('" "')+strip('"'):
+        # кавычка внутри имени экранирована как \", и наивная разборка
+        # путала путь ('x"' -> 'x\', 'x" ' -> склейка обоих имён).
+        names = re.findall(r'"(?:\\.|[^"\\])*"', content)
+        if len(names) >= 2:
+            content = names[1]
+        elif names:
+            content = names[0]
+        if len(content) >= 2 and content.startswith('"') and content.endswith('"'):
+            content = content[1:-1]
+        elif content.startswith('"'):
+            content = content[1:]
+        content = _unescape_git_path(content)
     if content.startswith("b/"):
         return content[2:]
     marker = content.rfind(" b/")
@@ -1463,12 +1534,16 @@ def _removed_file_sections(path: str, text: str) -> list[str]:
 
     Файл без patch слишком велик для одной секции: контент нарезается
     батчами строк, каждая секция ≤ ~BLOB_SECTION_MAX_CHARS и проходит
-    группировку чанков как обычная файловая секция.
+    группировку чанков как обычная файловая секция. Путь квотируется
+    git-стилем: имя файла из files API недоверенное и не должно вставлять
+    в diff сырые переводы строк.
     """
+    source = _quote_git_path("a/" + path)
+    target = _quote_git_path("b/" + path)
     header = (
-        f"diff --git a/{path} b/{path}\n"
+        f"diff --git {source} {target}\n"
         "deleted file mode 100644\n"
-        f"--- a/{path}\n"
+        f"--- {source}\n"
         "+++ /dev/null\n"
     )
     lines = _split_content_lines(text)
@@ -1505,9 +1580,9 @@ def _oversized_file_info_section(
             f" ({head_error})" if head_error else ""
         )
     out = [
-        f"diff --git a/{path} b/{path}",
-        f"--- a/{path}",
-        f"+++ b/{path}",
+        f"diff --git {_quote_git_path('a/' + path)} {_quote_git_path('b/' + path)}",
+        f"--- {_quote_git_path('a/' + path)}",
+        f"+++ {_quote_git_path('b/' + path)}",
         (
             f"NOTE: file too large for patch: base blob {len(base_text)} bytes, "
             f"{len(base_lines)} lines; {head_info}. Показаны первые и последние "
@@ -1565,12 +1640,15 @@ def _modified_file_sections(
         difflib.unified_diff(
             base_lines,
             head_lines,
-            fromfile=f"a/{path}",
-            tofile=f"b/{path}",
+            fromfile=_quote_git_path("a/" + path),
+            tofile=_quote_git_path("b/" + path),
             lineterm="",
         )
     )
-    section = f"diff --git a/{path} b/{path}\n" + "\n".join(unified)
+    section = (
+        f"diff --git {_quote_git_path('a/' + path)} {_quote_git_path('b/' + path)}\n"
+        + "\n".join(unified)
+    )
     if len(section) <= MAX_DIFF_CHARS:
         return [section], True
     return [_oversized_file_info_section(path, base_text, head_text)], False
