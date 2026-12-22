@@ -5007,17 +5007,17 @@ class HardeningRegressionTest(unittest.TestCase):
 
 
 class MetaReviewStreamsTest(unittest.TestCase):
-    """Параллельные потоки ревью (схема владельца 2026-12-21).
+    """Параллельные потоки ревью (схема владельца 2026-12-22).
 
-    Каждый поток: minimax (primary) → inkling-2-small (failover) — только
-    активный стек владельца; glm/deepseek/mistral в потоках не участвуют.
-    Цепочка = модели выбранного потока, затем разрешённые fallback-потоки;
-    failover ordered; распарсенный вердикт финален; 401 и гарды не
-    перебирают модели/потоки; audit trail без секретов.
+    NVIDIA-потоки 1–4 и 6: стабильная Nemotron
+    (nvidia/nemotron-3.5-super-vl-120b-a12b) — одна модель на поток;
+    поток 5 — freellmapi/auto. Цепочка = модели
+    выбранного потока, затем разрешённые fallback-потоки; failover ordered;
+    распарсенный вердикт финален; 401 и гарды не перебирают модели/потоки;
+    audit trail без секретов.
     """
 
-    MINIMAX = "minimaxai/minimax-m3.1-flash"
-    INKLING = "thinkingmachines/inkling-2-small"
+    NEMOTRON = "nvidia/nemotron-3.5-super-vl-120b-a12b"
     APPROVE = json.dumps({"verdict": "approve", "reasons": ["ок"]})
 
     def _llm(self, answers: dict[str, object]) -> tuple[Any, list[str]]:
@@ -5036,8 +5036,8 @@ class MetaReviewStreamsTest(unittest.TestCase):
     def _llm_sequence(self, outcomes: list[object]) -> tuple[Any, list[str]]:
         """LLM-фейк по порядку вызовов: исходы из списка по одному.
 
-        Модели в потоках теперь совпадают (minimax/inkling в каждом),
-        поэтому различать потоки по имени модели нельзя — сценарий задаётся
+        Модели в потоках 1–4 совпадают (Nemotron в каждом), поэтому
+        различать потоки по имени модели нельзя — сценарий задаётся
         последовательностью исходов. Лишний вызов — явная ошибка сценария.
         """
         calls: list[str] = []
@@ -5069,7 +5069,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
             "repo": REPO,
             "pr_number": 7,
             "review_api_key": "secret",
-            "model": self.MINIMAX,
+            "model": self.NEMOTRON,
             "llm": llm,
             "sleep": sleeps.append,
             "retry_backoff_seconds": lambda: 7.0,
@@ -5096,7 +5096,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         # Поток 4: 401 на его ключе, другого живого ключа в цепочке нет —
         # fail-closed без перебора моделей/потоков.
         llm, calls = self._llm(
-            {self.MINIMAX: meta_review.NvidiaHTTPError(401, "invalid_api_key")}
+            {self.NEMOTRON: meta_review.NvidiaHTTPError(401, "invalid_api_key")}
         )
         result = self._review(
             llm,
@@ -5108,13 +5108,13 @@ class MetaReviewStreamsTest(unittest.TestCase):
                 "FREELLMAPI_KEY": "",
             },
         )
-        self.assertEqual(calls, [self.MINIMAX])
+        self.assertEqual(calls, [self.NEMOTRON])
         self.assertEqual(result["verdict"], "unavailable")
         self.assertEqual(result["conclusion"], "failure")
         self.assertIn("auth error (HTTP 401)", result["reasons"][0])
         self.assertEqual(
             [(a["stream"], a["model"]) for a in result["model_attempts"]],
-            [(4, self.MINIMAX)],
+            [(4, self.NEMOTRON)],
         )
 
     def test_401_failovers_to_next_live_key(self) -> None:
@@ -5246,100 +5246,85 @@ class MetaReviewStreamsTest(unittest.TestCase):
         self.assertIn("NVIDIA_API_KEY_2", result["reasons"][0])
         self.assertIn("FREELLMAPI_KEY", result["reasons"][0])
 
-    def test_stream1_chain_is_minimax_then_inkling(self) -> None:
-        # Выбор потока 1: цепочка = minimax, затем inkling (порядок владельца).
-        llm, calls = self._llm(
-            {
-                self.MINIMAX: meta_review.NvidiaHTTPError(504, "t"),
-                self.INKLING: self.APPROVE,
-            }
+    def test_stream1_chain_is_nemotron(self) -> None:
+        # Выбор потока 1: цепочка = Nemotron во всех NVIDIA-потоках.
+        llm, calls = self._llm_sequence(
+            [
+                meta_review.NvidiaHTTPError(504, "t"),
+                meta_review.NvidiaHTTPError(504, "t"),
+                self.APPROVE,
+            ]
         )
         result = self._review(llm, stream=1)
-        # 504 получает один повтор ТОЙ ЖЕ модели: minimax дважды, затем inkling.
-        self.assertEqual(calls, [self.MINIMAX, self.MINIMAX, self.INKLING])
+        # 504 получает один повтор ТОЙ ЖЕ модели: поток 1 дважды, затем
+        # поток 2 с той же моделью.
+        self.assertEqual(calls, [self.NEMOTRON] * 3)
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["conclusion"], "success")
         self.assertEqual(result["stream"], 1)
         self.assertEqual(result["stream_chain"], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(result["verdict_stream"], 1)
+        self.assertEqual(result["verdict_stream"], 2)
         self.assertEqual(
             [(a["stream"], a["model"], a["ok"]) for a in result["model_attempts"]],
             [
-                (1, self.MINIMAX, False),
-                (1, self.MINIMAX, False),
-                (1, self.INKLING, True),
+                (1, self.NEMOTRON, False),
+                (1, self.NEMOTRON, False),
+                (2, self.NEMOTRON, True),
             ],
         )
         self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "success")
 
     def test_parallel_stream2_selected(self) -> None:
-        # Параллельный запрос берёт поток 2: та же цепочка minimax → inkling.
-        llm, calls = self._llm(
-            {
-                self.MINIMAX: meta_review.NvidiaHTTPError(504, "t"),
-                self.INKLING: self.APPROVE,
-            }
+        # Параллельный запрос берёт поток 2: та же модель, следующий поток
+        # при failover — 1 (по возрастанию номеров).
+        llm, calls = self._llm_sequence(
+            [
+                meta_review.NvidiaHTTPError(504, "t"),
+                meta_review.NvidiaHTTPError(504, "t"),
+                self.APPROVE,
+            ]
         )
         result = self._review(llm, stream=2)
-        self.assertEqual(calls, [self.MINIMAX, self.MINIMAX, self.INKLING])
+        self.assertEqual(calls, [self.NEMOTRON] * 3)
         self.assertEqual(result["stream"], 2)
         self.assertEqual(result["stream_chain"], [2, 1, 3, 4, 5, 6])
+        self.assertEqual(result["verdict_stream"], 1)
 
     def test_failover_between_streams_is_ordered(self) -> None:
         # Исчерпан поток 1 → поток 2 → поток 3; approve приходит в потоке 3.
-        # Модели потоков совпадают (minimax/inkling), поэтому сценарий задан
-        # последовательностью: 2 попытки minimax + 2 попытки inkling на
-        # каждый из потоков 1 и 2, затем approve на minimax потока 3.
+        # В каждом NVIDIA-потоке одна модель с одним повтором на 5xx,
+        # поэтому сценарий: 2 попытки в потоке 1, 2 в потоке 2, approve в 3.
         llm, calls = self._llm_sequence(
-            [meta_review.NvidiaHTTPError(504, "t")] * 8 + [self.APPROVE]
+            [meta_review.NvidiaHTTPError(504, "t")] * 4 + [self.APPROVE]
         )
         result = self._review(llm, stream=1)
-        self.assertEqual(
-            calls,
-            [
-                self.MINIMAX, self.MINIMAX, self.INKLING, self.INKLING,
-                self.MINIMAX, self.MINIMAX, self.INKLING, self.INKLING,
-                self.MINIMAX,
-            ],
-        )
+        self.assertEqual(calls, [self.NEMOTRON] * 5)
         self.assertEqual(result["stream"], 1)
         self.assertEqual(result["stream_chain"], [1, 2, 3, 4, 5, 6])
         self.assertEqual(result["verdict_stream"], 3)
         self.assertEqual(
             [a["stream"] for a in result["model_attempts"]],
-            [1, 1, 1, 1, 2, 2, 2, 2, 3],
+            [1, 1, 2, 2, 3],
         )
 
     def test_stream3_primary_chain_then_fallback_streams(self) -> None:
-        # Поток 3 исчерпан (обе модели), fallback-потоки по возрастанию:
-        # 1, затем 2; approve приходит в потоке 1.
+        # Поток 3 исчерпан (единственная модель + повтор), fallback-потоки
+        # по возрастанию: 1; approve приходит в потоке 1.
         llm, calls = self._llm_sequence(
-            [meta_review.NvidiaHTTPError(504, "t")] * 4 + [self.APPROVE]
+            [meta_review.NvidiaHTTPError(504, "t")] * 2 + [self.APPROVE]
         )
         result = self._review(llm, stream=3)
-        self.assertEqual(
-            calls,
-            [
-                self.MINIMAX, self.MINIMAX, self.INKLING, self.INKLING,
-                self.MINIMAX,
-            ],
-        )
+        self.assertEqual(calls, [self.NEMOTRON] * 3)
         self.assertEqual(result["stream"], 3)
         self.assertEqual(result["stream_chain"], [3, 1, 2, 4, 5, 6])
 
     def test_explicit_fallback_streams_override(self) -> None:
-        # Явный fallback-список сохраняет порядок: 1 → 3 → 2.
+        # Явный fallback-список сохраняет порядок: 1 → 3.
         llm, calls = self._llm_sequence(
-            [meta_review.NvidiaHTTPError(504, "t")] * 4 + [self.APPROVE]
+            [meta_review.NvidiaHTTPError(504, "t")] * 2 + [self.APPROVE]
         )
         result = self._review(llm, stream=1, fallback_streams="3,2")
-        self.assertEqual(
-            calls,
-            [
-                self.MINIMAX, self.MINIMAX, self.INKLING, self.INKLING,
-                self.MINIMAX,
-            ],
-        )
+        self.assertEqual(calls, [self.NEMOTRON] * 3)
         self.assertEqual(result["stream_chain"], [1, 3, 2])
 
     def test_parsed_reject_is_final_across_streams(self) -> None:
@@ -5347,9 +5332,9 @@ class MetaReviewStreamsTest(unittest.TestCase):
         # потоки не переспрашиваются (reject нельзя обойти approve'ом
         # другой модели) — существующий fail-closed контракт.
         reject = json.dumps({"verdict": "reject", "reasons": ["плохой diff"]})
-        llm, calls = self._llm({self.MINIMAX: reject})
+        llm, calls = self._llm({self.NEMOTRON: reject})
         result = self._review(llm, stream=1)
-        self.assertEqual(calls, [self.MINIMAX])
+        self.assertEqual(calls, [self.NEMOTRON])
         self.assertEqual(result["verdict"], "reject")
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(result["stream"], 1)
@@ -5390,39 +5375,53 @@ class MetaReviewStreamsTest(unittest.TestCase):
         # REVIEW_MAX_STREAMS=1: только primary-поток; после его исчерпания
         # цепочка не переходит к другим потокам — unavailable.
         llm, calls = self._llm(
-            {
-                self.MINIMAX: meta_review.NvidiaHTTPError(504, "t"),
-                self.INKLING: meta_review.NvidiaHTTPError(504, "t"),
-            }
+            {self.NEMOTRON: meta_review.NvidiaHTTPError(504, "t")}
         )
         result = self._review(llm, stream=1, env={"REVIEW_MAX_STREAMS": "1"})
-        self.assertEqual(
-            calls, [self.MINIMAX, self.MINIMAX, self.INKLING, self.INKLING]
-        )
+        self.assertEqual(calls, [self.NEMOTRON, self.NEMOTRON])
         self.assertEqual(result["verdict"], "unavailable")
         self.assertEqual(result["stream_chain"], [1])
         self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "failure")
 
     def test_max_attempts_limits_models_per_stream(self) -> None:
-        # max_attempts=1: по одной модели на поток (первая в каждом потоке —
-        # minimax); inkling в цепочку не попадает.
+        # Синтетический поток с ДВУМЯ моделями: срез models[:max_attempts]
+        # проверяется реально, а не вакуумно на потоках с одной Nemotron.
+        second = "thinkingmachines/inkling-2-small"
+        env = {
+            "REVIEW_STREAMS": json.dumps(
+                [
+                    {
+                        "stream_id": 1,
+                        "models": [self.NEMOTRON, second],
+                        "key_env": "REVIEW_API_KEY",
+                    }
+                ]
+            )
+        }
+        # max_attempts=1: в цепочке только первая модель (504 + её повтор)
+        # → поток исчерпан, вторая модель не вызывается.
         llm, calls = self._llm_sequence(
-            [meta_review.NvidiaHTTPError(504, "t")] * 4 + [self.APPROVE]
+            [meta_review.NvidiaHTTPError(504, "t")] * 2
         )
-        result = self._review(llm, stream=1, max_attempts=1)
-        self.assertEqual(calls, [self.MINIMAX] * 5)
-        self.assertEqual(
-            [a["stream"] for a in result["model_attempts"]], [1, 1, 2, 2, 3]
+        result = self._review(llm, stream=1, max_attempts=1, env=env)
+        self.assertEqual(calls, [self.NEMOTRON, self.NEMOTRON])
+        self.assertEqual(result["verdict"], "unavailable")
+        # max_attempts=2: вторая модель потока входит в цепочку.
+        llm, calls = self._llm_sequence(
+            [meta_review.NvidiaHTTPError(504, "t")] * 2 + [self.APPROVE]
         )
+        result = self._review(llm, stream=1, max_attempts=2, env=env)
+        self.assertEqual(calls, [self.NEMOTRON, self.NEMOTRON, second])
+        self.assertEqual(result["verdict"], "approve")
 
     def test_401_shared_key_fails_closed_without_stream_failover(self) -> None:
         # 401 при общем ключе — не проблема потока: fail-closed немедленно,
         # без перебора моделей и fallback-потоков.
         llm, calls = self._llm(
-            {self.MINIMAX: meta_review.NvidiaHTTPError(401, "invalid credentials")}
+            {self.NEMOTRON: meta_review.NvidiaHTTPError(401, "invalid credentials")}
         )
         result = self._review(llm, stream=1)
-        self.assertEqual(calls, [self.MINIMAX])
+        self.assertEqual(calls, [self.NEMOTRON])
         self.assertEqual(result["verdict"], "unavailable")
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "failure")
@@ -5432,24 +5431,31 @@ class MetaReviewStreamsTest(unittest.TestCase):
     def test_attempts_summary_includes_stream_audit(self) -> None:
         # Audit trail в check-run summary: stream= у каждой попытки, без
         # prompt/ответов/секретов.
-        llm, _calls = self._llm(
-            {
-                self.MINIMAX: meta_review.NvidiaHTTPError(504, "t"),
-                self.INKLING: self.APPROVE,
-            }
+        llm, _calls = self._llm_sequence(
+            [
+                meta_review.NvidiaHTTPError(504, "t"),
+                meta_review.NvidiaHTTPError(504, "t"),
+                self.APPROVE,
+            ]
         )
         result = self._review(llm, stream=1)
         summary_lines = meta_review._format_attempts_summary(result)
-        self.assertIn("model=minimaxai/minimax-m3.1-flash stream=1", summary_lines)
-        self.assertIn("model=thinkingmachines/inkling-2-small stream=1", summary_lines)
+        self.assertIn(
+            "model=nvidia/nemotron-3.5-super-vl-120b-a12b stream=1",
+            summary_lines,
+        )
+        self.assertIn(
+            "model=nvidia/nemotron-3.5-super-vl-120b-a12b stream=2",
+            summary_lines,
+        )
         self.assertNotIn("secret", summary_lines)
 
     def test_no_stream_keeps_legacy_chain(self) -> None:
         # Без --stream прежняя цепочка: model + REVIEW_FALLBACK_MODELS,
         # stream у попыток None.
-        llm, calls = self._llm({self.MINIMAX: self.APPROVE})
+        llm, calls = self._llm({self.NEMOTRON: self.APPROVE})
         result = self._review(llm)
-        self.assertEqual(calls, [self.MINIMAX])
+        self.assertEqual(calls, [self.NEMOTRON])
         self.assertIsNone(result["stream"])
         self.assertEqual(result["stream_chain"], [])
         self.assertIsNone(result["verdict_stream"])
@@ -5469,27 +5475,45 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
     - содержательный отказ (parsed reject) → failover НЕ происходит.
     """
 
-    # Каждый поток: minimax (primary) → inkling (failover) по схеме
-    # владельца 2026-12-21. Имена S* сохранены как роли строк матрицы
-    # (первый/второй слот потока), хотя модели общие для всех потоков.
-    MINIMAX = "minimaxai/minimax-m3.1-flash"
-    INKLING = "thinkingmachines/inkling-2-small"
-    S1A = MINIMAX
-    S1B = INKLING
-    S2A = MINIMAX
+    # Потоки 1–4 несут одну и ту же стабильную Nemotron (владелец
+    # 2026-12-22): имя S*-ролей схлопнуто в NEMOTRON, а попытки различает
+    # stream_id в audit trail, не имя модели.
+    NEMOTRON = "nvidia/nemotron-3.5-super-vl-120b-a12b"
     APPROVE = json.dumps({"verdict": "approve", "reasons": ["ок"]})
 
     def _llm(self, answers: dict[str, object]) -> tuple[Any, list[str]]:
         calls: list[str] = []
+        # Значение answers: исход или список исходов по порядку вызовов
+        # (одна и та же модель повторяется в разных потоках).
+        remaining = {
+            model: list(outcome) if isinstance(outcome, list) else outcome
+            for model, outcome in answers.items()
+        }
 
         def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
             calls.append(model)
-            outcome = answers[model]
+            outcome = remaining[model]
+            if isinstance(outcome, list):
+                if not outcome:
+                    raise AssertionError("unexpected extra model call")
+                outcome = outcome.pop(0)
             if isinstance(outcome, Exception):
                 raise outcome
             return str(outcome)
 
         return llm, calls
+
+    @staticmethod
+    def _base_url(model: str) -> str:
+        """Endpoint маршрута модели — как в meta_review.call_nvidia."""
+        if model.startswith(meta_review.FREELLMAPI_MODEL_PREFIX):
+            return (
+                os.environ.get(meta_review.FREELLMAPI_URL_ENV)
+                or meta_review.FREELLMAPI_URL_DEFAULT
+            )
+        if model.startswith(meta_review.SUBQ_MODEL_PREFIX):
+            return meta_review.SUBQ_URL
+        return meta_review.NVIDIA_URL
 
     def _review(self, llm: Any, **overrides: object) -> dict[str, Any]:
         gh = overrides.pop("gh", None) or FakeGH()
@@ -5512,37 +5536,56 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
 
     def test_429_is_explicit_kind_and_fails_over(self) -> None:
         # 429 — provider-проблема (канон T43): явный kind, failover на
-        # следующую модель потока; без слепого повтора той же модели.
+        # следующий поток; без слепого повтора той же модели.
         llm, calls = self._llm(
-            {self.S1A: meta_review.NvidiaHTTPError(429, "rate limited"), self.S1B: self.APPROVE}
+            {
+                self.NEMOTRON: [
+                    meta_review.NvidiaHTTPError(429, "rate limited"),
+                    self.APPROVE,
+                ]
+            }
         )
         result = self._review(llm)
-        self.assertEqual(calls, [self.S1A, self.S1B])
+        self.assertEqual(calls, [self.NEMOTRON, self.NEMOTRON])
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["model_attempts"][0]["error_status"], 429)
         self.assertEqual(result["model_attempts"][0]["error_kind"], "http_429")
+        self.assertEqual(result["model_attempts"][1]["stream"], 2)
 
-    def test_5xx_fails_over_within_stream(self) -> None:
+    def test_5xx_fails_over_after_retry(self) -> None:
+        # 5xx: один повтор той же модели, затем следующий поток.
         llm, calls = self._llm(
-            {self.S1A: meta_review.NvidiaHTTPError(504, "gateway"), self.S1B: self.APPROVE}
+            {
+                self.NEMOTRON: [
+                    meta_review.NvidiaHTTPError(504, "gateway"),
+                    meta_review.NvidiaHTTPError(504, "gateway"),
+                    self.APPROVE,
+                ]
+            }
         )
         result = self._review(llm)
-        self.assertEqual(calls, [self.S1A, self.S1A, self.S1B])
+        self.assertEqual(calls, [self.NEMOTRON] * 3)
         self.assertEqual(result["model_attempts"][0]["error_kind"], "http_5xx")
+        self.assertEqual(result["model_attempts"][2]["stream"], 2)
         self.assertEqual(result["verdict"], "approve")
 
     def test_stream_interrupted_fails_over(self) -> None:
         # Обрыв стрима — provider/stream-проблема: failover разрешён.
         llm, calls = self._llm(
             {
-                self.S1A: meta_review.ReviewError(
-                    "NVIDIA API stream interrupted: IncompleteRead(0 bytes read)"
-                ),
-                self.S1B: self.APPROVE,
+                self.NEMOTRON: [
+                    meta_review.ReviewError(
+                        "NVIDIA API stream interrupted: IncompleteRead(0 bytes read)"
+                    ),
+                    meta_review.ReviewError(
+                        "NVIDIA API stream interrupted: IncompleteRead(0 bytes read)"
+                    ),
+                    self.APPROVE,
+                ]
             }
         )
         result = self._review(llm)
-        self.assertEqual(calls, [self.S1A, self.S1A, self.S1B])
+        self.assertEqual(calls, [self.NEMOTRON] * 3)
         self.assertEqual(
             result["model_attempts"][0]["error_kind"], "stream_interrupted"
         )
@@ -5554,13 +5597,13 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
         # переключения на non-stream контент и БЕЗ перебора моделей/потоков.
         llm, calls = self._llm(
             {
-                self.S1A: meta_review.NvidiaNonStreamResponseError(
+                self.NEMOTRON: meta_review.NvidiaNonStreamResponseError(
                     "non-SSE response: expected text/event-stream, got JSON"
                 )
             }
         )
         result = self._review(llm)
-        self.assertEqual(calls, [self.S1A])
+        self.assertEqual(calls, [self.NEMOTRON])
         self.assertEqual(result["verdict"], "unavailable")
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "failure")
@@ -5575,20 +5618,22 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
         # Содержательный отказ (parsed reject) — failover НЕ происходит:
         # reject нельзя обойти approve'ом другой модели.
         reject = json.dumps({"verdict": "reject", "reasons": ["плохой diff"]})
-        llm, calls = self._llm({self.S1A: reject})
+        llm, calls = self._llm({self.NEMOTRON: reject})
         result = self._review(llm)
-        self.assertEqual(calls, [self.S1A])
+        self.assertEqual(calls, [self.NEMOTRON])
         self.assertEqual(result["verdict"], "reject")
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(result["reasons"], ["плохой diff"])
 
     def test_unparsable_content_is_explicit_parse_error_kind(self) -> None:
         # Непарсимый ответ — недоступность модели с ЯВНЫМ machine-readable
-        # error_kind ("parse_error"); допустимый failover на следующую
-        # модель, причина видна в audit trail.
-        llm, calls = self._llm({self.S1A: "мусор без JSON", self.S1B: self.APPROVE})
+        # error_kind ("parse_error"); допустимый failover на следующий
+        # поток, причина видна в audit trail.
+        llm, calls = self._llm(
+            {self.NEMOTRON: ["мусор без JSON", self.APPROVE]}
+        )
         result = self._review(llm)
-        self.assertEqual(calls, [self.S1A, self.S1B])
+        self.assertEqual(calls, [self.NEMOTRON, self.NEMOTRON])
         self.assertEqual(
             result["model_attempts"][0]["error_kind"], "parse_error"
         )
@@ -5605,8 +5650,9 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
     #   answers  — исход каждого вызова модели (Exception или строка);
     #   calls    — точная последовательность вызванных моделей;
     #   attempts — (stream, model, attempt, ok, error_kind) всех попыток;
-    #   failover — был ли переход на ДРУГУЮ модель (retry той же модели
-    #              не считается failover'ом);
+    #   failover — была ли смена identity (model, base_url, key): retry
+    #              той же модели и другой lease-поток с тем же ключом и
+    #              endpoint identity не меняют и failover'ом не считаются;
     #   verdict  — итоговый вердикт ревьюера;
     #   reason   — подстрока причины (только для не-approve исходов);
     #   advance  — сколько секунд съедает каждая попытка (для бюджета);
@@ -5618,14 +5664,8 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
     # последний шаг job'а).
 
     REJECT = json.dumps({"verdict": "reject", "reasons": ["плохой diff"]})
-    # Модели потоков 2–4 (1-е уже объявлены выше: S1A/S1B/S2A).
-    S2B = "thinkingmachines/inkling-2-small"
-    S3 = "minimaxai/minimax-m3.1-flash"
-    S4 = "thinkingmachines/inkling-2-small"
-    # Резервные потоки: 5 -- FreeLLMAPI-роутер, 6 -- glm последним
-    # fallback'ом (владелец 2026-12-22).
+    # Резервный поток 5 -- FreeLLMAPI-роутер; поток 6 тоже Nemotron.
     FREE = "freellmapi/auto"
-    GLM = "z-ai/glm-5.3-flash"
 
     MATRIX: tuple[dict[str, Any], ...] = (
         {
@@ -5633,32 +5673,45 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "busy": (2, 3, 4),
             "selected": 1,
             "answers": {
-                S1A: meta_review.ReviewError(
-                    "NVIDIA API stream interrupted: IncompleteRead(0 bytes read)"
-                ),
-                S1B: APPROVE,
+                NEMOTRON: [
+                    meta_review.ReviewError(
+                        "NVIDIA API stream interrupted: IncompleteRead(0 bytes read)"
+                    ),
+                    meta_review.ReviewError(
+                        "NVIDIA API stream interrupted: IncompleteRead(0 bytes read)"
+                    ),
+                    APPROVE,
+                ]
             },
-            "calls": (S1A, S1A, S1B),
+            "calls": (NEMOTRON,) * 3,
             "attempts": (
-                (1, S1A, 1, False, "stream_interrupted"),
-                (1, S1A, 2, False, "stream_interrupted"),
-                (1, S1B, 1, True, None),
+                (1, NEMOTRON, 1, False, "stream_interrupted"),
+                (1, NEMOTRON, 2, False, "stream_interrupted"),
+                (2, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            # Смена потока 1→2 при том же (model, base_url, key) --
+            # не failover.
+            "failover": False,
             "verdict": "approve",
         },
         {
             "row": "mid_stream_timeout",
             "busy": (2, 3, 4),
             "selected": 1,
-            "answers": {S1A: TimeoutError("upstream read timeout"), S1B: APPROVE},
-            "calls": (S1A, S1A, S1B),
+            "answers": {
+                NEMOTRON: [
+                    TimeoutError("upstream read timeout"),
+                    TimeoutError("upstream read timeout"),
+                    APPROVE,
+                ]
+            },
+            "calls": (NEMOTRON,) * 3,
             "attempts": (
-                (1, S1A, 1, False, "timeout"),
-                (1, S1A, 2, False, "timeout"),
-                (1, S1B, 1, True, None),
+                (1, NEMOTRON, 1, False, "timeout"),
+                (1, NEMOTRON, 2, False, "timeout"),
+                (2, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            "failover": False,
             "verdict": "approve",
         },
         {
@@ -5667,16 +5720,19 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "busy": (2, 4),
             "selected": 1,
             "answers": {
-                S1A: meta_review.NvidiaHTTPError(504, "gateway timeout"),
-                S1B: APPROVE,
+                NEMOTRON: [
+                    meta_review.NvidiaHTTPError(504, "gateway timeout"),
+                    meta_review.NvidiaHTTPError(504, "gateway timeout"),
+                    APPROVE,
+                ]
             },
-            "calls": (S1A, S1A, S1B),
+            "calls": (NEMOTRON,) * 3,
             "attempts": (
-                (1, S1A, 1, False, "http_5xx"),
-                (1, S1A, 2, False, "http_5xx"),
-                (1, S1B, 1, True, None),
+                (1, NEMOTRON, 1, False, "http_5xx"),
+                (1, NEMOTRON, 2, False, "http_5xx"),
+                (2, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            "failover": False,
             "verdict": "approve",
         },
         {
@@ -5686,15 +5742,17 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "busy": (1, 3, 4),
             "selected": 2,
             "answers": {
-                S2A: meta_review.NvidiaHTTPError(429, "rate limited"),
-                S2B: APPROVE,
+                NEMOTRON: [
+                    meta_review.NvidiaHTTPError(429, "rate limited"),
+                    APPROVE,
+                ]
             },
-            "calls": (S2A, S2B),
+            "calls": (NEMOTRON, NEMOTRON),
             "attempts": (
-                (2, S2A, 1, False, "http_429"),
-                (2, S2B, 1, True, None),
+                (2, NEMOTRON, 1, False, "http_429"),
+                (1, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            "failover": False,
             "verdict": "approve",
         },
         {
@@ -5702,15 +5760,17 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "busy": (2, 3, 4),
             "selected": 1,
             "answers": {
-                S1A: meta_review.NvidiaHTTPError(400, "client error"),
-                S1B: APPROVE,
+                NEMOTRON: [
+                    meta_review.NvidiaHTTPError(400, "client error"),
+                    APPROVE,
+                ]
             },
-            "calls": (S1A, S1B),
+            "calls": (NEMOTRON, NEMOTRON),
             "attempts": (
-                (1, S1A, 1, False, "http_4xx"),
-                (1, S1B, 1, True, None),
+                (1, NEMOTRON, 1, False, "http_4xx"),
+                (2, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            "failover": False,
             "verdict": "approve",
         },
         {
@@ -5718,10 +5778,10 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "busy": (2, 3, 4),
             "selected": 1,
             "answers": {
-                S1A: meta_review.NvidiaHTTPError(401, "invalid credentials")
+                NEMOTRON: meta_review.NvidiaHTTPError(401, "invalid credentials")
             },
-            "calls": (S1A,),
-            "attempts": ((1, S1A, 1, False, "http_auth"),),
+            "calls": (NEMOTRON,),
+            "attempts": ((1, NEMOTRON, 1, False, "http_auth"),),
             "failover": False,
             "verdict": "unavailable",
             "reason": "auth error (HTTP 401)",
@@ -5731,12 +5791,12 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "busy": (2, 3, 4),
             "selected": 1,
             "answers": {
-                S1A: meta_review.NvidiaNonStreamResponseError(
+                NEMOTRON: meta_review.NvidiaNonStreamResponseError(
                     "non-SSE response: expected text/event-stream, got JSON"
                 )
             },
-            "calls": (S1A,),
-            "attempts": ((1, S1A, 1, False, "non_stream_response"),),
+            "calls": (NEMOTRON,),
+            "attempts": ((1, NEMOTRON, 1, False, "non_stream_response"),),
             "failover": False,
             "verdict": "unavailable",
             "reason": "non-stream response",
@@ -5748,13 +5808,13 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "row": "parse_fail",
             "busy": (2, 3, 4),
             "selected": 1,
-            "answers": {S1A: "мусор без JSON", S1B: REJECT},
-            "calls": (S1A, S1B),
+            "answers": {NEMOTRON: ["мусор без JSON", REJECT]},
+            "calls": (NEMOTRON, NEMOTRON),
             "attempts": (
-                (1, S1A, 1, False, "parse_error"),
-                (1, S1B, 1, True, None),
+                (1, NEMOTRON, 1, False, "parse_error"),
+                (2, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            "failover": False,
             "verdict": "reject",
             "reason": "плохой diff",
         },
@@ -5765,10 +5825,10 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "busy": (2, 3, 4),
             "selected": 1,
             "answers": {
-                S1A: meta_review.NvidiaHTTPError(504, "gateway timeout")
+                NEMOTRON: meta_review.NvidiaHTTPError(504, "gateway timeout")
             },
-            "calls": (S1A,),
-            "attempts": ((1, S1A, 1, False, "http_5xx"),),
+            "calls": (NEMOTRON,),
+            "attempts": ((1, NEMOTRON, 1, False, "http_5xx"),),
             "failover": False,
             "verdict": "unavailable",
             "reason": "review budget exhausted",
@@ -5786,23 +5846,17 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 "FREELLMAPI_KEY": "stream5-secret",
             },
             "answers": {
-                S1A: meta_review.NvidiaHTTPError(429, "rate limited"),
-                S1B: meta_review.NvidiaHTTPError(429, "rate limited"),
+                NEMOTRON: meta_review.NvidiaHTTPError(429, "rate limited"),
                 FREE: meta_review.NvidiaHTTPError(429, "rate limited"),
-                GLM: meta_review.NvidiaHTTPError(429, "rate limited"),
             },
-            "calls": (MINIMAX, INKLING) * 4 + (FREE, GLM),
+            "calls": (NEMOTRON,) * 4 + (FREE, NEMOTRON),
             "attempts": (
-                (1, MINIMAX, 1, False, "http_429"),
-                (1, INKLING, 1, False, "http_429"),
-                (2, MINIMAX, 1, False, "http_429"),
-                (2, INKLING, 1, False, "http_429"),
-                (3, MINIMAX, 1, False, "http_429"),
-                (3, INKLING, 1, False, "http_429"),
-                (4, MINIMAX, 1, False, "http_429"),
-                (4, INKLING, 1, False, "http_429"),
+                (1, NEMOTRON, 1, False, "http_429"),
+                (2, NEMOTRON, 1, False, "http_429"),
+                (3, NEMOTRON, 1, False, "http_429"),
+                (4, NEMOTRON, 1, False, "http_429"),
                 (5, FREE, 1, False, "http_429"),
-                (6, GLM, 1, False, "http_429"),
+                (6, NEMOTRON, 1, False, "http_429"),
             ),
             "failover": True,
             "verdict": "unavailable",
@@ -5866,6 +5920,16 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
 
                 clock = FakeClock()
                 calls: list[str] = []
+                # Явная identity попытки: (model, base_url, key). Номер
+                # потока в неё НЕ входит: смена lease-слота с тем же
+                # ключом/endpoint -- тот же эффективный вызов.
+                identities: list[tuple[str, str, str]] = []
+                # answers: исход или список исходов по порядку вызовов
+                # (модель Nemotron повторяется в потоках 1–4 и 6).
+                answers = {
+                    model: list(outcome) if isinstance(outcome, list) else outcome
+                    for model, outcome in case["answers"].items()
+                }
 
                 def llm(
                     api_key: str,
@@ -5875,9 +5939,19 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                     **kwargs: object,
                 ) -> str:
                     calls.append(model)
+                    identities.append(
+                        (model, self._base_url(model), api_key)
+                    )
                     if case.get("advance"):
                         clock.advance(float(case["advance"]))
-                    outcome = case["answers"].get(model)
+                    outcome = answers.get(model)
+                    if isinstance(outcome, list):
+                        if not outcome:
+                            raise AssertionError(
+                                f"row {case['row']}: unexpected extra call "
+                                f"of {model}"
+                            )
+                        outcome = outcome.pop(0)
                     if outcome is None:
                         raise AssertionError(
                             f"row {case['row']}: unexpected model call {model}"
@@ -5915,11 +5989,25 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                     result["conclusion"],
                     "success" if case["verdict"] == "approve" else "failure",
                 )
+                # Строгий инвариант: failover = смена identity
+                # (model, base_url, key), а не номера потока. Retry той же
+                # модели и другой lease-слот с тем же ключом/endpoint дают
+                # ту же identity и failover'ом не считаются.
                 self.assertEqual(
-                    len(set(calls)) > 1,
+                    len(set(identities)) > 1,
                     case["failover"],
-                    "failover = переход на другую модель, не retry той же",
+                    "failover = смена (model, base_url, key), не потока",
                 )
+                # Единственный допустимый повтор identity -- штатный retry
+                # той же модели в том же потоке (attempt+1, не больше).
+                for prev, cur in zip(
+                    result["model_attempts"], result["model_attempts"][1:]
+                ):
+                    if (cur["stream"], cur["model"]) == (
+                        prev["stream"],
+                        prev["model"],
+                    ):
+                        self.assertEqual(cur["attempt"], prev["attempt"] + 1)
                 self.assertEqual(
                     result["stream_chain"],
                     review_streams.ordered_stream_ids(

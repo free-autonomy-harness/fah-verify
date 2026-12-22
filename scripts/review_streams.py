@@ -7,12 +7,12 @@ SubQ-поток добавлен по предложению владельца 
 декларативен и живёт в ``fah.config.yml`` (``review.streams``); ниже —
 текущая схема владельца:
 
-- Потоки 1–4: ``minimaxai/minimax-m3.1-flash`` (primary), затем
-  ``thinkingmachines/inkling-2-small`` (failover) — основные модели
-  владельца 2026-12-22; поток 5 — резерв-роутер ``freellmapi/auto``
-  (``FREELLMAPI_KEY``, base URL из ``HARNESS_FREELLMAPI_BASE_URL``);
-  поток 6 — финальный резерв ``z-ai/glm-5.3-flash`` ПОСЛЕДНИМ (glm
-  запрещён только в OpenCode-субагентах, в харнес-цепочках допустим).
+- Потоки 1–4 и 6: ``nvidia/nemotron-3.5-super-vl-120b-a12b`` — единая
+  NVIDIA-модель харнеса (владелец 2026-12-22: качество ниже
+  minimax/inkling/glm, но она всегда работает); поток 5 — резерв-роутер
+  ``freellmapi/auto`` (``FREELLMAPI_KEY``, base URL из
+  ``HARNESS_FREELLMAPI_BASE_URL``). glm в потоках не используется;
+  запрет glm как модели OpenCode-субагентов остаётся (другой контур).
   deepseek/mistral dormant (deepseek — только декларативно через
   ``CHEAPLLM_API_KEY`` с graceful skip без секрета; mistral на NVIDIA
   мёртв, HTTP 410, и не воскрешается). Поток 4 объявлен с

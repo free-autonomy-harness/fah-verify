@@ -121,10 +121,7 @@ class StreamAnchorTest(unittest.TestCase):
         # цепочка моделей/потоков — из единственного источника
         # (fah.config.yml review.streams; второй копии в коде нет).
         payload = stream_anchor_payload()
-        active_chain = [
-            "minimaxai/minimax-m3.1-flash",
-            "thinkingmachines/inkling-2-small",
-        ]
+        active_chain = ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
         self.assertEqual(
             [(entry["stream"], entry["models"]) for entry in payload["streams"]],
             [
@@ -132,7 +129,7 @@ class StreamAnchorTest(unittest.TestCase):
             ]
             + [
                 (5, ["freellmapi/auto"]),
-                (6, ["z-ai/glm-5.3-flash"]),
+                (6, active_chain),
             ],
         )
         for key in STREAM_ANCHOR:
@@ -159,17 +156,15 @@ class StreamAnchorTest(unittest.TestCase):
 
 class DefaultStreamsTest(unittest.TestCase):
     def test_owner_stream_scheme_exact_models_and_order(self) -> None:
-        # Схема владельца 2026-12-22: потоки 1–4 — minimax (primary) →
-        # inkling-2-small (failover); поток 5 — резерв-роутер
-        # freellmapi/auto; поток 6 — glm ПОСЛЕДНИМ резервом (glm запрещён
-        # только в OpenCode-субагентах). Потоки 1–3 и 6 объявлены с
-        # REVIEW_API_KEY, поток 4 — с NVIDIA_API_KEY_2 (lease/ёмкость),
-        # поток 5 — с FREELLMAPI_KEY. Список декларативен (fah.config.yml),
-        # в коде числа потоков нет.
-        active_chain = (
-            "minimaxai/minimax-m3.1-flash",
-            "thinkingmachines/inkling-2-small",
-        )
+        # Схема владельца 2026-12-22: ВСЕ NVIDIA-потоки (1–4 и 6) несут
+        # стабильную Nemotron (nvidia/nemotron-3.5-super-vl-120b-a12b;
+        # качество ниже, но всегда работает); поток 5 — резерв-роутер
+        # freellmapi/auto. glm в потоках не используется (запрет glm для
+        # OpenCode-субагентов остаётся, это другой контур). Потоки 1–3 и 6
+        # объявлены с REVIEW_API_KEY, поток 4 — с NVIDIA_API_KEY_2
+        # (lease/ёмкость), поток 5 — с FREELLMAPI_KEY. Список декларативен
+        # (fah.config.yml), в коде числа потоков нет.
+        active_chain = ("nvidia/nemotron-3.5-super-vl-120b-a12b",)
         self.assertEqual(
             default_streams(),
             (
@@ -192,49 +187,45 @@ class DefaultStreamsTest(unittest.TestCase):
                 ),
                 ReviewStream(
                     stream_id=6,
-                    models=("z-ai/glm-5.3-flash",),
+                    models=active_chain,
                     key_env="REVIEW_API_KEY",
                 ),
             ),
         )
 
-    def test_glm_is_only_last_fallback_not_primary(self) -> None:
-        # Владелец 2026-12-22: glm запрещён только в OpenCode-субагентах,
-        # в харнес-цепочках допустим, но ТОЛЬКО последним резервом.
-        # deepseek/mistral dormant; kimi в стек владельца не входит.
+    def test_single_nvidia_model_and_freellmapi_order(self) -> None:
+        # Владелец 2026-12-22: все NVIDIA-потоки (1–4 и 6) на одной
+        # Nemotron; поток 5 freellmapi остаётся пятым. glm/inkling/minimax
+        # в потоках больше нет. Запрет glm для OpenCode-субагентов не
+        # ослабляется: это отдельный контур, потоков fah-verify он не
+        # касается.
         streams = default_streams()
         model_lists = [stream.models for stream in streams]
         models = {model for chain in model_lists for model in chain}
         self.assertEqual(
             models,
             {
-                "minimaxai/minimax-m3.1-flash",
-                "thinkingmachines/inkling-2-small",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
                 "freellmapi/auto",
-                "z-ai/glm-5.3-flash",
             },
         )
-        # Порядок потоков: freellmapi-резерв перед финальным glm.
         self.assertEqual([stream.stream_id for stream in streams], [1, 2, 3, 4, 5, 6])
         self.assertEqual(streams[4].models, ("freellmapi/auto",))
         self.assertEqual(streams[4].key_env, "FREELLMAPI_KEY")
-        glm_positions = [
-            (stream.stream_id, index)
-            for stream in streams
-            for index, model in enumerate(stream.models)
-            if model == "z-ai/glm-5.3-flash"
-        ]
-        # Ровно один glm и только последний элемент последнего потока.
-        self.assertEqual(
-            glm_positions,
-            [(streams[-1].stream_id, len(streams[-1].models) - 1)],
-        )
-        # glm нет ни в одном основном потоке: только в последнем резервном.
-        for stream in streams[:-1]:
-            self.assertNotIn("z-ai/glm-5.3-flash", stream.models)
-        self.assertEqual(
-            streams[0].models[0], "minimaxai/minimax-m3.1-flash"
-        )
+        # NVIDIA-потоки 1–4 и 6 несут только Nemotron.
+        for index in (0, 1, 2, 3, 5):
+            self.assertEqual(
+                streams[index].models,
+                ("nvidia/nemotron-3.5-super-vl-120b-a12b",),
+            )
+        for replaced in (
+            "z-ai/glm-5.3-flash",
+            "minimaxai/minimax-m3.1-flash",
+            "thinkingmachines/inkling-2-small",
+        ):
+            self.assertFalse(
+                any(replaced in model for model in models), msg=replaced
+            )
         for dormant in (
             "deepseek",
             "mistralai/mistral-large-4-1t-a52b",
