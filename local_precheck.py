@@ -83,10 +83,13 @@ class NoPublishGitHub(mr.GitHub):
         return {}
 
     def get_pull(self, repo: str, number: int) -> dict[str, Any]:
-        """Прочитать PR и провалидировать вложенную форму ``head``.
+        """Прочитать PR и провалидировать вложенную форму ``head`` и ``base``.
 
-        Без этой проверки кривой payload (``{"head": "oops"}``) падал бы
-        ``AttributeError`` внутри ``review_pull``; здесь это доменная ошибка.
+        Без этой проверки кривой payload (``{"head": "oops"}`` или
+        ``{"base": "oops"}``) падал бы ``AttributeError`` внутри
+        ``review_pull``; здесь это доменная ошибка. ``base`` может
+        отсутствовать или быть ``None`` - ``review_pull`` заменяет его на
+        ``{}``.
         """
         data = super().get_pull(repo, number)
         head = data.get("head")
@@ -96,6 +99,9 @@ class NoPublishGitHub(mr.GitHub):
             or not head.get("sha")
         ):
             raise mr.ReviewError(f"malformed PR payload for {repo}#{number}: head")
+        base = data.get("base")
+        if base is not None and not isinstance(base, dict):
+            raise mr.ReviewError(f"malformed PR payload for {repo}#{number}: base")
         return data
 
 
@@ -141,17 +147,30 @@ def main(argv: list[str]) -> int:
     except (
         mr.GitHubError,
         mr.ReviewError,
-        OSError,
+        TimeoutError,
+        ConnectionError,
         http.client.HTTPException,
     ) as exc:
-        # Доменные ошибки и сырые транспортные сбои (TimeoutError и
-        # ConnectionResetError - это OSError, IncompleteRead -
+        # Доменные ошибки и транспортные сбои сети (TimeoutError и
+        # ConnectionError - подклассы OSError, IncompleteRead -
         # http.client.HTTPException): один сжатый формат, без трейсбека.
         # Токен никогда не печатается. Записи перехвачены NoPublishGitHub,
         # поэтому ничего не опубликовано.
         message = _error_message(exc, gh.token)
         print(f"local_precheck: GitHub API error: {message}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        # Прочий OSError - это локальный I/O-сбой (например, FileNotFoundError
+        # из вспомогательного файла или subprocess), а не ответ GitHub API:
+        # не маскируем его под сетевую ошибку, но формат и rc те же.
+        message = _error_message(exc, gh.token)
+        print(f"local_precheck: error: {message}", file=sys.stderr)
+        return 2
+    # NoPublishGitHub перехватывает все публикации, поэтому review_pull
+    # доходит до конца и выставляет check_posted/comment_posted=true, хотя
+    # ничего не отправлено. В локальном отчёте оба флага всегда false.
+    result["check_posted"] = False
+    result["comment_posted"] = False
     print(
         json.dumps(
             {"result": result, "suppressed_publications": gh.suppressed},

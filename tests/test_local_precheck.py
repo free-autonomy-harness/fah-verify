@@ -73,18 +73,38 @@ class NoPublishGitHubTest(unittest.TestCase):
 
     def test_get_pull_delegates_to_real_read_and_validates_shape(self) -> None:
         gh = local_precheck.NoPublishGitHub("dummy-token")
-        payload = {"head": {"sha": "a" * 40, "ref": "harness/issue-1"}}
+        payload = {
+            "head": {"sha": "a" * 40, "ref": "harness/issue-1"},
+            "base": {"sha": "b" * 40},
+        }
         with mock.patch.object(
             local_precheck.mr.GitHub, "get", return_value=payload
         ) as get:
             self.assertEqual(gh.get_pull("o/r", 36), payload)
         get.assert_called_once_with("/repos/o/r/pulls/36")
 
-        with mock.patch.object(
-            local_precheck.mr.GitHub, "get", return_value={"head": "oops"}
+        # base может отсутствовать или быть None: review_pull заменит на {}.
+        for payload in (
+            {"head": {"sha": "a" * 40}},
+            {"head": {"sha": "a" * 40}, "base": None},
         ):
-            with self.assertRaises(local_precheck.mr.ReviewError):
-                gh.get_pull("o/r", 36)
+            with self.subTest(payload=payload):
+                with mock.patch.object(
+                    local_precheck.mr.GitHub, "get", return_value=payload
+                ):
+                    self.assertEqual(gh.get_pull("o/r", 36), payload)
+
+        for payload in (
+            {"head": "oops", "base": {"sha": "b" * 40}},
+            {"head": {"sha": "a" * 40}, "base": "oops"},
+            {"head": {"sha": "a" * 40}, "base": ["oops"]},
+        ):
+            with self.subTest(payload=payload):
+                with mock.patch.object(
+                    local_precheck.mr.GitHub, "get", return_value=payload
+                ):
+                    with self.assertRaises(local_precheck.mr.ReviewError):
+                        gh.get_pull("o/r", 36)
 
 
 class MainWiringTest(unittest.TestCase):
@@ -119,12 +139,42 @@ class MainWiringTest(unittest.TestCase):
         self.assertEqual(seen["kwargs"]["stream"], "2")
         self.assertEqual(seen["kwargs"]["run_url"], "local://precheck")
         doc = json.loads(out.getvalue())
-        self.assertEqual(doc["result"], {"verdict": "approve", "stream": 2})
+        self.assertEqual(
+            doc["result"],
+            {
+                "verdict": "approve",
+                "stream": 2,
+                "check_posted": False,
+                "comment_posted": False,
+            },
+        )
         self.assertEqual(
             [entry["path"] for entry in doc["suppressed_publications"]],
             ["/repos/free-autonomy-harness/fah-verify/issues/36/comments",
              "/repos/free-autonomy-harness/fah-verify/check-runs"],
         )
+
+    def test_posted_flags_are_reset_because_nothing_is_published(self) -> None:
+        # review_pull выставляет флаги true после успешного вызова
+        # create_check_run/comment, а NoPublishGitHub их молча перехватывает
+        # (не бросает). Отчёт не должен утверждать, что публикация была.
+        def fake_review_pull(gh, **kwargs):
+            return {"verdict": "approve", "check_posted": True, "comment_posted": True}
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(local_precheck.mr, "review_pull", fake_review_pull),
+            mock.patch.dict(os.environ, {"GH_TOKEN": "dummy-token"}),
+            redirect_stdout(out),
+        ):
+            rc = local_precheck.main(
+                ["free-autonomy-harness/fah-verify", "36"]
+            )
+
+        self.assertEqual(rc, 0)
+        doc = json.loads(out.getvalue())
+        self.assertIs(doc["result"]["check_posted"], False)
+        self.assertIs(doc["result"]["comment_posted"], False)
 
 
 class MissingTokenTest(unittest.TestCase):
@@ -304,6 +354,29 @@ class MalformedPayloadTest(unittest.TestCase):
                 self.assertNotIn("Traceback", err.getvalue())
                 self.assertNotIn("AttributeError", err.getvalue())
 
+    def test_non_dict_base_is_domain_error_not_attribute_error(self) -> None:
+        # {"base": "oops"} раньше давал AttributeError: 'str' object has no
+        # attribute 'get' в review_pull. Теперь - доменная ошибка, rc=2.
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                local_precheck.NoPublishGitHub,
+                "get",
+                return_value={"head": {"sha": "a" * 40}, "base": "oops"},
+            ),
+            mock.patch.dict(os.environ, {"GH_TOKEN": "dummy-token"}),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertNotIn("AttributeError", err.getvalue())
+        self.assertIn("malformed PR payload", err.getvalue())
+        self.assertIn("base", err.getvalue())
+
 
 class GitHubApiErrorTest(unittest.TestCase):
     """Мусорный токен/сбой GitHub API: rc=2, один формат, без публикаций."""
@@ -373,6 +446,20 @@ class GitHubApiErrorTest(unittest.TestCase):
                 self.assertTrue(
                     err.startswith("local_precheck: GitHub API error: "), err
                 )
+
+    def test_local_oserror_is_not_masked_as_github_api_error(self) -> None:
+        # FileNotFoundError - подкласс OSError, но это локальный I/O-сбой,
+        # а не ответ GitHub API: нейтральное сообщение, rc=2, без трейсбека.
+        rc, out, err, gh = self._run_with_read_error(
+            FileNotFoundError(2, "No such file or directory", "helper.json")
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(gh.suppressed, [])
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("GitHub API error", err)
+        self.assertNotIn(self.TOKEN, err)
+        self.assertTrue(err.startswith("local_precheck: error: "), err)
 
     def test_token_echoed_by_upstream_is_redacted(self) -> None:
         exc = local_precheck.mr.GitHubError(
