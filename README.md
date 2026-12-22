@@ -153,13 +153,15 @@ Branch protection для `fah-verify` применяется автоматич�
 единственным merge-гейтом остаётся check run `meta-review`.
 
 Потоки ревью (`scripts/review_streams.py` — единый источник правды,
-`DEFAULT_STREAMS`): 4 потока — 1: `minimaxai/minimax-m3.1-flash` →
-`z-ai/glm-5.3-flash`; 2: `thinkingmachines/inkling-2-small` →
-`mistralai/mistral-large-4-1t-a52b`; 3: `moonshotai/kimi-k3.1-pro`; 4:
-`subq/subq-savant-1.4` (прямой провайдер SubQ, `https://api.subq.ai/v1`).
-`select_stream` предпочитает свободный SubQ-поток (безлимитный провайдер не
-делит ключ с NVIDIA-очередями), иначе берёт свободный поток с наименьшим
-номером; все заняты — явная fail-closed ошибка. Workflow
+`review.streams` в `fah.config.yml`): 4 потока, в каждом
+`minimaxai/minimax-m3.1-flash` (primary) → `thinkingmachines/inkling-2-small`
+(failover) — активный стек владельца 2026-12-21. GLM в активных потоках не
+используется; deepseek/mistral dormant: deepseek подключается только
+декларативно через `CHEAPLLM_API_KEY` с graceful skip без секрета, mistral
+на NVIDIA мёртв (HTTP 410) и не воскрешается. Поток 4 ходит своим ключом
+`NVIDIA_API_KEY_2`, потоки 1–3 — `REVIEW_API_KEY`. `select_stream` берёт
+свободный поток с наименьшим номером; все заняты — явная fail-closed
+ошибка. Workflow
 (`.github/workflows/meta-review.yml`, шаг «Select review stream») выбирает
 поток по live lease'ам и передаёт скрипту `--stream` (`--fallback-streams`
 для failover). `REVIEW_MODEL`-цепочка workflow — legacy fallback (поток 1):
@@ -171,14 +173,14 @@ Branch protection для `fah-verify` применяется автоматич�
 `REVIEW_MODEL` / `REVIEW_FALLBACK_MODELS` workflow-цепочки — legacy fallback
 (поток 1): используются только при пустом `--stream`, то есть при прямом
 запуске скрипта без выбранного потока. CI primary — первая модель выбранного
-потока (`select_stream`: свободный SubQ-поток 4 в приоритете, иначе
-lowest-numbered free); модели потоков перечислены выше (`DEFAULT_STREAMS`).
-Ключи: NVIDIA-модели (потоки 1–3) ходят с ключом `REVIEW_API_KEY`, SubQ-поток
-4 — с ключом SubQ-семейства (`SUBQ_API_KEY`, затем `SUBQ_API_KEY_2..16`).
+потока (`select_stream`: lowest-numbered free); модели потоков перечислены
+выше (`review.streams`).
+Ключи: потоки 1–3 ходят с ключом `REVIEW_API_KEY`, поток 4 — с ключом
+`NVIDIA_API_KEY_2`.
 Reviewer-ключ собирается декларативной цепочкой в шаге «Select reviewer
 key» (`scripts/nvidia_key.py --chain review`): explicit `REVIEW_API_KEY` →
-порядок `review.key_chain` из `fah.config.yml` (сейчас `subq-6` → `subq-5` →
-`nvidia`; `nvidia` резолвится последним fallback'ом). Значения не печатаются:
+порядок `review.key_chain` из `fah.config.yml` (сейчас `nvidia`;
+`nvidia` резолвится последним fallback'ом). Значения не печатаются:
 Review PR получает только имя через `secrets[steps.review-key.outputs.name]`.
 Ключ одного провайдера никогда не отправляется на endpoint другого
 (SubQ-ключ на NVIDIA и наоборот — fail-closed). Fallback срабатывает при

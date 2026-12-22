@@ -124,16 +124,14 @@ class StreamAnchorTest(unittest.TestCase):
         self.assertEqual(
             [(entry["stream"], entry["models"]) for entry in payload["streams"]],
             [
-                (1, ["minimaxai/minimax-m3.1-flash", "z-ai/glm-5.3-flash"]),
                 (
-                    2,
+                    stream_id,
                     [
+                        "minimaxai/minimax-m3.1-flash",
                         "thinkingmachines/inkling-2-small",
-                        "mistralai/mistral-large-4-1t-a52b",
                     ],
-                ),
-                (3, ["moonshotai/kimi-k3.1-pro"]),
-                (4, ["z-ai/glm-5.3-flash"]),
+                )
+                for stream_id in (1, 2, 3, 4)
             ],
         )
         for key in STREAM_ANCHOR:
@@ -160,40 +158,54 @@ class StreamAnchorTest(unittest.TestCase):
 
 class DefaultStreamsTest(unittest.TestCase):
     def test_owner_stream_scheme_exact_models_and_order(self) -> None:
-        # Схема владельца: потоки 1–3 — NVIDIA-модели через REVIEW_API_KEY;
-        # поток 4 — glm через NVIDIA_API_KEY_2 (SubQ/Savant убран 2026-12-21).
+        # Схема владельца 2026-12-21: в каждом потоке minimax (primary) →
+        # inkling-2-small (failover); потоки 1–3 через REVIEW_API_KEY,
+        # поток 4 — через NVIDIA_API_KEY_2.
         # Список декларативен (fah.config.yml), в коде константы 4 нет.
+        active_chain = (
+            "minimaxai/minimax-m3.1-flash",
+            "thinkingmachines/inkling-2-small",
+        )
         self.assertEqual(
             default_streams(),
             (
                 ReviewStream(
-                    stream_id=1,
-                    models=(
-                        "minimaxai/minimax-m3.1-flash",
-                        "z-ai/glm-5.3-flash",
-                    ),
-                    key_env="REVIEW_API_KEY",
+                    stream_id=1, models=active_chain, key_env="REVIEW_API_KEY"
                 ),
                 ReviewStream(
-                    stream_id=2,
-                    models=(
-                        "thinkingmachines/inkling-2-small",
-                        "mistralai/mistral-large-4-1t-a52b",
-                    ),
-                    key_env="REVIEW_API_KEY",
+                    stream_id=2, models=active_chain, key_env="REVIEW_API_KEY"
                 ),
                 ReviewStream(
-                    stream_id=3,
-                    models=("moonshotai/kimi-k3.1-pro",),
-                    key_env="REVIEW_API_KEY",
+                    stream_id=3, models=active_chain, key_env="REVIEW_API_KEY"
                 ),
                 ReviewStream(
-                    stream_id=4,
-                    models=("z-ai/glm-5.3-flash",),
-                    key_env="NVIDIA_API_KEY_2",
+                    stream_id=4, models=active_chain, key_env="NVIDIA_API_KEY_2"
                 ),
             ),
         )
+
+    def test_active_streams_exclude_glm_and_other_dormant_models(self) -> None:
+        # GLM убран из активных потоков (владелец 2026-12-21); deepseek и
+        # mistral dormant: deepseek -- только декларативно через
+        # CHEAPLLM_API_KEY с graceful skip, mistral на NVIDIA мёртв (410).
+        # Kimi в стек владельца не входит.
+        models = {model for stream in default_streams() for model in stream.models}
+        self.assertEqual(
+            models,
+            {
+                "minimaxai/minimax-m3.1-flash",
+                "thinkingmachines/inkling-2-small",
+            },
+        )
+        for dormant in (
+            "z-ai/glm-5.3-flash",
+            "deepseek",
+            "mistralai/mistral-large-4-1t-a52b",
+            "moonshotai/kimi-k3.1-pro",
+        ):
+            self.assertFalse(
+                any(dormant in model for model in models), msg=dormant
+            )
 
     def test_stream_count_comes_from_config_not_a_constant(self) -> None:
         # Два потока в конфиге → ровно два: число потоков не захардкожено.

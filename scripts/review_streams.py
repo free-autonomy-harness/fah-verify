@@ -7,12 +7,13 @@ SubQ-поток добавлен по предложению владельца 
 декларативен и живёт в ``fah.config.yml`` (``review.streams``); ниже —
 текущая схема владельца:
 
-- Поток 1: ``minimaxai/minimax-m3.1-flash``, затем ``z-ai/glm-5.3-flash``;
-- Поток 2: ``thinkingmachines/inkling-2-small``, затем
-  ``mistralai/mistral-large-4-1t-a52b``;
-- Поток 3: ``moonshotai/kimi-k3.1-pro``;
-- Поток 4: ``z-ai/glm-5.3-flash`` (NVIDIA, ``NVIDIA_API_KEY_2``;
-  SubQ/Savant убран 2026-12-21 срочной заменой владельца).
+- Потоки 1–4: ``minimaxai/minimax-m3.1-flash`` (primary), затем
+  ``thinkingmachines/inkling-2-small`` (failover) — активный стек
+  владельца 2026-12-21: только minimax и inkling. GLM в активных потоках
+  не используется; deepseek/mistral dormant (deepseek — только
+  декларативно через ``CHEAPLLM_API_KEY`` с graceful skip без секрета;
+  mistral на NVIDIA мёртв, HTTP 410, и не воскрешается). Поток 4 ходит
+  своим ключом ``NVIDIA_API_KEY_2``, потоки 1–3 — ``REVIEW_API_KEY``.
 
 Мульти-ключ (канон MULTI_KEY_SUPPORT 2026-12-19): поток несёт ЯВНЫЙ
 ``key_env`` — имя env-переменной со своим ключом. Если ``key_env`` не задан,

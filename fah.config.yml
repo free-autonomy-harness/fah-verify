@@ -37,22 +37,35 @@ review:
   # explicit REVIEW_API_KEY остаётся первым override'ом. Отсутствующий
   # ключ пропускается к следующему, пустая цепочка = fail-closed.
   key_chain: [nvidia]
+  # Стек владельца (2026-12-21): deepseek + minimax + inkling-small +
+  # mistral + glm. В активных потоках ТОЛЬКО minimax (primary) и
+  # inkling-2-small (failover):
+  #   * glm владелец в потоках не использует (держим dormant, не активным);
+  #   * deepseek подключается только декларативно через CHEAPLLM_API_KEY
+  #     и с graceful skip при отсутствии секрета -- маршрута в ревьюере
+  #     пока нет, поэтому в потоках его нет;
+  #   * mistral на NVIDIA мёртв (HTTP 410) и не воскрешается: нужен живой
+  #     провайдер с env-секретом, иначе поток в него не маршрутизируется.
+  # Поток 4 сохранён (не пустой) и ходит своим ключом NVIDIA_API_KEY_2;
+  # остальные потоки -- общим REVIEW_API_KEY.
   streams:
     - stream_id: 1
       models:
         - minimaxai/minimax-m3.1-flash
-        - z-ai/glm-5.3-flash
+        - thinkingmachines/inkling-2-small
       key_env: REVIEW_API_KEY
     - stream_id: 2
       models:
+        - minimaxai/minimax-m3.1-flash
         - thinkingmachines/inkling-2-small
-        - mistralai/mistral-large-4-1t-a52b
       key_env: REVIEW_API_KEY
     - stream_id: 3
       models:
-        - moonshotai/kimi-k3.1-pro
+        - minimaxai/minimax-m3.1-flash
+        - thinkingmachines/inkling-2-small
       key_env: REVIEW_API_KEY
     - stream_id: 4
       models:
-        - z-ai/glm-5.3-flash
+        - minimaxai/minimax-m3.1-flash
+        - thinkingmachines/inkling-2-small
       key_env: NVIDIA_API_KEY_2
