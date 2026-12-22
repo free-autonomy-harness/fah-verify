@@ -130,7 +130,10 @@ class StreamAnchorTest(unittest.TestCase):
             [
                 (stream_id, active_chain) for stream_id in (1, 2, 3, 4)
             ]
-            + [(5, ["z-ai/glm-5.3-flash"])],
+            + [
+                (5, ["freellmapi/auto"]),
+                (6, ["z-ai/glm-5.3-flash"]),
+            ],
         )
         for key in STREAM_ANCHOR:
             self.assertEqual(payload[key], STREAM_ANCHOR[key])
@@ -157,11 +160,12 @@ class StreamAnchorTest(unittest.TestCase):
 class DefaultStreamsTest(unittest.TestCase):
     def test_owner_stream_scheme_exact_models_and_order(self) -> None:
         # Схема владельца 2026-12-22: потоки 1–4 — minimax (primary) →
-        # inkling-2-small (failover); поток 5 — glm ПОСЛЕДНИМ резервом
-        # (glm запрещён только в OpenCode-субагентах). Потоки 1–3 и 5
-        # объявлены с REVIEW_API_KEY, поток 4 — с NVIDIA_API_KEY_2
-        # (lease/ёмкость). Список декларативен (fah.config.yml), в коде
-        # числа потоков нет.
+        # inkling-2-small (failover); поток 5 — резерв-роутер
+        # freellmapi/auto; поток 6 — glm ПОСЛЕДНИМ резервом (glm запрещён
+        # только в OpenCode-субагентах). Потоки 1–3 и 6 объявлены с
+        # REVIEW_API_KEY, поток 4 — с NVIDIA_API_KEY_2 (lease/ёмкость),
+        # поток 5 — с FREELLMAPI_KEY. Список декларативен (fah.config.yml),
+        # в коде числа потоков нет.
         active_chain = (
             "minimaxai/minimax-m3.1-flash",
             "thinkingmachines/inkling-2-small",
@@ -183,6 +187,11 @@ class DefaultStreamsTest(unittest.TestCase):
                 ),
                 ReviewStream(
                     stream_id=5,
+                    models=("freellmapi/auto",),
+                    key_env="FREELLMAPI_KEY",
+                ),
+                ReviewStream(
+                    stream_id=6,
                     models=("z-ai/glm-5.3-flash",),
                     key_env="REVIEW_API_KEY",
                 ),
@@ -201,9 +210,14 @@ class DefaultStreamsTest(unittest.TestCase):
             {
                 "minimaxai/minimax-m3.1-flash",
                 "thinkingmachines/inkling-2-small",
+                "freellmapi/auto",
                 "z-ai/glm-5.3-flash",
             },
         )
+        # Порядок потоков: freellmapi-резерв перед финальным glm.
+        self.assertEqual([stream.stream_id for stream in streams], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(streams[4].models, ("freellmapi/auto",))
+        self.assertEqual(streams[4].key_env, "FREELLMAPI_KEY")
         glm_positions = [
             (stream.stream_id, index)
             for stream in streams
@@ -229,6 +243,20 @@ class DefaultStreamsTest(unittest.TestCase):
             self.assertFalse(
                 any(dormant in model for model in models), msg=dormant
             )
+
+    def test_freellmapi_provider_is_declarative_without_values(self) -> None:
+        # Base URL -- только env-имя; значение (и секрет) в конфиг не пишется.
+        config = load_config()
+        provider = config["providers"]["freellmapi"]
+        self.assertEqual(provider["secret"], "FREELLMAPI_KEY")
+        self.assertEqual(provider["key_family"], "FREELLMAPI_KEY")
+        self.assertEqual(
+            provider["base_url_env"], "HARNESS_FREELLMAPI_BASE_URL"
+        )
+        self.assertEqual(provider["limit"], 1)
+        text = review_streams.CONFIG_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("localhost:3001", text)
+        self.assertNotIn("http://", text)
 
     def test_stream_count_comes_from_config_not_a_constant(self) -> None:
         # Два потока в конфиге → ровно два: число потоков не захардкожено.
@@ -422,9 +450,9 @@ class SelectStreamTest(unittest.TestCase):
         # Канон UVA-12: исчерпание всех потоков = явная ошибка, а не
         # общий занятый поток (никаких shared).
         with self.assertRaises(StreamCapacityError) as ctx:
-            select_stream({1, 2, 3, 4, 5})
+            select_stream({1, 2, 3, 4, 5, 6})
         self.assertIn("all review streams are busy", str(ctx.exception))
-        self.assertIn("[1, 2, 3, 4, 5]", str(ctx.exception))
+        self.assertIn("[1, 2, 3, 4, 5, 6]", str(ctx.exception))
 
     def test_busy_ids_validated(self) -> None:
         with self.assertRaises(StreamConfigError):
@@ -433,7 +461,7 @@ class SelectStreamTest(unittest.TestCase):
             select_stream(["1"])
 
     def test_key_capacity_skips_full_key_without_substitution(self) -> None:
-        limits = {"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1}
+        limits = {"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1, "FREELLMAPI_KEY": 1}
         # REVIEW-ключ занят одной lease, ключ потока 4 свободен → поток 4.
         self.assertEqual(
             select_stream(
@@ -441,16 +469,21 @@ class SelectStreamTest(unittest.TestCase):
             ),
             4,
         )
-        # Оба ключа заняты по лимиту: свободные потоки 2/3 есть, но их ключ
-        # исчерпан → явная capacity-ошибка, а не подстановка чужого ключа.
+        # Все ключи заняты по лимиту: свободные потоки 2/3/6 есть, но их
+        # ключи исчерпаны → явная capacity-ошибка, не подстановка чужого.
         with self.assertRaises(StreamCapacityError) as ctx:
             select_stream(
-                {1, 4},
+                {1, 4, 5},
                 key_limits=limits,
-                busy_key_counts={"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1},
+                busy_key_counts={
+                    "REVIEW_API_KEY": 1,
+                    "NVIDIA_API_KEY_2": 1,
+                    "FREELLMAPI_KEY": 1,
+                },
             )
         self.assertIn("REVIEW_API_KEY 1/1", str(ctx.exception))
         self.assertIn("NVIDIA_API_KEY_2 1/1", str(ctx.exception))
+        self.assertIn("FREELLMAPI_KEY 1/1", str(ctx.exception))
 
     def test_key_without_declared_limit_fails_closed(self) -> None:
         with self.assertRaises(StreamConfigError):
@@ -526,11 +559,12 @@ class ParseStreamIdsTest(unittest.TestCase):
 
 class OrderedStreamIdsTest(unittest.TestCase):
     def test_default_fallbacks_are_other_streams_ascending(self) -> None:
-        self.assertEqual(ordered_stream_ids(1), [1, 2, 3, 4, 5])
-        self.assertEqual(ordered_stream_ids(2), [2, 1, 3, 4, 5])
-        self.assertEqual(ordered_stream_ids(3), [3, 1, 2, 4, 5])
-        self.assertEqual(ordered_stream_ids(4), [4, 1, 2, 3, 5])
-        self.assertEqual(ordered_stream_ids(5), [5, 1, 2, 3, 4])
+        self.assertEqual(ordered_stream_ids(1), [1, 2, 3, 4, 5, 6])
+        self.assertEqual(ordered_stream_ids(2), [2, 1, 3, 4, 5, 6])
+        self.assertEqual(ordered_stream_ids(3), [3, 1, 2, 4, 5, 6])
+        self.assertEqual(ordered_stream_ids(4), [4, 1, 2, 3, 5, 6])
+        self.assertEqual(ordered_stream_ids(5), [5, 1, 2, 3, 4, 6])
+        self.assertEqual(ordered_stream_ids(6), [6, 1, 2, 3, 4, 5])
 
     def test_explicit_fallback_order_preserved(self) -> None:
         self.assertEqual(ordered_stream_ids(1, [3, 2]), [1, 3, 2])
@@ -723,7 +757,7 @@ class SelectReviewStreamTest(unittest.TestCase):
                 "stream_source": "computed",
                 "key_env": "REVIEW_API_KEY",
                 "busy_stream_ids": [],
-                "fallback_streams": "2,3,4,5",
+                "fallback_streams": "2,3,4,5,6",
             },
         )
 
@@ -755,11 +789,11 @@ class SelectReviewStreamTest(unittest.TestCase):
     def test_all_busy_is_explicit_capacity_error(self) -> None:
         with self.assertRaises(StreamCapacityError):
             select_review_stream(
-                payload_stream=None, busy_stream_ids={1, 2, 3, 4, 5}
+                payload_stream=None, busy_stream_ids={1, 2, 3, 4, 5, 6}
             )
         with self.assertRaises(StreamCapacityError):
             select_review_stream(
-                payload_stream=1, busy_stream_ids={1, 2, 3, 4, 5}
+                payload_stream=1, busy_stream_ids={1, 2, 3, 4, 5, 6}
             )
 
     def test_unknown_payload_stream_fails_closed(self) -> None:
@@ -777,11 +811,14 @@ class MultiKeyTest(unittest.TestCase):
     def test_stream_provider_and_route_key(self) -> None:
         subq = ReviewStream(1, ("subq/subq-savant-1.4",))
         nvidia = ReviewStream(2, ("z-ai/glm-5.3-flash",))
+        free = ReviewStream(4, ("freellmapi/auto",))
         explicit = ReviewStream(3, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_2")
         self.assertEqual(stream_provider(subq), "subq")
         self.assertEqual(stream_provider(nvidia), "nvidia")
+        self.assertEqual(stream_provider(free), "freellmapi")
         self.assertEqual(stream_key_env(subq), "SUBQ_API_KEY")
         self.assertEqual(stream_key_env(nvidia), "REVIEW_API_KEY")
+        self.assertEqual(stream_key_env(free), "FREELLMAPI_KEY")
         # Явное имя приоритетнее маршрута.
         self.assertEqual(stream_key_env(explicit), "SUBQ_API_KEY_2")
 
@@ -806,6 +843,7 @@ class MultiKeyTest(unittest.TestCase):
         for models, name in (
             (("z-ai/glm-5.3-flash",), "SUBQ_API_KEY"),
             (("z-ai/glm-5.3-flash",), "SUBQ_API_KEY_2"),
+            (("freellmapi/auto",), "REVIEW_API_KEY"),
             (
                 ("minimaxai/minimax-m3.1-flash", "z-ai/glm-5.3-flash"),
                 "SUBQ_API_KEY",
@@ -927,7 +965,7 @@ class MultiKeyTest(unittest.TestCase):
         # Ёмкость от мусорного SUBQ_API_KEY_1 не появляется.
         self.assertEqual(
             provider_capacity({"SUBQ_API_KEY_1": "garbage"}, load_config()),
-            {"nvidia": 0, "subq": 0},
+            {"nvidia": 0, "freellmapi": 0, "subq": 0},
         )
 
     def test_discover_invalid_start_index_fails_closed(self) -> None:
@@ -949,19 +987,19 @@ class MultiKeyTest(unittest.TestCase):
     def test_provider_limits_and_capacity_scale_with_keys(self) -> None:
         config = load_config()
         self.assertEqual(
-            provider_limits(config, env={}), {"nvidia": 1, "subq": 5}
+            provider_limits(config, env={}), {"nvidia": 1, "freellmapi": 1, "subq": 5}
         )
-        self.assertEqual(provider_capacity({}, config), {"nvidia": 0, "subq": 0})
+        self.assertEqual(provider_capacity({}, config), {"nvidia": 0, "freellmapi": 0, "subq": 0})
         self.assertEqual(
             provider_capacity({"SUBQ_API_KEY": "a"}, config),
-            {"nvidia": 0, "subq": 5},
+            {"nvidia": 0, "freellmapi": 0, "subq": 5},
         )
         # 2 ключа SubQ = 10 задач (5 на ключ), а не константа.
         self.assertEqual(
             provider_capacity(
                 {"SUBQ_API_KEY": "a", "SUBQ_API_KEY_2": "b"}, config
             ),
-            {"nvidia": 0, "subq": 10},
+            {"nvidia": 0, "freellmapi": 0, "subq": 10},
         )
         self.assertEqual(
             provider_capacity(
@@ -980,7 +1018,7 @@ class MultiKeyTest(unittest.TestCase):
         # SUBQ_API_KEY_1 не существует (нумерация SubQ с _2): ёмкости не даёт.
         self.assertEqual(
             provider_capacity({"SUBQ_API_KEY_1": "garbage"}, config),
-            {"nvidia": 0, "subq": 0},
+            {"nvidia": 0, "freellmapi": 0, "subq": 0},
         )
         # _2 принимается как второй SubQ-ключ: 2 × лимит 5.
         self.assertEqual(
@@ -992,7 +1030,7 @@ class MultiKeyTest(unittest.TestCase):
                 },
                 config,
             ),
-            {"nvidia": 0, "subq": 10},
+            {"nvidia": 0, "freellmapi": 0, "subq": 10},
         )
         # NVIDIA _1 легитимен: 1 ключ × лимит 1.
         self.assertEqual(
@@ -1030,7 +1068,7 @@ class MultiKeyTest(unittest.TestCase):
         # Единое имя env-override: HARNESS_KEY_LIMIT_<PROVIDER>.
         self.assertEqual(
             provider_limits(config, env={"HARNESS_KEY_LIMIT_SUBQ": "7"}),
-            {"nvidia": 1, "subq": 7},
+            {"nvidia": 1, "freellmapi": 1, "subq": 7},
         )
         self.assertEqual(
             provider_capacity(
@@ -1087,7 +1125,7 @@ class MultiKeyTest(unittest.TestCase):
     def test_stream_key_limits_declarative(self) -> None:
         self.assertEqual(
             stream_key_limits(default_streams(), load_config(), env={}),
-            {"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1},
+            {"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1, "FREELLMAPI_KEY": 1},
         )
 
     def test_validate_streams_rejects_non_canonical_key_index(self) -> None:

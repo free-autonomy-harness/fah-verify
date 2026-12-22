@@ -447,6 +447,10 @@ jobs:
           # чужая подстановка ключа на чужой endpoint запрещена.
           VERIFY_NVIDIA_API_KEY: ${{ secrets.VERIFY_NVIDIA_API_KEY }}
           NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
+          # FreeLLMAPI-резерв: ключ и base URL по ИМЕНИ; пусто -- поток
+          # пропускается (graceful skip), workflow не падает.
+          FREELLMAPI_KEY: ${{ secrets.FREELLMAPI_KEY }}
+          HARNESS_FREELLMAPI_BASE_URL: ${{ vars.HARNESS_FREELLMAPI_BASE_URL }}
           NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
           NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
           NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}

@@ -155,13 +155,14 @@ Branch protection для `fah-verify` применяется автоматич�
 Потоки ревью (`scripts/review_streams.py` — единый источник правды,
 `review.streams` в `fah.config.yml`): потоки 1–4 —
 `minimaxai/minimax-m3.1-flash` (primary) → `thinkingmachines/inkling-2-small`
-(failover), поток 5 — резерв `z-ai/glm-5.3-flash` ПОСЛЕДНИМ (владелец
-2026-12-22: glm запрещён только в OpenCode-субагентах, в харнес-цепочках
-допустим). deepseek/mistral dormant: deepseek подключается только
-декларативно через `CHEAPLLM_API_KEY` с graceful skip без секрета, mistral
-на NVIDIA мёртв (HTTP 410) и не воскрешается. Поток 4 объявлен с
-`key_env: NVIDIA_API_KEY_2` (lease/ёмкость), остальные — с `REVIEW_API_KEY`;
-вызов LLM идёт с ключом потока (при отсутствии/401 — следующий живой ключ).
+(failover), поток 5 — резерв-роутер `freellmapi/auto`, поток 6 — финальный
+резерв `z-ai/glm-5.3-flash` ПОСЛЕДНИМ (владелец 2026-12-22: glm запрещён
+только в OpenCode-субагентах, в харнес-цепочках допустим). deepseek/mistral
+dormant: deepseek подключается только декларативно через `CHEAPLLM_API_KEY`
+с graceful skip без секрета, mistral на NVIDIA мёртв (HTTP 410) и не
+воскрешается. Поток 4 объявлен с `key_env: NVIDIA_API_KEY_2` (lease/ёмкость),
+поток 5 — с `FREELLMAPI_KEY`, остальные — с `REVIEW_API_KEY`; вызов LLM идёт
+с ключом потока (при отсутствии/401 — следующий живой ключ).
 `select_stream` берёт
 свободный поток с наименьшим номером; все заняты — явная fail-closed
 ошибка. Workflow
@@ -178,9 +179,16 @@ Branch protection для `fah-verify` применяется автоматич�
 запуске скрипта без выбранного потока. CI primary — первая модель выбранного
 потока (`select_stream`: lowest-numbered free); модели потоков перечислены
 выше (`review.streams`).
-Ключи: потоки 1–3 и 5 объявлены с `REVIEW_API_KEY`, поток 4 — с
-`NVIDIA_API_KEY_2`; вызов LLM идёт с ключом потока (при отсутствии/401 —
-следующий живой ключ цепочки).
+Ключи: потоки 1–3 и 6 объявлены с `REVIEW_API_KEY`, поток 4 — с
+`NVIDIA_API_KEY_2`, поток 5 — с `FREELLMAPI_KEY`; вызов LLM идёт с ключом
+потока (при отсутствии/401 — следующий живой ключ цепочки).
+FreeLLMAPI-резерв ходит на `HARNESS_FREELLMAPI_BASE_URL` (repo variable;
+default `http://localhost:3001/v1`, модельный id `auto`); нет
+`FREELLMAPI_KEY` — поток пропускается без подмены чужим ключом.
+`review.key_chain` остаётся `[nvidia]`: селектор выдаёт ОДИН глобальный
+`REVIEW_API_KEY` без маршрутизации по провайдерам, поэтому FreeLLMAPI-ключ
+в этой цепочке мог бы уйти на NVIDIA-endpoint; FreeLLMAPI подключён
+отдельным потоком со своим `key_env`.
 Reviewer-ключ собирается декларативной цепочкой в шаге «Select reviewer
 key» (`scripts/nvidia_key.py --chain review`): explicit `REVIEW_API_KEY` →
 порядок `review.key_chain` из `fah.config.yml` (сейчас `[nvidia]` —

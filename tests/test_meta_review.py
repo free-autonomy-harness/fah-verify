@@ -494,6 +494,71 @@ class NvidiaCallTest(unittest.TestCase):
         self.assertEqual(captured["payload"]["reasoning_effort"], "max")
         self.assertIs(captured["payload"]["stream"], True)
 
+    def test_freellmapi_model_routes_to_router_with_its_key(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            captured["payload"] = json.loads(req.data)  # type: ignore[attr-defined]
+            captured["url"] = req.full_url  # type: ignore[attr-defined]
+            captured["auth"] = req.get_header("Authorization")  # type: ignore[attr-defined]
+            return self._sse_response(self._sse(
+                {"choices": [{"delta": {"content": "x"}, "finish_reason": "stop"}]}
+            ))
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HARNESS_FREELLMAPI_BASE_URL": "https://router.example/v1/",
+                "SUBQ_API_KEY": "",
+                "SUBQ_API_KEY_2": "",
+                "SUBQ_API_KEY_3": "",
+            },
+        ):
+            with mock.patch("urllib.request.urlopen", fake_urlopen):
+                meta_review.call_nvidia(
+                    "free-key", prompt="p", model="freellmapi/auto"
+                )
+        self.assertEqual(
+            captured["url"], "https://router.example/v1/chat/completions"
+        )
+        self.assertEqual(captured["auth"], "Bearer free-key")
+        self.assertEqual(captured["payload"]["model"], "auto")
+
+    def test_freellmapi_base_url_default_override_and_garbage(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                meta_review._freellmapi_url(),
+                meta_review.FREELLMAPI_URL_DEFAULT,
+            )
+        with mock.patch.dict(
+            os.environ,
+            {meta_review.FREELLMAPI_URL_ENV: "https://router.example/v1/"},
+            clear=True,
+        ):
+            self.assertEqual(
+                meta_review._freellmapi_url(), "https://router.example/v1"
+            )
+        with mock.patch.dict(
+            os.environ,
+            {meta_review.FREELLMAPI_URL_ENV: "ftp://router.example/v1"},
+            clear=True,
+        ):
+            with self.assertRaises(meta_review.ReviewError):
+                meta_review._freellmapi_url()
+
+    def test_freellmapi_model_without_key_fails_before_call(self) -> None:
+        called = []
+
+        def fake_urlopen(req: object, timeout: int = 0) -> object:
+            called.append(req)
+            raise AssertionError("urlopen must not be called without FREELLMAPI_KEY")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(meta_review.ReviewError) as ctx:
+                meta_review.call_nvidia("", prompt="p", model="freellmapi/auto")
+        self.assertIn("FREELLMAPI_KEY", str(ctx.exception))
+        self.assertEqual(called, [])
+
     def test_subq_model_without_env_key_fails_before_call(self) -> None:
         called = []
 
@@ -4855,7 +4920,11 @@ class MetaReviewStreamsTest(unittest.TestCase):
             llm,
             stream=4,
             review_api_key="",
-            env={"REVIEW_API_KEY": "", "NVIDIA_API_KEY_2": "only-key"},
+            env={
+                "REVIEW_API_KEY": "",
+                "NVIDIA_API_KEY_2": "only-key",
+                "FREELLMAPI_KEY": "",
+            },
         )
         self.assertEqual(calls, [self.MINIMAX])
         self.assertEqual(result["verdict"], "unavailable")
@@ -4881,7 +4950,11 @@ class MetaReviewStreamsTest(unittest.TestCase):
             llm,
             stream=1,
             review_api_key="",
-            env={"REVIEW_API_KEY": "key-one", "NVIDIA_API_KEY_2": "key-two"},
+            env={
+                "REVIEW_API_KEY": "key-one",
+                "NVIDIA_API_KEY_2": "key-two",
+                "FREELLMAPI_KEY": "",
+            },
         )
         self.assertEqual(keys, ["key-one", "key-two"])
         self.assertEqual(result["verdict"], "approve")
@@ -4901,6 +4974,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
             env={
                 "REVIEW_API_KEY": "global-key",
                 "NVIDIA_API_KEY_2": "stream4-key",
+                "FREELLMAPI_KEY": "",
             },
         )
         self.assertEqual(keys, ["stream4-key"])
@@ -4920,11 +4994,53 @@ class MetaReviewStreamsTest(unittest.TestCase):
             llm,
             stream=1,
             review_api_key="",
-            env={"REVIEW_API_KEY": "", "NVIDIA_API_KEY_2": "stream4-key"},
+            env={
+                "REVIEW_API_KEY": "",
+                "NVIDIA_API_KEY_2": "stream4-key",
+                "FREELLMAPI_KEY": "",
+            },
         )
         self.assertEqual(keys, ["stream4-key"])
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["verdict_stream"], 4)
+
+    def test_freellmapi_stream_uses_its_key(self) -> None:
+        # Поток 5 ходит ключом FREELLMAPI_KEY, а не глобальным REVIEW_API_KEY.
+        calls: list[tuple[str, str]] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append((model, api_key))
+            return self.APPROVE
+
+        result = self._review(
+            llm,
+            stream=5,
+            review_api_key="",
+            env={"REVIEW_API_KEY": "", "FREELLMAPI_KEY": "free-key"},
+        )
+        self.assertEqual(calls, [("freellmapi/auto", "free-key")])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["verdict_stream"], 5)
+
+    def test_freellmapi_missing_key_is_skipped_without_substitution(self) -> None:
+        # Нет FREELLMAPI_KEY: freellmapi-поток пропускается, NVIDIA-ключ
+        # не подставляется на чужой endpoint; ревью идёт следующим потоком.
+        calls: list[tuple[str, str]] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            calls.append((model, api_key))
+            return self.APPROVE
+
+        result = self._review(
+            llm,
+            stream=5,
+            env={"FREELLMAPI_KEY": "", "REVIEW_API_KEY": "nvidia-key"},
+        )
+        self.assertNotIn("freellmapi/auto", [model for model, _key in calls])
+        self.assertTrue(calls)
+        self.assertEqual({key for _model, key in calls}, {"nvidia-key"})
+        self.assertEqual(result["verdict"], "approve")
+        self.assertNotEqual(result["verdict_stream"], 5)
 
     def test_no_live_stream_key_is_unavailable_before_llm(self) -> None:
         # Ни одного живого ключа в цепочке потоков: unavailable с точной
@@ -4934,7 +5050,11 @@ class MetaReviewStreamsTest(unittest.TestCase):
             llm,
             stream=1,
             review_api_key="",
-            env={"REVIEW_API_KEY": "", "NVIDIA_API_KEY_2": ""},
+            env={
+                "REVIEW_API_KEY": "",
+                "NVIDIA_API_KEY_2": "",
+                "FREELLMAPI_KEY": "",
+            },
         )
         self.assertEqual(calls, [])
         self.assertEqual(result["verdict"], "unavailable")
@@ -4942,6 +5062,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         self.assertIn("no live review key in stream chain", result["reasons"][0])
         self.assertIn("REVIEW_API_KEY", result["reasons"][0])
         self.assertIn("NVIDIA_API_KEY_2", result["reasons"][0])
+        self.assertIn("FREELLMAPI_KEY", result["reasons"][0])
 
     def test_stream1_chain_is_minimax_then_inkling(self) -> None:
         # Выбор потока 1: цепочка = minimax, затем inkling (порядок владельца).
@@ -4957,7 +5078,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["conclusion"], "success")
         self.assertEqual(result["stream"], 1)
-        self.assertEqual(result["stream_chain"], [1, 2, 3, 4, 5])
+        self.assertEqual(result["stream_chain"], [1, 2, 3, 4, 5, 6])
         self.assertEqual(result["verdict_stream"], 1)
         self.assertEqual(
             [(a["stream"], a["model"], a["ok"]) for a in result["model_attempts"]],
@@ -4980,7 +5101,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
         result = self._review(llm, stream=2)
         self.assertEqual(calls, [self.MINIMAX, self.MINIMAX, self.INKLING])
         self.assertEqual(result["stream"], 2)
-        self.assertEqual(result["stream_chain"], [2, 1, 3, 4, 5])
+        self.assertEqual(result["stream_chain"], [2, 1, 3, 4, 5, 6])
 
     def test_failover_between_streams_is_ordered(self) -> None:
         # Исчерпан поток 1 → поток 2 → поток 3; approve приходит в потоке 3.
@@ -5000,7 +5121,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
             ],
         )
         self.assertEqual(result["stream"], 1)
-        self.assertEqual(result["stream_chain"], [1, 2, 3, 4, 5])
+        self.assertEqual(result["stream_chain"], [1, 2, 3, 4, 5, 6])
         self.assertEqual(result["verdict_stream"], 3)
         self.assertEqual(
             [a["stream"] for a in result["model_attempts"]],
@@ -5022,7 +5143,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
             ],
         )
         self.assertEqual(result["stream"], 3)
-        self.assertEqual(result["stream_chain"], [3, 1, 2, 4, 5])
+        self.assertEqual(result["stream_chain"], [3, 1, 2, 4, 5, 6])
 
     def test_explicit_fallback_streams_override(self) -> None:
         # Явный fallback-список сохраняет порядок: 1 → 3 → 2.
@@ -5319,7 +5440,9 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
     S2B = "thinkingmachines/inkling-2-small"
     S3 = "minimaxai/minimax-m3.1-flash"
     S4 = "thinkingmachines/inkling-2-small"
-    # Резервный поток 5: glm последним fallback'ом (владелец 2026-12-22).
+    # Резервные потоки: 5 -- FreeLLMAPI-роутер, 6 -- glm последним
+    # fallback'ом (владелец 2026-12-22).
+    FREE = "freellmapi/auto"
     GLM = "z-ai/glm-5.3-flash"
 
     MATRIX: tuple[dict[str, Any], ...] = (
@@ -5474,15 +5597,19 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "row": "all_models_streams_exhausted",
             "busy": (2, 3, 4),
             "selected": 1,
-            # Поток 4 ходит своим key_env: без него он пропускается, и
-            # строка перестала бы проверять исчерпание ВСЕХ потоков.
-            "env": {"NVIDIA_API_KEY_2": "stream4-secret"},
+            # Потоки 4/5 ходят своими key_env: без них они пропускаются,
+            # и строка перестала бы проверять исчерпание ВСЕХ потоков.
+            "env": {
+                "NVIDIA_API_KEY_2": "stream4-secret",
+                "FREELLMAPI_KEY": "stream5-secret",
+            },
             "answers": {
                 S1A: meta_review.NvidiaHTTPError(429, "rate limited"),
                 S1B: meta_review.NvidiaHTTPError(429, "rate limited"),
+                FREE: meta_review.NvidiaHTTPError(429, "rate limited"),
                 GLM: meta_review.NvidiaHTTPError(429, "rate limited"),
             },
-            "calls": (MINIMAX, INKLING) * 4 + (GLM,),
+            "calls": (MINIMAX, INKLING) * 4 + (FREE, GLM),
             "attempts": (
                 (1, MINIMAX, 1, False, "http_429"),
                 (1, INKLING, 1, False, "http_429"),
@@ -5492,11 +5619,12 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 (3, INKLING, 1, False, "http_429"),
                 (4, MINIMAX, 1, False, "http_429"),
                 (4, INKLING, 1, False, "http_429"),
-                (5, GLM, 1, False, "http_429"),
+                (5, FREE, 1, False, "http_429"),
+                (6, GLM, 1, False, "http_429"),
             ),
             "failover": True,
             "verdict": "unavailable",
-            "reason": "streams [1, 2, 3, 4, 5]",
+            "reason": "streams [1, 2, 3, 4, 5, 6]",
         },
     )
 

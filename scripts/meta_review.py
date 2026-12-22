@@ -87,6 +87,13 @@ NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 # NVIDIA (upstream model id — без префикса: subq-savant-1.4).
 SUBQ_URL = "https://api.subq.ai/v1/chat/completions"
 SUBQ_MODEL_PREFIX = "subq/"
+# FreeLLMAPI -- OpenAI-compatible роутер (модель auto). Endpoint задаётся
+# env HARNESS_FREELLMAPI_BASE_URL (repo variable), значение по умолчанию
+# документировано в README: http://localhost:3001/v1. Ключ -- FREELLMAPI_KEY
+# (секрет workflow); значений в коде нет.
+FREELLMAPI_URL_ENV = "HARNESS_FREELLMAPI_BASE_URL"
+FREELLMAPI_URL_DEFAULT = "http://localhost:3001/v1"
+FREELLMAPI_MODEL_PREFIX = "freellmapi/"
 DEFAULT_MODEL = "minimaxai/minimax-m3.1-flash"
 # Fallback-цепочка ревьюера: REVIEW_MODEL (--model) — первичная модель, затем
 # известные рабочие модели (по умолчанию MiniMax; env
@@ -2243,6 +2250,23 @@ def _stream_completion(
     return "".join(parts).strip(), finish_reason, reasoning_seen
 
 
+def _freellmapi_url() -> str:
+    """Base URL FreeLLMAPI: env HARNESS_FREELLMAPI_BASE_URL или документированный default.
+
+    Возвращается endpoint без хвостового ``/``; сам URL не секрет, ключ
+    сюда не попадает. Мусор в env -- ReviewError (fail-closed), а не
+    тихая подстановка другого адреса.
+    """
+    raw = os.environ.get(FREELLMAPI_URL_ENV, "").strip()
+    base = (raw or FREELLMAPI_URL_DEFAULT).rstrip("/")
+    if not base.startswith(("http://", "https://")) or len(base) < len("http://x"):
+        raise ReviewError(
+            f"{FREELLMAPI_URL_ENV}: expected http(s)://host[:port][/path], "
+            f"got {base!r}"
+        )
+    return base
+
+
 def call_nvidia(
     api_key: str,
     *,
@@ -2259,6 +2283,7 @@ def call_nvidia(
     timeout, переданный в urlopen.
     """
     is_subq = model.startswith(SUBQ_MODEL_PREFIX)
+    is_freellmapi = model.startswith(FREELLMAPI_MODEL_PREFIX)
     # Живые имена SubQ-семейства (base + _2..16) из явного allowlist env:
     # нужны и маршруту SubQ, и guard'у NVIDIA (чужой ключ не подставляется).
     subq_family = review_streams.discover_key_envs(
@@ -2279,6 +2304,18 @@ def call_nvidia(
                 raise ReviewError("SUBQ_API_KEY is not set")
         upstream_model = model[len(SUBQ_MODEL_PREFIX):]
         url = SUBQ_URL
+    elif is_freellmapi:
+        if not api_key:
+            raise ReviewError("FREELLMAPI_KEY is not set")
+        if str(api_key).strip() in subq_values:
+            # Fail-closed: SubQ-секрет не отправляется на чужой endpoint.
+            raise ReviewError(
+                "FREELLMAPI_KEY is a SubQ key; refusing to send it to the "
+                "FreeLLMAPI endpoint (cross-provider key substitution is "
+                "forbidden)"
+            )
+        upstream_model = model[len(FREELLMAPI_MODEL_PREFIX):]
+        url = f"{_freellmapi_url()}/chat/completions"
     else:
         if not api_key:
             raise ReviewError("REVIEW_API_KEY is not set")
@@ -3238,8 +3275,13 @@ def _run_review_unit(
             ]
         else:
             key_note = f" (key env {failed_key_env})" if failed_key_env else ""
+            provider_label = (
+                "FreeLLMAPI"
+                if fatal_model.startswith(FREELLMAPI_MODEL_PREFIX)
+                else "NVIDIA"
+            )
             reasons = [
-                "reviewer unavailable: NVIDIA auth error "
+                f"reviewer unavailable: {provider_label} auth error "
                 f"(HTTP 401) on model {fatal_model}{key_note}: "
                 "в цепочке потоков не осталось другого живого ключа — "
                 "failover моделей/потоков остановлен, нужна рабочая "

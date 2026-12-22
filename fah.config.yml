@@ -14,6 +14,18 @@ providers:
     # Единое имя лимита; env-override: HARNESS_KEY_LIMIT_NVIDIA.
     limit: 1
 
+  freellmapi:
+    # OpenAI-compatible роутер (маршрут-резерв потоков, модель auto).
+    # Base URL -- только ИМЯ env: значение задаёт vars/окружение,
+    # документированный default живёт в scripts/meta_review.py и README.
+    # Секретов и значений URL здесь нет.
+    secret: FREELLMAPI_KEY
+    key_family: FREELLMAPI_KEY
+    key_index_start: 1
+    queue: service
+    limit: 1
+    base_url_env: HARNESS_FREELLMAPI_BASE_URL
+
   subq:
     # Спящий провайдер: активных SubQ-маршрутов/ключей нет (убраны
     # 2026-12-21). Блок оставлен для канона семейства в коде/тестах;
@@ -36,6 +48,9 @@ review:
   # владельца, баланс SubQ исчерпан): активных SubQ-ключей нет.
   # explicit REVIEW_API_KEY остаётся первым override'ом. Отсутствующий
   # ключ пропускается к следующему, пустая цепочка = fail-closed.
+  # FreeLLMAPI сюда НЕ входит: селектор выдаёт один глобальный ключ без
+  # маршрутизации по провайдерам, и FREELLMAPI_KEY мог бы уйти на
+  # NVIDIA-endpoint. FreeLLMAPI подключён отдельным потоком со своим key_env.
   key_chain: [nvidia]
   # Стек владельца (2026-12-22): minimax и inkling-2-small -- основные
   # модели потоков; glm -- только ПОСЛЕДНИЙ резерв. Владелец 2026-12-22:
@@ -48,7 +63,7 @@ review:
   #     провайдер с env-секретом, иначе поток в него не маршрутизируется.
   # Поток 4 сохранён (не пустой): его key_env NVIDIA_API_KEY_2 учитывается
   # в lease/ёмкости. Сам вызов LLM идёт с единым REVIEW_API_KEY, который
-  # выбирает review.key_chain (потоки 1-3, 5 объявлены с тем же именем).
+  # выбирает review.key_chain (потоки 1-3 и 6 объявлены с тем же именем).
   streams:
     - stream_id: 1
       models:
@@ -70,9 +85,16 @@ review:
         - minimaxai/minimax-m3.1-flash
         - thinkingmachines/inkling-2-small
       key_env: NVIDIA_API_KEY_2
-    # Резервный поток: glm пробуется ПОСЛЕДНИМ, когда основные
-    # minimax/inkling-потоки исчерпаны.
+    # Резервный маршрут FreeLLMAPI (модель auto): ключ FREELLMAPI_KEY,
+    # endpoint -- HARNESS_FREELLMAPI_BASE_URL. Нет ключа -- поток
+    # пропускается без подмены чужим ключом.
     - stream_id: 5
+      models:
+        - freellmapi/auto
+      key_env: FREELLMAPI_KEY
+    # Финальный резерв: glm пробуется ПОСЛЕДНИМ, когда все основные и
+    # freellmapi-потоки исчерпаны.
+    - stream_id: 6
       models:
         - z-ai/glm-5.3-flash
       key_env: REVIEW_API_KEY

@@ -461,10 +461,13 @@ class MetaReviewWorkflowTest(unittest.TestCase):
                 self.assertIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
                 for index in range(2, 17, 2):
                     self.assertIn(f"secrets.NVIDIA_API_KEY_{index}", blob)
+                self.assertIn("secrets.FREELLMAPI_KEY", blob)
+                self.assertIn("vars.HARNESS_FREELLMAPI_BASE_URL", blob)
             else:
                 self.assertNotIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
                 for index in range(2, 17, 2):
                     self.assertNotIn(f"secrets.NVIDIA_API_KEY_{index}", blob)
+                self.assertNotIn("secrets.FREELLMAPI_KEY", blob)
             self.assertNotIn("secrets.SUBQ_API_KEY", blob)
         # Ключи агента/мерджера в ревьюере не используются.
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -628,6 +631,12 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "2100")
         self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "900")
         self.assertEqual(env["REVIEW_PUBLISH_RESERVE_SECONDS"], "60")
+        # FreeLLMAPI-резерв: только имена; пусто -> graceful skip потока.
+        self.assertEqual(env["FREELLMAPI_KEY"], "${{ secrets.FREELLMAPI_KEY }}")
+        self.assertEqual(
+            env["HARNESS_FREELLMAPI_BASE_URL"],
+            "${{ vars.HARNESS_FREELLMAPI_BASE_URL }}",
+        )
 
     def test_review_budget_fits_job_timeout_and_lease_ttl(self) -> None:
         """Бюджет ревью укладывается в timeout job'а, а job — в lease TTL.
