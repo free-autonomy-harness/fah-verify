@@ -118,14 +118,24 @@ class AcquireTest(unittest.TestCase):
         # Один NVIDIA-ключ с лимитом 1 уже занят, SubQ-ключ тоже:
         # свободные потоки 2/3 есть, но ключи исчерпаны → явная ошибка.
         gh = FakeLeaseGH(
-            [(100, 1, "REVIEW_API_KEY"), (101, 4, "SUBQ_API_KEY")]
+            [
+                (100, 1, "REVIEW_API_KEY"),
+                (101, 4, "SUBQ_API_KEY"),
+                (102, 5, "FREELLMAPI_KEY"),
+            ]
         )
         with self.assertRaises(Exception) as ctx:
             self._acquire(
-                gh, key_limits={"REVIEW_API_KEY": 1, "SUBQ_API_KEY": 5}
+                gh,
+                key_limits={
+                    "REVIEW_API_KEY": 1,
+                    "SUBQ_API_KEY": 5,
+                    "FREELLMAPI_KEY": 1,
+                },
             )
         self.assertIn("REVIEW_API_KEY 1/1", str(ctx.exception))
         self.assertIn("SUBQ_API_KEY 1/5", str(ctx.exception))
+        self.assertIn("FREELLMAPI_KEY 1/1", str(ctx.exception))
         self.assertEqual(gh.created, [])
 
     def test_capacity_not_enforced_without_limits(self) -> None:
@@ -228,7 +238,7 @@ class AcquireTest(unittest.TestCase):
 
     def test_all_busy_is_explicit_capacity_error(self) -> None:
         # Канон UVA-12: исчерпание всех потоков = явная ошибка, без shared.
-        gh = FakeLeaseGH([(100, 1), (101, 2), (102, 3), (103, 4)])
+        gh = FakeLeaseGH([(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6)])
         with self.assertRaises(Exception) as ctx:
             self._acquire(gh)
         self.assertIn("all review streams are busy", str(ctx.exception))

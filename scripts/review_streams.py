@@ -7,12 +7,19 @@ SubQ-поток добавлен по предложению владельца 
 декларативен и живёт в ``fah.config.yml`` (``review.streams``); ниже —
 текущая схема владельца:
 
-- Поток 1: ``minimaxai/minimax-m3.1-flash``, затем ``z-ai/glm-5.3-flash``;
-- Поток 2: ``thinkingmachines/inkling-2-small``, затем
-  ``mistralai/mistral-large-4-1t-a52b``;
-- Поток 3: ``moonshotai/kimi-k3.1-pro``;
-- Поток 4: ``z-ai/glm-5.3-flash`` (NVIDIA, ``NVIDIA_API_KEY_2``;
-  SubQ/Savant убран 2026-12-21 срочной заменой владельца).
+- Потоки 1–4: ``minimaxai/minimax-m3.1-flash`` (primary), затем
+  ``thinkingmachines/inkling-2-small`` (failover) — основные модели
+  владельца 2026-12-22; поток 5 — резерв-роутер ``freellmapi/auto``
+  (``FREELLMAPI_KEY``, base URL из ``HARNESS_FREELLMAPI_BASE_URL``);
+  поток 6 — финальный резерв ``z-ai/glm-5.3-flash`` ПОСЛЕДНИМ (glm
+  запрещён только в OpenCode-субагентах, в харнес-цепочках допустим).
+  deepseek/mistral dormant (deepseek — только декларативно через
+  ``CHEAPLLM_API_KEY`` с graceful skip без секрета; mistral на NVIDIA
+  мёртв, HTTP 410, и не воскрешается). Поток 4 объявлен с
+  ``key_env: NVIDIA_API_KEY_2`` (lease/ёмкость), поток 5 — с
+  ``FREELLMAPI_KEY``, остальные — с ``REVIEW_API_KEY``; вызов LLM идёт с
+  ключом потока, а при его отсутствии/401 — со следующим живым ключом
+  цепочки.
 
 Мульти-ключ (канон MULTI_KEY_SUPPORT 2026-12-19): поток несёт ЯВНЫЙ
 ``key_env`` — имя env-переменной со своим ключом. Если ``key_env`` не задан,
@@ -137,7 +144,16 @@ SUBQ_KEY_ENV = "SUBQ_API_KEY"
 # HARNESS_KEY_LIMIT_<PROVIDER>; источник истины — providers.<p>.limit.
 _KEY_LIMIT_ENV_PREFIX = "HARNESS_KEY_LIMIT_"
 _SUBQ_MODEL_PREFIX = "subq/"
-_ROUTE_KEY_ENV = {"subq": SUBQ_KEY_ENV, "nvidia": REVIEW_KEY_ENV}
+# OpenAI-compatible роутер FreeLLMAPI: модель ``freellmapi/<id>`` (резерв —
+# ``freellmapi/auto``), ключ -- FREELLMAPI_KEY, endpoint -- env
+# HARNESS_FREELLMAPI_BASE_URL (default документирован в meta_review/README).
+FREELLMAPI_KEY_ENV = "FREELLMAPI_KEY"
+_FREELMAPI_MODEL_PREFIX = "freellmapi/"
+_ROUTE_KEY_ENV = {
+    "subq": SUBQ_KEY_ENV,
+    "nvidia": REVIEW_KEY_ENV,
+    "freellmapi": FREELLMAPI_KEY_ENV,
+}
 
 # ---------------------------------------------------------------- leases
 # Единственный источник констант lease-схемы в этом репозитории. Значения
@@ -288,12 +304,18 @@ def _validate_key_env(name: object, *, field: str) -> str:
 
 
 def model_provider(model: str) -> str:
-    """Провайдер одной модели по маршруту meta_review: ``subq`` или ``nvidia``.
+    """Провайдер одной модели по маршруту meta_review.
 
     Та же маршрутизация, что в meta_review.call_nvidia: префикс ``subq/``
-    означает прямой маршрут на api.subq.ai, всё остальное идёт на NVIDIA.
+    означает прямой маршрут на api.subq.ai, ``freellmapi/`` -- на
+    OpenAI-compatible роутер FreeLLMAPI, всё остальное идёт на NVIDIA.
     """
-    return "subq" if str(model).startswith(_SUBQ_MODEL_PREFIX) else "nvidia"
+    text = str(model)
+    if text.startswith(_FREELMAPI_MODEL_PREFIX):
+        return "freellmapi"
+    if text.startswith(_SUBQ_MODEL_PREFIX):
+        return "subq"
+    return "nvidia"
 
 
 def stream_provider(stream: ReviewStream) -> str:

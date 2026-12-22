@@ -103,7 +103,7 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotRegex(text, r"secrets\.NVIDIA_API_KEY(?!_)")
         # M12: дефолт модели — из разрешённой цепочки main (MiniMax primary,
-        # GLM fallback), не Kimi.
+        # Inkling fallback), не Kimi.
         self.assertEqual(
             env["REVIEW_MODEL"],
             "${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}",
@@ -448,27 +448,172 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn("Fallback failure check run", executed)
 
     def test_secret_literals_confined_to_selector_allowlist(self) -> None:
-        # Литералы NVIDIA-имён допустимы только в allowlist-шаге селектора;
-        # остальные шаги берут ключ через secrets[steps.review-key.outputs.name].
+        # Литералы NVIDIA-имён допустимы в allowlist-шаге селектора и в
+        # Review PR (код резолвит key_env потока из явной карты); остальные
+        # шаги берут ключ через secrets[steps.review-key.outputs.name].
         doc = _workflow()
         for step in _steps(doc):
             if step.get("id") == "review-key":
                 continue
             blob = json.dumps(step)
-            self.assertNotIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
-            # Review-шаг: разрешён только ключ потока 4 (NVIDIA_API_KEY_2).
-            evens = (
-                [i for i in range(2, 17, 2) if i != 2]
-                if step.get("id") == "review"
-                else list(range(2, 17, 2))
-            )
-            for index in evens:
-                self.assertNotIn(f"secrets.NVIDIA_API_KEY_{index}", blob)
+            if step.get("id") == "review":
+                # Per-stream ключи: только явная allowlist-карта, без дампа.
+                self.assertIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
+                for index in range(2, 17, 2):
+                    self.assertIn(f"secrets.NVIDIA_API_KEY_{index}", blob)
+                self.assertIn("secrets.FREELLMAPI_KEY", blob)
+                self.assertIn("vars.HARNESS_FREELLMAPI_BASE_URL", blob)
+            else:
+                self.assertNotIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
+                for index in range(2, 17, 2):
+                    self.assertNotIn(f"secrets.NVIDIA_API_KEY_{index}", blob)
+                self.assertNotIn("secrets.FREELLMAPI_KEY", blob)
             self.assertNotIn("secrets.SUBQ_API_KEY", blob)
         # Ключи агента/мерджера в ревьюере не используются.
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("AGENT_API_KEY", text)
         self.assertNotIn("MANAGE_APP_PRIVATE_KEY", text)
+
+    def test_freellmapi_router_is_conditional_with_always_cleanup(self) -> None:
+        doc = _workflow()
+        names = [step.get("name") for step in _steps(doc)]
+        resolve = _step(doc, "Resolve FreeLLMAPI endpoint")
+        start = _step(doc, "Start FreeLLMAPI router")
+        stop = _step(doc, "Stop FreeLLMAPI router")
+        review = _step(doc, "Review PR")
+
+        # Роутер стартует только когда stream_lease арендовал именно
+        # freellmapi-поток (output key_env) и внешний URL loopback/пуст.
+        self.assertIn("steps.stream.outputs.key_env", resolve["if"])
+        self.assertIn("FREELLMAPI_KEY", resolve["if"])
+        self.assertIn("steps.stream.outputs.key_env", start["if"])
+        self.assertIn(
+            "steps.freellmapi_endpoint.outputs.mode == 'local'", start["if"]
+        )
+        # Сбой роутера не ослабляет гейт: остальные потоки продолжаются.
+        self.assertTrue(start["continue-on-error"])
+        # Stop всегда (кроме случая, когда Start не шёл вовсе).
+        self.assertIn("always()", stop["if"])
+        self.assertIn("steps.router.outcome != 'skipped'", stop["if"])
+        self.assertLess(
+            names.index("Start FreeLLMAPI router"), names.index("Review PR")
+        )
+        self.assertLess(
+            names.index("Review PR"), names.index("Stop FreeLLMAPI router")
+        )
+
+        # Loopback-разбор через urlparse, а не startsWith(http://localhost).
+        resolve_run = resolve["run"]
+        self.assertIn("from urllib.parse import urlparse", resolve_run)
+        self.assertIn('host in ("localhost", "127.0.0.1", "::1")', resolve_run)
+
+        # Start env: ровно имена upstream-ключей, каждое через secrets.*.
+        upstream = [
+            "ANYAPI_API_KEY_1", "KIWI_API_KEY_1", "TOKENREPLY_API_KEY_1",
+            "TAVILY_API_KEY_1", "EXA_API_KEY_1", "COHERE_API_KEY_1",
+            "GROQ_API_KEY_1", "MISTRAL_API_KEY_1", "ZAI_API_KEY_1",
+            "FIRECRAWL_API_KEY_1", "OPENCODE_API_KEY_1", "AGNES_API_KEY_1",
+            "ROUTEWAY_API_KEY_1", "BAZAARLINK_API_KEY_1", "NVIDIA_API_KEY_1",
+        ]
+        self.assertEqual(list(start["env"]), upstream)
+        for name in upstream:
+            self.assertEqual(start["env"][name], "${{ secrets.%s }}" % name)
+
+        # Review PR: outputs роутера с fallback на vars/secrets, без значений.
+        env = review["env"]
+        self.assertEqual(
+            env["FREELLMAPI_KEY"],
+            "${{ steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY }}",
+        )
+        self.assertEqual(
+            env["HARNESS_FREELLMAPI_BASE_URL"],
+            "${{ steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL }}",
+        )
+
+        # Образ digest-pinned, имена контейнера/volume привязаны к прогону,
+        # логи редактируются и маскируются.
+        start_run = start["run"]
+        self.assertIn("docker pull \"$IMAGE\"", start_run)
+        self.assertIn("@sha256:", start_run)
+        self.assertIn('CONTAINER="freellmapi-runner-${RUN_ID}"', start_run)
+        self.assertIn('VOLUME="freellmapi-data-${RUN_ID}"', start_run)
+        self.assertIn("umask 077", start_run)
+        self.assertIn("::add-mask::", start_run)
+        self.assertIn("REDACTED", stop["run"])
+
+    def test_freellmapi_endpoint_resolution_loopback_vs_external(self) -> None:
+        # Исполняем реальный сниппет: инвертированный тернарник поймается.
+        resolve = _step(_workflow(), "Resolve FreeLLMAPI endpoint")
+        cases = [
+            ("", "local"),
+            ("http://localhost:3001/v1", "local"),
+            ("http://127.0.0.1:3001/v1", "local"),
+            ("http://[::1]:3001/v1", "local"),
+            ("https://router.example/v1", "external"),
+        ]
+        for base_url, expected in cases:
+            with self.subTest(base_url=base_url):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output = Path(tmp) / "output"
+                    output.touch()
+                    env = {
+                        **os.environ,
+                        "BASE_URL": base_url,
+                        "GITHUB_OUTPUT": str(output),
+                    }
+                    proc = subprocess.run(
+                        ["bash", "-c", resolve["run"]],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn(
+                        f"mode={expected}", output.read_text(encoding="utf-8")
+                    )
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.touch()
+            proc = subprocess.run(
+                ["bash", "-c", resolve["run"]],
+                env={
+                    **os.environ,
+                    "BASE_URL": "ftp://router.example/v1",
+                    "GITHUB_OUTPUT": str(output),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+
+    def test_freellmapi_router_log_upload_is_edited_and_optional(self) -> None:
+        doc = _workflow()
+        names = [step.get("name") for step in _steps(doc)]
+        upload = _step(doc, "Upload FreeLLMAPI router log")
+        self.assertIn("always()", upload["if"])
+        self.assertEqual(upload["with"]["path"], "out/freellmapi.log")
+        self.assertEqual(upload["with"]["if-no-files-found"], "ignore")
+        # Тот же закреплённый upload-artifact, что у остальных артефактов.
+        self.assertEqual(
+            upload["uses"], _step(doc, "Upload meta-review report")["uses"]
+        )
+        # Аплоадится только лог после Stop-редакции.
+        self.assertLess(
+            names.index("Stop FreeLLMAPI router"),
+            names.index("Upload FreeLLMAPI router log"),
+        )
+
+    def test_freellmapi_redact_logic_has_one_source(self) -> None:
+        doc = _workflow()
+        for name in ("Start FreeLLMAPI router", "Stop FreeLLMAPI router"):
+            self.assertIn(
+                'scripts/freellmapi_redact.py "$DIR" "$ENV_FILE"',
+                _step(doc, name)["run"],
+            )
+        # Тяжёлая логика редакции не дублируется в workflow.
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("for secret in sorted(values", text)
+        self.assertTrue((ROOT / "scripts" / "freellmapi_redact.py").is_file())
 
     def test_default_repo_uses_fah_work_after_rename(self) -> None:
         doc = _workflow()
@@ -620,21 +765,32 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             env["REVIEW_MODEL"],
             "${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}",
         )
-        self.assertEqual(env["REVIEW_FALLBACK_MODELS"], "z-ai/glm-5.3-flash")
+        self.assertEqual(
+            env["REVIEW_FALLBACK_MODELS"], "thinkingmachines/inkling-2-small"
+        )
         self.assertEqual(env["REVIEW_MAX_ATTEMPTS"], "2")
-        self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "2100")
-        self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "900")
+        self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "1800")
+        self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "600")
         self.assertEqual(env["REVIEW_PUBLISH_RESERVE_SECONDS"], "60")
+        # FreeLLMAPI-резерв: outputs роутера с fallback на vars/secrets;
+        # только имена/выражения, пусто -> graceful skip потока.
+        self.assertEqual(
+            env["FREELLMAPI_KEY"],
+            "${{ steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY }}",
+        )
+        self.assertEqual(
+            env["HARNESS_FREELLMAPI_BASE_URL"],
+            "${{ steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL }}",
+        )
 
     def test_review_budget_fits_job_timeout_and_lease_ttl(self) -> None:
         """Бюджет ревью укладывается в timeout job'а, а job — в lease TTL.
 
         Арифметика бюджета (``_run_attempt_chain``): timeout попытки =
         min(llm_timeout, remaining - reserve), reserve = 60s, цепочка
-        останавливается при remaining < 60s. ``LEASE_TTL_SECONDS = 2700``
-        объявлен в ``scripts/review_streams.py`` (PR #20); здесь TTL
-        зафиксирован контрактом, потому что workflow-тесты не импортируют
-        review-скрипты.
+        останавливается при remaining < 60s. ``LEASE_TTL_SECONDS`` читается
+        из ``scripts/review_streams.py`` (без импорта review-скриптов), чтобы
+        контракт TTL не дрейфовал от кода.
         """
         doc = _workflow()
         job_timeout = int(doc["jobs"]["review"]["timeout-minutes"]) * 60
@@ -642,10 +798,20 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         budget = int(env["REVIEW_BUDGET_SECONDS"])
         llm_timeout = int(env["REVIEW_LLM_TIMEOUT"])
         reserve = int(env["REVIEW_PUBLISH_RESERVE_SECONDS"])
-        lease_ttl = 2700
+        lease_ttl = int(
+            re.search(
+                r'"lease_ttl_seconds":\s*(\d+)',
+                (ROOT / "scripts" / "review_streams.py").read_text(encoding="utf-8"),
+            ).group(1)
+        )
+        router = (
+            int(_step(doc, "Start FreeLLMAPI router")["timeout-minutes"])
+            + int(_step(doc, "Stop FreeLLMAPI router")["timeout-minutes"])
+        ) * 60
 
-        # Резерв публикации и минимум на одну попытку помещаются в бюджет.
-        self.assertLessEqual(budget + reserve, job_timeout)
+        # Роутер + бюджет + резерв публикации помещаются в job timeout:
+        # в худшем случае у job остаётся время на вердикт, а не на kill.
+        self.assertLessEqual(router + budget + reserve, job_timeout)
         self.assertLessEqual(llm_timeout, budget - reserve)
         # Две полные попытки (primary + fallback) без «огрызка» второй модели.
         self.assertLessEqual(2 * llm_timeout, budget - reserve)
