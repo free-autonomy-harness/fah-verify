@@ -4895,9 +4895,9 @@ class HardeningRegressionTest(unittest.TestCase):
 class MetaReviewStreamsTest(unittest.TestCase):
     """Параллельные потоки ревью (схема владельца 2026-12-22).
 
-    NVIDIA-потоки 1–4: стабильная Nemotron
+    NVIDIA-потоки 1–4 и 6: стабильная Nemotron
     (nvidia/nemotron-3.5-super-vl-120b-a12b) — одна модель на поток;
-    поток 5 — freellmapi/auto, поток 6 — glm последним. Цепочка = модели
+    поток 5 — freellmapi/auto. Цепочка = модели
     выбранного потока, затем разрешённые fallback-потоки; failover ordered;
     распарсенный вердикт финален; 401 и гарды не перебирают модели/потоки;
     audit trail без секретов.
@@ -5270,16 +5270,35 @@ class MetaReviewStreamsTest(unittest.TestCase):
         self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "failure")
 
     def test_max_attempts_limits_models_per_stream(self) -> None:
-        # max_attempts=1: не больше одной модели на поток (у потоков 1–4
-        # она одна — Nemotron); порядок попыток прежний.
+        # Синтетический поток с ДВУМЯ моделями: срез models[:max_attempts]
+        # проверяется реально, а не вакуумно на потоках с одной Nemotron.
+        second = "thinkingmachines/inkling-2-small"
+        env = {
+            "REVIEW_STREAMS": json.dumps(
+                [
+                    {
+                        "stream_id": 1,
+                        "models": [self.NEMOTRON, second],
+                        "key_env": "REVIEW_API_KEY",
+                    }
+                ]
+            )
+        }
+        # max_attempts=1: в цепочке только первая модель (504 + её повтор)
+        # → поток исчерпан, вторая модель не вызывается.
         llm, calls = self._llm_sequence(
-            [meta_review.NvidiaHTTPError(504, "t")] * 4 + [self.APPROVE]
+            [meta_review.NvidiaHTTPError(504, "t")] * 2
         )
-        result = self._review(llm, stream=1, max_attempts=1)
-        self.assertEqual(calls, [self.NEMOTRON] * 5)
-        self.assertEqual(
-            [a["stream"] for a in result["model_attempts"]], [1, 1, 2, 2, 3]
+        result = self._review(llm, stream=1, max_attempts=1, env=env)
+        self.assertEqual(calls, [self.NEMOTRON, self.NEMOTRON])
+        self.assertEqual(result["verdict"], "unavailable")
+        # max_attempts=2: вторая модель потока входит в цепочку.
+        llm, calls = self._llm_sequence(
+            [meta_review.NvidiaHTTPError(504, "t")] * 2 + [self.APPROVE]
         )
+        result = self._review(llm, stream=1, max_attempts=2, env=env)
+        self.assertEqual(calls, [self.NEMOTRON, self.NEMOTRON, second])
+        self.assertEqual(result["verdict"], "approve")
 
     def test_401_shared_key_fails_closed_without_stream_failover(self) -> None:
         # 401 при общем ключе — не проблема потока: fail-closed немедленно,
@@ -5369,6 +5388,18 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             return str(outcome)
 
         return llm, calls
+
+    @staticmethod
+    def _base_url(model: str) -> str:
+        """Endpoint маршрута модели — как в meta_review.call_nvidia."""
+        if model.startswith(meta_review.FREELLMAPI_MODEL_PREFIX):
+            return (
+                os.environ.get(meta_review.FREELLMAPI_URL_ENV)
+                or meta_review.FREELLMAPI_URL_DEFAULT
+            )
+        if model.startswith(meta_review.SUBQ_MODEL_PREFIX):
+            return meta_review.SUBQ_URL
+        return meta_review.NVIDIA_URL
 
     def _review(self, llm: Any, **overrides: object) -> dict[str, Any]:
         gh = overrides.pop("gh", None) or FakeGH()
@@ -5505,8 +5536,9 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
     #   answers  — исход каждого вызова модели (Exception или строка);
     #   calls    — точная последовательность вызванных моделей;
     #   attempts — (stream, model, attempt, ok, error_kind) всех попыток;
-    #   failover — был ли переход на ДРУГУЮ модель/поток (retry той же
-    #              модели в том же потоке не считается failover'ом);
+    #   failover — была ли смена identity (model, base_url, key): retry
+    #              той же модели и другой lease-поток с тем же ключом и
+    #              endpoint identity не меняют и failover'ом не считаются;
     #   verdict  — итоговый вердикт ревьюера;
     #   reason   — подстрока причины (только для не-approve исходов);
     #   advance  — сколько секунд съедает каждая попытка (для бюджета);
@@ -5518,10 +5550,8 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
     # последний шаг job'а).
 
     REJECT = json.dumps({"verdict": "reject", "reasons": ["плохой diff"]})
-    # Резервные потоки: 5 -- FreeLLMAPI-роутер, 6 -- glm последним
-    # fallback'ом (владелец 2026-12-22).
+    # Резервный поток 5 -- FreeLLMAPI-роутер; поток 6 тоже Nemotron.
     FREE = "freellmapi/auto"
-    GLM = "z-ai/glm-5.3-flash"
 
     MATRIX: tuple[dict[str, Any], ...] = (
         {
@@ -5545,7 +5575,9 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 (1, NEMOTRON, 2, False, "stream_interrupted"),
                 (2, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            # Смена потока 1→2 при том же (model, base_url, key) --
+            # не failover.
+            "failover": False,
             "verdict": "approve",
         },
         {
@@ -5565,7 +5597,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 (1, NEMOTRON, 2, False, "timeout"),
                 (2, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            "failover": False,
             "verdict": "approve",
         },
         {
@@ -5586,7 +5618,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 (1, NEMOTRON, 2, False, "http_5xx"),
                 (2, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            "failover": False,
             "verdict": "approve",
         },
         {
@@ -5606,7 +5638,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 (2, NEMOTRON, 1, False, "http_429"),
                 (1, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            "failover": False,
             "verdict": "approve",
         },
         {
@@ -5624,7 +5656,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 (1, NEMOTRON, 1, False, "http_4xx"),
                 (2, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            "failover": False,
             "verdict": "approve",
         },
         {
@@ -5668,7 +5700,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 (1, NEMOTRON, 1, False, "parse_error"),
                 (2, NEMOTRON, 1, True, None),
             ),
-            "failover": True,
+            "failover": False,
             "verdict": "reject",
             "reason": "плохой diff",
         },
@@ -5702,16 +5734,15 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "answers": {
                 NEMOTRON: meta_review.NvidiaHTTPError(429, "rate limited"),
                 FREE: meta_review.NvidiaHTTPError(429, "rate limited"),
-                GLM: meta_review.NvidiaHTTPError(429, "rate limited"),
             },
-            "calls": (NEMOTRON,) * 4 + (FREE, GLM),
+            "calls": (NEMOTRON,) * 4 + (FREE, NEMOTRON),
             "attempts": (
                 (1, NEMOTRON, 1, False, "http_429"),
                 (2, NEMOTRON, 1, False, "http_429"),
                 (3, NEMOTRON, 1, False, "http_429"),
                 (4, NEMOTRON, 1, False, "http_429"),
                 (5, FREE, 1, False, "http_429"),
-                (6, GLM, 1, False, "http_429"),
+                (6, NEMOTRON, 1, False, "http_429"),
             ),
             "failover": True,
             "verdict": "unavailable",
@@ -5775,8 +5806,12 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
 
                 clock = FakeClock()
                 calls: list[str] = []
+                # Явная identity попытки: (model, base_url, key). Номер
+                # потока в неё НЕ входит: смена lease-слота с тем же
+                # ключом/endpoint -- тот же эффективный вызов.
+                identities: list[tuple[str, str, str]] = []
                 # answers: исход или список исходов по порядку вызовов
-                # (модель Nemotron повторяется в потоках 1–4).
+                # (модель Nemotron повторяется в потоках 1–4 и 6).
                 answers = {
                     model: list(outcome) if isinstance(outcome, list) else outcome
                     for model, outcome in case["answers"].items()
@@ -5790,6 +5825,9 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                     **kwargs: object,
                 ) -> str:
                     calls.append(model)
+                    identities.append(
+                        (model, self._base_url(model), api_key)
+                    )
                     if case.get("advance"):
                         clock.advance(float(case["advance"]))
                     outcome = answers.get(model)
@@ -5837,17 +5875,25 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                     result["conclusion"],
                     "success" if case["verdict"] == "approve" else "failure",
                 )
+                # Строгий инвариант: failover = смена identity
+                # (model, base_url, key), а не номера потока. Retry той же
+                # модели и другой lease-слот с тем же ключом/endpoint дают
+                # ту же identity и failover'ом не считаются.
                 self.assertEqual(
-                    len(
-                        {
-                            (attempt["stream"], attempt["model"])
-                            for attempt in result["model_attempts"]
-                        }
-                    )
-                    > 1,
+                    len(set(identities)) > 1,
                     case["failover"],
-                    "failover = переход на другую модель/поток, не retry той же",
+                    "failover = смена (model, base_url, key), не потока",
                 )
+                # Единственный допустимый повтор identity -- штатный retry
+                # той же модели в том же потоке (attempt+1, не больше).
+                for prev, cur in zip(
+                    result["model_attempts"], result["model_attempts"][1:]
+                ):
+                    if (cur["stream"], cur["model"]) == (
+                        prev["stream"],
+                        prev["model"],
+                    ):
+                        self.assertEqual(cur["attempt"], prev["attempt"] + 1)
                 self.assertEqual(
                     result["stream_chain"],
                     review_streams.ordered_stream_ids(

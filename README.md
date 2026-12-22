@@ -153,12 +153,12 @@ Branch protection для `fah-verify` применяется автоматич�
 единственным merge-гейтом остаётся check run `meta-review`.
 
 Потоки ревью (`scripts/review_streams.py` — единый источник правды,
-`review.streams` в `fah.config.yml`): потоки 1–4 несут стабильную
+`review.streams` в `fah.config.yml`): потоки 1–4 и 6 несут стабильную
 `nvidia/nemotron-3.5-super-vl-120b-a12b` (владелец 2026-12-22: качество ниже
-minimax/inkling, но модель всегда работает и гейт не встаёт), поток 5 —
-резерв-роутер `freellmapi/auto`, поток 6 — финальный резерв
-`z-ai/glm-5.3-flash` ПОСЛЕДНИМ (владелец 2026-12-22: glm запрещён
-только в OpenCode-субагентах, в харнес-цепочках допустим). deepseek/mistral
+minimax/inkling/glm, но модель всегда работает и гейт не встаёт), поток 5 —
+резерв-роутер `freellmapi/auto`. glm в харнес-цепочках больше не
+используется; запрет glm как модели OpenCode-субагентов остаётся в силе
+(другой контур). deepseek/mistral
 dormant: deepseek подключается только декларативно через `CHEAPLLM_API_KEY`
 с graceful skip без секрета, mistral на NVIDIA мёртв (HTTP 410) и не
 воскрешается. Поток 4 объявлен с `key_env: NVIDIA_API_KEY_2` (lease/ёмкость),
