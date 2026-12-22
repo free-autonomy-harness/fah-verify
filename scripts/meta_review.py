@@ -10,9 +10,9 @@
   work-репозитории), ровно один файл из allow-list;
 - **kernel** (ветка ``harness/issue-*``, без meta-edit label): kernel PR в
   kernel repo — multi-file разрешён, урок не требуется; diff проверяется
-  на соответствие задаче из issue (body PR → ``issues/<n>`` → issue в том же
-  репозитории) и на безопасность (immune-пути ``manage-settings/`` и
-  ``verify/`` запрещены).
+  на соответствие задаче из issue (явная ссылка ``owner/repo#N``/URL issue из
+  owned org в body PR → ``issues/<n>`` → issue в репозитории PR) и на
+  безопасность (immune-пути ``manage-settings/`` и ``verify/`` запрещены).
 
 Дополнительно существует **manual-channel**: этот режим включается только
 явным CLI-флагом ``--mode manual-channel`` и никогда не выводится из имени
@@ -805,38 +805,118 @@ def check_target_register_files(
         )
 
 
-def extract_issue_number(pr: dict[str, Any], repo: str = "") -> int | None:
-    """Номер issue: ветка ``harness/issue-<n>`` > якорная ссылка в body.
+# Ссылки на issue в недоверенном теле PR. Принимаются только явные формы:
+# полный URL ``github.com/<owner>/<repo>/issues/<n>`` и ``<owner>/<repo>#<n>``;
+# shorthand ``#<n>`` относится к репозиторию PR. Lookbehind слева не даёт
+# разобрать хвост чужого URL/пути ("foo/bar/baz#1", "notgithub.com/...") как
+# отдельную ссылку.
+_ISSUE_URL_RE = re.compile(
+    r"(?<![\w.-])(?:https?://)?(?:www\.)?github\.com/"
+    r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/(\d+)(?!\w)",
+    re.IGNORECASE,
+)
+_ISSUE_REPO_HASH_RE = re.compile(
+    r"(?<![\w./-])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#(\d+)(?!\w)"
+)
+_ISSUE_HASH_RE = re.compile(r"(?<![\w./&-])#(\d+)(?!\w)")
 
-    Body-ссылки учитываются только в форме
-    ``github.com/<repo>/issues/<n>`` (полный URL этого репозитория): голое
-    ``issues/<n>`` могло относиться к любому репозиторию. Неоднозначность
-    (несколько разных номеров, конфликт ветки и body) — ReviewError.
+
+@dataclass(frozen=True)
+class IssueRef:
+    """Issue, на который ссылается kernel/target-register PR."""
+
+    repo: str
+    number: int
+
+
+def _parse_issue_body_refs(body: str) -> list[tuple[str, int]]:
+    """Явные issue-ссылки body (URL и ``owner/repo#N``): без дублей, по тексту."""
+    refs: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+
+    def add(name: str, raw_number: str) -> None:
+        number = int(raw_number)
+        if number <= 0:
+            raise ReviewError(f"invalid issue reference {name}#{raw_number}")
+        key = (name.casefold(), number)
+        if key not in seen:
+            seen.add(key)
+            refs.append((name, number))
+
+    for match in _ISSUE_URL_RE.finditer(body):
+        add(f"{match.group(1)}/{match.group(2)}", match.group(3))
+    for match in _ISSUE_REPO_HASH_RE.finditer(body):
+        add(f"{match.group(1)}/{match.group(2)}", match.group(3))
+    return refs
+
+
+def _parse_issue_body_shorthand(body: str) -> set[int]:
+    """Shorthand ``#N`` (репозиторий PR): ноль не issue, отбрасывается."""
+    return {
+        number
+        for match in _ISSUE_HASH_RE.finditer(body)
+        if (number := int(match.group(1))) > 0
+    }
+
+
+def extract_issue_ref(pr: dict[str, Any], repo: str = "") -> IssueRef | None:
+    """Issue PR: явная ссылка из body > ветка ``harness/issue-<n>`` > shorthand.
+
+    Явные ссылки в теле недоверенного PR (``owner/repo#N`` и полный URL
+    issue) разрешаются только для owner'а репозитория PR (owned org из
+    события): чужой owner, несколько разных ссылок или конфликт номера с
+    веткой -- ReviewError, а не догадка. Shorthand ``#N`` относится к
+    репозиторию PR и используется, только когда ни явной ссылки, ни номера
+    в ветке нет (прежнее поведение не меняется).
     """
+    current_repo = validate_repo_full_name(repo, field="PR repo")
+    owner = current_repo.split("/", 1)[0]
+
     ref = str((pr.get("head") or {}).get("ref") or "")
     branch = _KERNEL_ISSUE_BRANCH_RE.match(ref)
     branch_number = int(branch.group(1)) if branch else None
 
-    body_numbers: set[int] = set()
     body = str(pr.get("body") or "")
-    if repo:
-        anchored = re.compile(
-            r"github\.com/" + re.escape(repo) + r"/issues/(\d+)", re.IGNORECASE
-        )
-        body_numbers = {int(m.group(1)) for m in anchored.finditer(body)}
-
-    if branch_number is not None:
-        if body_numbers and body_numbers != {branch_number}:
+    explicit = _parse_issue_body_refs(body)
+    if explicit:
+        normalized = {(name.casefold(), number) for name, number in explicit}
+        if len(normalized) > 1:
+            raise ReviewError(
+                "ambiguous issue reference in PR body: "
+                + ", ".join(f"{name}#{number}" for name, number in explicit)
+                + "; link exactly one issue"
+            )
+        name, number = explicit[0]
+        name = validate_repo_full_name(name, field="issue reference")
+        if name.split("/", 1)[0].casefold() != owner.casefold():
+            raise ReviewError(
+                f"issue reference {name}#{number} points to a foreign owner; "
+                f"only {owner!r} repositories are accepted"
+            )
+        if branch_number is not None and branch_number != number:
             raise ReviewError(
                 f"ambiguous issue number: branch says {branch_number}, "
-                f"body links {sorted(body_numbers)}"
+                f"body links {name}#{number}"
             )
-        return branch_number
-    if len(body_numbers) > 1:
+        return IssueRef(name, number)
+
+    if branch_number is not None:
+        return IssueRef(current_repo, branch_number)
+
+    shorthand = _parse_issue_body_shorthand(body)
+    if len(shorthand) > 1:
         raise ReviewError(
-            f"ambiguous issue number in PR body: {sorted(body_numbers)}"
+            f"ambiguous issue number in PR body: {sorted(shorthand)}"
         )
-    return next(iter(body_numbers)) if body_numbers else None
+    if shorthand:
+        return IssueRef(current_repo, next(iter(shorthand)))
+    return None
+
+
+def extract_issue_number(pr: dict[str, Any], repo: str = "") -> int | None:
+    """Номер issue из :func:`extract_issue_ref` (совместимая обёртка)."""
+    ref = extract_issue_ref(pr, repo)
+    return ref.number if ref is not None else None
 
 
 # ------------------------------------------------------------------------ LLM
@@ -3896,22 +3976,27 @@ def review_pull(
         if mode == "target-register":
             check_kernel_files(file_names, previous_names)
             check_target_register_files(pr, file_names, previous_names)
-            issue_number = extract_issue_number(pr, repo)
-            if issue_number is None:
+            issue_ref = extract_issue_ref(pr, repo)
+            if issue_ref is None:
                 raise ReviewError(
                     "target-register PR: cannot determine issue number "
                     "(body must link the repository-creation issue)"
                 )
-            result["issue"] = issue_number
+            result["issue"] = issue_ref.number
+            result["issue_repo"] = issue_ref.repo
+            result["issue_number"] = issue_ref.number
             try:
-                issue = gh.get_issue(repo, issue_number)
+                issue = gh.get_issue(issue_ref.repo, issue_ref.number)
             except Exception as exc:
                 raise ReviewError(
-                    f"target-register PR: cannot fetch issue #{issue_number}: {exc}"
+                    "target-register PR: cannot fetch issue "
+                    f"{issue_ref.repo}#{issue_ref.number}: {exc}"
                 ) from exc
             if str(issue.get("pull_request") or ""):
                 raise ReviewError(
-                    f"target-register PR: #{issue_number} is a pull request, not an issue"
+                    "target-register PR: "
+                    f"{issue_ref.repo}#{issue_ref.number} is a pull request, "
+                    "not an issue"
                 )
             issue_title = str(issue.get("title") or "")
             issue_body = str(issue.get("body") or "")
@@ -3952,21 +4037,28 @@ def review_pull(
                 )
         elif mode == "kernel":
             check_kernel_files(file_names, previous_names)
-            issue_number = extract_issue_number(pr, repo)
-            if issue_number is None:
+            issue_ref = extract_issue_ref(pr, repo)
+            if issue_ref is None:
                 raise ReviewError(
                     "kernel PR: cannot determine issue number "
                     "(no issues/<n> link in body and branch is not harness/issue-<n>)"
                 )
-            result["issue"] = issue_number
+            result["issue"] = issue_ref.number
+            result["issue_repo"] = issue_ref.repo
+            result["issue_number"] = issue_ref.number
             try:
-                issue = gh.get_issue(repo, issue_number)
+                issue = gh.get_issue(issue_ref.repo, issue_ref.number)
             except Exception as exc:
                 raise ReviewError(
-                    f"kernel PR: cannot fetch issue #{issue_number}: {exc}"
+                    "kernel PR: cannot fetch issue "
+                    f"{issue_ref.repo}#{issue_ref.number}: {exc}"
                 ) from exc
             if str(issue.get("pull_request") or ""):
-                raise ReviewError(f"kernel PR: #{issue_number} is a pull request, not an issue")
+                raise ReviewError(
+                    "kernel PR: "
+                    f"{issue_ref.repo}#{issue_ref.number} is a pull request, "
+                    "not an issue"
+                )
             issue_title = str(issue.get("title") or "")
             issue_body = str(issue.get("body") or "")
             diff = gh.get_pull_diff(repo, pr_number)
