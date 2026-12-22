@@ -189,6 +189,11 @@ default `http://localhost:3001/v1`, модельный id `auto`); нет
 `REVIEW_API_KEY` без маршрутизации по провайдерам, поэтому FreeLLMAPI-ключ
 в этой цепочке мог бы уйти на NVIDIA-endpoint; FreeLLMAPI подключён
 отдельным потоком со своим `key_env`.
+В гейте при аренде потока 5 и пустом/loopback `HARNESS_FREELLMAPI_BASE_URL`
+роутер поднимается in-job (digest-pinned образ, run-bound container/volume,
+cleanup всегда); внешний не-loopback URL приоритетнее и старт отключает.
+Upstream-ключи роутера передаются только именами `*_API_KEY_1` из secrets;
+отсутствующие не попадают в конфиг.
 Reviewer-ключ собирается декларативной цепочкой в шаге «Select reviewer
 key» (`scripts/nvidia_key.py --chain review`): explicit `REVIEW_API_KEY` →
 порядок `review.key_chain` из `fah.config.yml` (сейчас `[nvidia]` —

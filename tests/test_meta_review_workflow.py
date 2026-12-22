@@ -474,6 +474,73 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertNotIn("AGENT_API_KEY", text)
         self.assertNotIn("MANAGE_APP_PRIVATE_KEY", text)
 
+    def test_freellmapi_router_is_conditional_with_always_cleanup(self) -> None:
+        doc = _workflow()
+        names = [step.get("name") for step in _steps(doc)]
+        resolve = _step(doc, "Resolve FreeLLMAPI endpoint")
+        start = _step(doc, "Start FreeLLMAPI router")
+        stop = _step(doc, "Stop FreeLLMAPI router")
+        review = _step(doc, "Review PR")
+
+        # Роутер стартует только когда stream_lease арендовал именно
+        # freellmapi-поток (output key_env) и внешний URL loopback/пуст.
+        self.assertIn("steps.stream.outputs.key_env", resolve["if"])
+        self.assertIn("FREELLMAPI_KEY", resolve["if"])
+        self.assertIn("steps.stream.outputs.key_env", start["if"])
+        self.assertIn(
+            "steps.freellmapi_endpoint.outputs.mode == 'local'", start["if"]
+        )
+        # Сбой роутера не ослабляет гейт: остальные потоки продолжаются.
+        self.assertTrue(start["continue-on-error"])
+        # Stop всегда (кроме случая, когда Start не шёл вовсе).
+        self.assertIn("always()", stop["if"])
+        self.assertIn("steps.router.outcome != 'skipped'", stop["if"])
+        self.assertLess(
+            names.index("Start FreeLLMAPI router"), names.index("Review PR")
+        )
+        self.assertLess(
+            names.index("Review PR"), names.index("Stop FreeLLMAPI router")
+        )
+
+        # Loopback-разбор через urlparse, а не startsWith(http://localhost).
+        resolve_run = resolve["run"]
+        self.assertIn("from urllib.parse import urlparse", resolve_run)
+        self.assertIn('host in ("localhost", "127.0.0.1", "::1")', resolve_run)
+
+        # Start env: ровно имена upstream-ключей, каждое через secrets.*.
+        upstream = [
+            "ANYAPI_API_KEY_1", "KIWI_API_KEY_1", "TOKENREPLY_API_KEY_1",
+            "TAVILY_API_KEY_1", "EXA_API_KEY_1", "COHERE_API_KEY_1",
+            "GROQ_API_KEY_1", "MISTRAL_API_KEY_1", "ZAI_API_KEY_1",
+            "FIRECRAWL_API_KEY_1", "OPENCODE_API_KEY_1", "AGNES_API_KEY_1",
+            "ROUTEWAY_API_KEY_1", "BAZAARLINK_API_KEY_1", "NVIDIA_API_KEY_1",
+        ]
+        self.assertEqual(list(start["env"]), upstream)
+        for name in upstream:
+            self.assertEqual(start["env"][name], "${{ secrets.%s }}" % name)
+
+        # Review PR: outputs роутера с fallback на vars/secrets, без значений.
+        env = review["env"]
+        self.assertEqual(
+            env["FREELLMAPI_KEY"],
+            "${{ steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY }}",
+        )
+        self.assertEqual(
+            env["HARNESS_FREELLMAPI_BASE_URL"],
+            "${{ steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL }}",
+        )
+
+        # Образ digest-pinned, имена контейнера/volume привязаны к прогону,
+        # логи редактируются и маскируются.
+        start_run = start["run"]
+        self.assertIn("docker pull \"$IMAGE\"", start_run)
+        self.assertIn("@sha256:", start_run)
+        self.assertIn('CONTAINER="freellmapi-runner-${RUN_ID}"', start_run)
+        self.assertIn('VOLUME="freellmapi-data-${RUN_ID}"', start_run)
+        self.assertIn("umask 077", start_run)
+        self.assertIn("::add-mask::", start_run)
+        self.assertIn("REDACTED", stop["run"])
+
     def test_default_repo_uses_fah_work_after_rename(self) -> None:
         doc = _workflow()
         triggers = doc.get("on", doc.get(True))
@@ -631,11 +698,15 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "2100")
         self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "900")
         self.assertEqual(env["REVIEW_PUBLISH_RESERVE_SECONDS"], "60")
-        # FreeLLMAPI-резерв: только имена; пусто -> graceful skip потока.
-        self.assertEqual(env["FREELLMAPI_KEY"], "${{ secrets.FREELLMAPI_KEY }}")
+        # FreeLLMAPI-резерв: outputs роутера с fallback на vars/secrets;
+        # только имена/выражения, пусто -> graceful skip потока.
+        self.assertEqual(
+            env["FREELLMAPI_KEY"],
+            "${{ steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY }}",
+        )
         self.assertEqual(
             env["HARNESS_FREELLMAPI_BASE_URL"],
-            "${{ vars.HARNESS_FREELLMAPI_BASE_URL }}",
+            "${{ steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL }}",
         )
 
     def test_review_budget_fits_job_timeout_and_lease_ttl(self) -> None:
