@@ -439,12 +439,21 @@ jobs:
           REVIEW_API_KEY: ${{ secrets[steps.review-key.outputs.name] }}
           REVIEW_MODEL: ${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}
           REVIEW_FALLBACK_MODELS: thinkingmachines/inkling-2-small
-          # Поток 4 (minimax/inkling) объявлен с key_env NVIDIA_API_KEY_2 --
-          # это lease/ёмкость; сам вызов LLM во всех потоках идёт с
-          # выбранным REVIEW_API_KEY выше (см. meta_review.run_chain).
-          # SubQ-ключей в job нет (убраны 2026-12-21): чужая подстановка
-          # ключа на чужой endpoint запрещена.
+          # Ключи потоков: meta_review резолвит key_env каждого потока из
+          # этой явной allowlist-карты (поток 4 -- NVIDIA_API_KEY_2; при
+          # необходимости поток объявляет другое имя). Нет ключа потока --
+          # поток пропускается; unavailable только если ни одного живого
+          # ключа в цепочке. SubQ-ключей в job нет (убраны 2026-12-21):
+          # чужая подстановка ключа на чужой endpoint запрещена.
+          VERIFY_NVIDIA_API_KEY: ${{ secrets.VERIFY_NVIDIA_API_KEY }}
           NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
+          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
+          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
+          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
+          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
+          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
+          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
+          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
           REVIEW_MAX_ATTEMPTS: '2'
           REVIEW_BUDGET_SECONDS: '2100'
           REVIEW_LLM_TIMEOUT: '900'

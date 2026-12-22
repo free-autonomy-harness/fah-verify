@@ -4845,18 +4845,103 @@ class MetaReviewStreamsTest(unittest.TestCase):
         with mock.patch.dict(os.environ, merged, clear=True):
             return meta_review.review_pull(fake_gh, **params)
 
-    def test_stream4_401_is_fatal_without_failover(self) -> None:
-        # Поток 4 (minimax/inkling): 401 — невалиден ключ маршрута,
-        # fail-closed немедленно, без failover на потоки 1-3 (как у
-        # остальных NVIDIA-потоков).
+    def test_401_without_next_live_key_is_fatal(self) -> None:
+        # Поток 4: 401 на его ключе, другого живого ключа в цепочке нет —
+        # fail-closed без перебора моделей/потоков.
         llm, calls = self._llm(
             {self.MINIMAX: meta_review.NvidiaHTTPError(401, "invalid_api_key")}
         )
-        result = self._review(llm, stream=4)
+        result = self._review(
+            llm,
+            stream=4,
+            review_api_key="",
+            env={"REVIEW_API_KEY": "", "NVIDIA_API_KEY_2": "only-key"},
+        )
         self.assertEqual(calls, [self.MINIMAX])
         self.assertEqual(result["verdict"], "unavailable")
         self.assertEqual(result["conclusion"], "failure")
         self.assertIn("auth error (HTTP 401)", result["reasons"][0])
+        self.assertEqual(
+            [(a["stream"], a["model"]) for a in result["model_attempts"]],
+            [(4, self.MINIMAX)],
+        )
+
+    def test_401_failovers_to_next_live_key(self) -> None:
+        # 401 одного ключа не фатален: следующий живой ключ цепочки
+        # (поток 4) продолжает ревью.
+        keys: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            keys.append(api_key)
+            if len(keys) == 1:
+                raise meta_review.NvidiaHTTPError(401, "invalid_api_key")
+            return self.APPROVE
+
+        result = self._review(
+            llm,
+            stream=1,
+            review_api_key="",
+            env={"REVIEW_API_KEY": "key-one", "NVIDIA_API_KEY_2": "key-two"},
+        )
+        self.assertEqual(keys, ["key-one", "key-two"])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["verdict_stream"], 4)
+
+    def test_stream4_call_uses_its_key_env(self) -> None:
+        # Вызов идёт с ключом потока (NVIDIA_API_KEY_2), а не с глобальным.
+        keys: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            keys.append(api_key)
+            return self.APPROVE
+
+        result = self._review(
+            llm,
+            stream=4,
+            env={
+                "REVIEW_API_KEY": "global-key",
+                "NVIDIA_API_KEY_2": "stream4-key",
+            },
+        )
+        self.assertEqual(keys, ["stream4-key"])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["verdict_stream"], 4)
+
+    def test_missing_stream1_key_failovers_to_stream4(self) -> None:
+        # Нет REVIEW_API_KEY, но жив NVIDIA_API_KEY_2: потоки 1-3
+        # пропускаются, ревью идёт потоком 4 (preflight не падает).
+        keys: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            keys.append(api_key)
+            return self.APPROVE
+
+        result = self._review(
+            llm,
+            stream=1,
+            review_api_key="",
+            env={"REVIEW_API_KEY": "", "NVIDIA_API_KEY_2": "stream4-key"},
+        )
+        self.assertEqual(keys, ["stream4-key"])
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["verdict_stream"], 4)
+
+    def test_no_live_stream_key_is_unavailable_before_llm(self) -> None:
+        # Ни одного живого ключа в цепочке потоков: unavailable с точной
+        # причиной, LLM не вызывается.
+        llm, calls = self._llm({})
+        result = self._review(
+            llm,
+            stream=1,
+            review_api_key="",
+            env={"REVIEW_API_KEY": "", "NVIDIA_API_KEY_2": ""},
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertIn("no live review key in stream chain", result["reasons"][0])
+        self.assertIn("REVIEW_API_KEY", result["reasons"][0])
+        self.assertIn("NVIDIA_API_KEY_2", result["reasons"][0])
 
     def test_stream1_chain_is_minimax_then_inkling(self) -> None:
         # Выбор потока 1: цепочка = minimax, затем inkling (порядок владельца).
@@ -5106,6 +5191,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
     def _review(self, llm: Any, **overrides: object) -> dict[str, Any]:
         gh = overrides.pop("gh", None) or FakeGH()
         self.last_gh = gh
+        env = overrides.pop("env", None) or {}
         sleeps: list[float] = []
         params: dict[str, Any] = {
             "repo": REPO,
@@ -5118,7 +5204,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "stream": 1,
         }
         params.update(overrides)
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, env, clear=True):
             return meta_review.review_pull(gh, **params)
 
     def test_429_is_explicit_kind_and_fails_over(self) -> None:
@@ -5386,6 +5472,9 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "row": "all_models_streams_exhausted",
             "busy": (2, 3, 4),
             "selected": 1,
+            # Поток 4 ходит своим key_env: без него он пропускается, и
+            # строка перестала бы проверять исчерпание ВСЕХ потоков.
+            "env": {"NVIDIA_API_KEY_2": "stream4-secret"},
             "answers": {
                 S1A: meta_review.NvidiaHTTPError(429, "rate limited"),
                 S1B: meta_review.NvidiaHTTPError(429, "rate limited"),
@@ -5418,7 +5507,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "failover",
             "verdict",
         }
-        optional = {"reason", "advance", "budget"}
+        optional = {"reason", "advance", "budget", "env"}
         # Ровно один case на каждую строку §5.2, в порядке спеки:
         # ни пропусков, ни дублей.
         self.assertEqual(
@@ -5490,6 +5579,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                     budget_seconds=case.get(
                         "budget", meta_review.DEFAULT_BUDGET_SECONDS
                     ),
+                    env=case.get("env"),
                 )
 
                 self.assertEqual(calls, list(case["calls"]))

@@ -103,7 +103,7 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotRegex(text, r"secrets\.NVIDIA_API_KEY(?!_)")
         # M12: дефолт модели — из разрешённой цепочки main (MiniMax primary,
-        # GLM fallback), не Kimi.
+        # Inkling fallback), не Kimi.
         self.assertEqual(
             env["REVIEW_MODEL"],
             "${{ vars.REVIEW_MODEL || 'minimaxai/minimax-m3.1-flash' }}",
@@ -448,22 +448,23 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn("Fallback failure check run", executed)
 
     def test_secret_literals_confined_to_selector_allowlist(self) -> None:
-        # Литералы NVIDIA-имён допустимы только в allowlist-шаге селектора;
-        # остальные шаги берут ключ через secrets[steps.review-key.outputs.name].
+        # Литералы NVIDIA-имён допустимы в allowlist-шаге селектора и в
+        # Review PR (код резолвит key_env потока из явной карты); остальные
+        # шаги берут ключ через secrets[steps.review-key.outputs.name].
         doc = _workflow()
         for step in _steps(doc):
             if step.get("id") == "review-key":
                 continue
             blob = json.dumps(step)
-            self.assertNotIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
-            # Review-шаг: разрешён только ключ потока 4 (NVIDIA_API_KEY_2).
-            evens = (
-                [i for i in range(2, 17, 2) if i != 2]
-                if step.get("id") == "review"
-                else list(range(2, 17, 2))
-            )
-            for index in evens:
-                self.assertNotIn(f"secrets.NVIDIA_API_KEY_{index}", blob)
+            if step.get("id") == "review":
+                # Per-stream ключи: только явная allowlist-карта, без дампа.
+                self.assertIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
+                for index in range(2, 17, 2):
+                    self.assertIn(f"secrets.NVIDIA_API_KEY_{index}", blob)
+            else:
+                self.assertNotIn("secrets.VERIFY_NVIDIA_API_KEY", blob)
+                for index in range(2, 17, 2):
+                    self.assertNotIn(f"secrets.NVIDIA_API_KEY_{index}", blob)
             self.assertNotIn("secrets.SUBQ_API_KEY", blob)
         # Ключи агента/мерджера в ревьюере не используются.
         text = WORKFLOW.read_text(encoding="utf-8")

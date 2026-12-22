@@ -2752,6 +2752,121 @@ def _resolve_attempt_chain(
         raise ReviewError(f"invalid review streams configuration: {exc}") from exc
 
 
+@dataclass(frozen=True)
+class _ReviewKeyPlan:
+    """Env-имена ключей потоков на один review-прогон (значения не хранятся)."""
+
+    env: Mapping[str, str]
+    chain: tuple[str, ...] = ()
+    streams: tuple[Any, ...] = ()
+    error: str = ""
+
+
+def _review_key_env(
+    review_api_key: str, env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Env для резолва ключей потоков: explicit ``review_api_key`` = REVIEW_API_KEY.
+
+    Копия env, в которой explicit-параметр виден под именем ``REVIEW_API_KEY``,
+    если это имя ещё не задано. Ключ потока не подменяется: имя лишь делает
+    переданный ключ доступным потоку, который объявлен с этим именем.
+    Значения не логируются.
+    """
+    source = dict(env if env is not None else os.environ)
+    explicit = str(review_api_key or "").strip()
+    if explicit and not str(source.get(review_streams.REVIEW_KEY_ENV) or "").strip():
+        source[review_streams.REVIEW_KEY_ENV] = explicit
+    return source
+
+
+def _first_live_key(env: Mapping[str, str], names: Iterable[str]) -> str | None:
+    """Первое env-имя с непустым значением (только имя; значение не читается)."""
+    for name in names:
+        if str(env.get(name) or "").strip():
+            return name
+    return None
+
+
+def _resolve_key_chain(
+    stream: str | int | None,
+    fallback_streams: str | None,
+    env: Mapping[str, str],
+) -> tuple[tuple[str, ...], tuple[Any, ...]]:
+    """Env-имена ключей потоков в порядке failover + сами потоки.
+
+    Только имена: значения не читаются наружу. Мусор в номере потока или
+    списке потоков пробрасывается как ``ReviewError``/``StreamConfigError``
+    в штатный путь «invalid review configuration».
+    """
+    if stream is None or (isinstance(stream, str) and not stream.strip()):
+        return (), ()
+    if isinstance(stream, bool) or not isinstance(stream, (str, int)):
+        raise ReviewError(
+            f"invalid review stream {stream!r}: expected a stream number"
+        )
+    try:
+        primary_id = int(str(stream).strip())
+    except ValueError as exc:
+        raise ReviewError(
+            f"invalid review stream {stream!r}: expected a stream number"
+        ) from exc
+    streams = review_streams.load_streams()
+    fallback_ids = review_streams.parse_stream_ids(fallback_streams)
+    chain_ids = review_streams.ordered_stream_ids(primary_id, fallback_ids, streams)
+    max_streams = _parse_int_env(
+        env.get("REVIEW_MAX_STREAMS"),
+        name="REVIEW_MAX_STREAMS",
+        default=DEFAULT_MAX_STREAMS,
+        minimum=1,
+        maximum=_MAX_STREAMS_CAP,
+    )
+    identity = review_streams.key_identity_map(
+        env, [review_streams.stream_key_env(item) for item in streams]
+    )
+    chain = review_streams.key_failover_chain(
+        streams, chain_ids[:max_streams], identity=identity
+    )
+    return tuple(chain), tuple(streams)
+
+
+def _plan_review_keys(
+    stream: str | int | None,
+    fallback_streams: str | None,
+    review_api_key: str,
+) -> _ReviewKeyPlan:
+    """Preflight ключей: unavailable только если в цепочке нет живого ключа.
+
+    Legacy-путь (без ``stream``) по-прежнему требует ``REVIEW_API_KEY``.
+    Потоковый путь резолвит цепочку ключей потоков (``review_streams``):
+    отсутствие ключа одного потока не фатально, пока жив ключ другого.
+    """
+    env = _review_key_env(review_api_key)
+    if stream is None or (isinstance(stream, str) and not stream.strip()):
+        if not str(env.get(review_streams.REVIEW_KEY_ENV) or "").strip():
+            return _ReviewKeyPlan(
+                env=env, error="reviewer unavailable: REVIEW_API_KEY is not set"
+            )
+        return _ReviewKeyPlan(env=env)
+    try:
+        chain, streams = _resolve_key_chain(stream, fallback_streams, env)
+    except (review_streams.StreamConfigError, ReviewError):
+        # Мусор конфига обрабатывает основной try («invalid review
+        # configuration»): preflight не подменяет причину key-ошибкой.
+        return _ReviewKeyPlan(env=env)
+    if chain and _first_live_key(env, chain) is None:
+        return _ReviewKeyPlan(
+            env=env,
+            chain=chain,
+            streams=streams,
+            error=(
+                "reviewer unavailable: no live review key in stream chain "
+                f"({', '.join(chain)}); a missing key is never substituted "
+                "with another key"
+            ),
+        )
+    return _ReviewKeyPlan(env=env, chain=chain, streams=streams)
+
+
 def _llm_accepts_timeout(llm: Any) -> bool:
     """Принимает ли callable параметр ``timeout`` (или ``**kwargs``).
 
@@ -2814,6 +2929,9 @@ def _run_review_unit(
     llm: Any,
     review_api_key: str,
     entries: list[tuple[int | None, str]],
+    key_env: Mapping[str, str] | None = None,
+    streams: Sequence[Any] = (),
+    key_chain: Sequence[str] = (),
     cfg: ReviewLLMConfig,
     review_started: float,
     clock_fn: Callable[[], float],
@@ -2837,6 +2955,35 @@ def _run_review_unit(
     auth_failed = False
     fatal_kind = ""
     last_detail = "no attempt made"
+    env_map: Mapping[str, str] = key_env if key_env is not None else {}
+    streams_by_id = {item.stream_id: item for item in streams}
+    failed_key_values: set[str] = set()
+    failed_key_env = ""
+
+    def _attempt_key(attempt_stream: int | None) -> tuple[str, str]:
+        """Env-имя и значение ключа попытки (значение никогда не логируется)."""
+        if attempt_stream is None or attempt_stream not in streams_by_id:
+            return (
+                review_streams.REVIEW_KEY_ENV,
+                str(review_api_key or "").strip(),
+            )
+        stream_entry = streams_by_id[attempt_stream]
+        try:
+            # Тот же канон, что в lease: ключ потока из его key_env,
+            # отсутствующий ключ не подменяется чужим.
+            name = review_streams.resolve_stream_key(stream_entry, env_map)
+        except review_streams.KeyUnavailableError:
+            return review_streams.stream_key_env(stream_entry), ""
+        return name, str(env_map.get(name) or "").strip()
+
+    def _live_key_candidates() -> list[str]:
+        """Имена живых ключей цепочки, исключая уже отказавшие (401) значения."""
+        return [
+            name
+            for name in key_chain
+            if str(env_map.get(name) or "").strip()
+            and str(env_map.get(name)).strip() not in failed_key_values
+        ]
 
     def _remaining_seconds() -> float:
         return cfg.budget_seconds - (float(clock_fn()) - review_started)
@@ -2847,6 +2994,17 @@ def _run_review_unit(
     for attempt_stream, attempt_model in entries:
         if budget_exhausted or auth_failed:
             break
+        key_name, key_value = _attempt_key(attempt_stream)
+        if not key_value:
+            # Ключ этого потока не задан: чужой ключ не подставляется,
+            # поток пропускается (failover к следующему живому ключу).
+            last_detail = (
+                f"stream {attempt_stream}: key env {key_name} is not set"
+            )
+            continue
+        if key_value in failed_key_values:
+            # 401 на этом ключе (или его alias): не повторяем.
+            continue
         # model_attempt=1 — основной вызов; =2 — единственный повтор ТОЙ ЖЕ
         # модели при transient 5xx/read timeout. Distinct-модели на поток
         # ограничены срезом models[:max_attempts] в _resolve_attempt_chain:
@@ -2870,14 +3028,14 @@ def _run_review_unit(
             try:
                 if accepts_timeout:
                     answer = llm(
-                        review_api_key,
+                        key_value,
                         prompt=prompt,
                         model=attempt_model,
                         timeout=attempt_timeout,
                     )
                 else:
                     answer = llm(
-                        review_api_key,
+                        key_value,
                         prompt=prompt,
                         model=attempt_model,
                     )
@@ -2912,6 +3070,7 @@ def _run_review_unit(
                     attempt_entry["error_detail"] = _redact_error_text(
                         str(exc),
                         secrets=(
+                            key_value,
                             review_api_key,
                             os.environ.get("SUBQ_API_KEY", ""),
                         ),
@@ -2922,17 +3081,36 @@ def _run_review_unit(
                     f"attempt={model_attempt} unavailable: {sanitized}",
                     file=sys.stderr,
                 )
-                if (
-                    status == 401
-                    and not attempt_model.startswith(SUBQ_MODEL_PREFIX)
-                ) or kind == "non_stream_response":
-                    # Явные fail-closed классы без перебора моделей/потоков
-                    # (канон T43/UVA-13): 401 — общий REVIEW_API_KEY всех
-                    # NVIDIA-потоков, non_stream_response — нарушение контракта
-                    # маршрута (тихое переключение на non-stream запрещено).
-                    # SubQ 401 — невалиден только его собственный ключ
-                    # (SUBQ_API_KEY), NVIDIA-потоки с ним не связаны:
-                    # failover на следующую модель продолжается.
+                if status == 401 and not attempt_model.startswith(
+                    SUBQ_MODEL_PREFIX
+                ):
+                    # 401 одного NVIDIA-ключа не фатален, пока в цепочке
+                    # потоков есть ДРУГОЙ живой ключ (потоки могут ходить
+                    # разными key_env): помечаем значение отказавшим и
+                    # продолжаем failover. Нет альтернативы -- fail-closed.
+                    failed_key_values.add(key_value)
+                    failed_key_env = key_name
+                    candidates = _live_key_candidates()
+                    nxt = (
+                        review_streams.next_live_key(
+                            env_map, key_name, candidates
+                        )
+                        if candidates
+                        else None
+                    )
+                    if nxt is not None:
+                        last_detail = (
+                            f"auth error (HTTP 401) on key env {key_name}; "
+                            f"failover to next live key {nxt}"
+                        )
+                        break
+                    fatal_kind = kind
+                    auth_failed = True
+                    break
+                if kind == "non_stream_response":
+                    # Явный fail-closed класс без перебора моделей/потоков
+                    # (канон T43/UVA-13): маршрут вернул не-SSE контент,
+                    # тихое переключение на non-stream запрещено.
                     fatal_kind = kind
                     auth_failed = True
                     break
@@ -2998,6 +3176,7 @@ def _run_review_unit(
                     parse_entry["error_detail"] = _redact_error_text(
                         str(exc),
                         secrets=(
+                            key_value,
                             review_api_key,
                             os.environ.get("SUBQ_API_KEY", ""),
                         ),
@@ -3057,12 +3236,13 @@ def _run_review_unit(
                 + f"); last error: {detail}"
             ]
         else:
+            key_note = f" (key env {failed_key_env})" if failed_key_env else ""
             reasons = [
                 "reviewer unavailable: NVIDIA auth error "
-                f"(HTTP 401) on model {fatal_model}: один "
-                "общий REVIEW_API_KEY для всех потоков — "
-                "failover моделей/потоков не выполняется, "
-                "нужна рабочая версия ключа (chain: "
+                f"(HTTP 401) on model {fatal_model}{key_note}: "
+                "в цепочке потоков не осталось другого живого ключа — "
+                "failover моделей/потоков остановлен, нужна рабочая "
+                "версия ключа (chain: "
                 + ", ".join(chain_models)
                 + f"); last error: {detail}"
             ]
@@ -3074,7 +3254,7 @@ def _run_review_unit(
             + ", ".join(chain_models)
             + f"); last error: {detail}"
         ]
-    elif last_exc is None:
+    elif last_exc is None and last_detail == "no attempt made":
         reasons = [
             "reviewer unavailable: all models failed ("
             + ", ".join(chain_models)
@@ -3828,9 +4008,13 @@ def review_pull(
 
         # Только длина prompt'а/чанков — содержимое в диагностику не попадает.
         result["prompt_chars"] = len(prompt)
-        if not review_api_key.strip():
+        # Preflight ключей: потоковый путь резолвит цепочку env-имён потоков
+        # (review_streams), legacy-путь по-прежнему требует REVIEW_API_KEY.
+        # Unavailable -- только если ни одного живого ключа в цепочке.
+        key_plan = _plan_review_keys(stream, fallback_streams, review_api_key)
+        if key_plan.error:
             result["verdict"] = "unavailable"
-            result["reasons"] = ["reviewer unavailable: REVIEW_API_KEY is not set"]
+            result["reasons"] = [key_plan.error]
             result["unavailable"] = True
         else:
             try:
@@ -3920,6 +4104,9 @@ def review_pull(
                             llm=llm,
                             review_api_key=review_api_key,
                             entries=entries,
+                            key_env=key_plan.env,
+                            streams=key_plan.streams,
+                            key_chain=key_plan.chain,
                             cfg=cfg,
                             review_started=review_started,
                             clock_fn=clock_fn,
@@ -4035,6 +4222,9 @@ def review_pull(
                         llm=llm,
                         review_api_key=review_api_key,
                         entries=entries,
+                        key_env=key_plan.env,
+                        streams=key_plan.streams,
+                        key_chain=key_plan.chain,
                         cfg=cfg,
                         review_started=review_started,
                         clock_fn=clock_fn,
