@@ -20,13 +20,22 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "node_vite_smoke.cjs"
 
 
+class PlaywrightProbeError(RuntimeError):
+    """Установка Playwright сломана: это ошибка, а не повод пропустить smoke."""
+
+
 def playwright_workdir() -> Path | None:
-    """Каталог с node_modules/@playwright/test или None (тест пропускается)."""
+    """Каталог с node_modules/@playwright/test или None (тест пропускается).
+
+    Явно заданный HARNESS_PLAYWRIGHT_DIR без пакета — ошибка настройки, а не
+    повод пропустить smoke: иначе CI с опечаткой в пути останется зелёным.
+    """
     candidates = []
     env = os.environ.get("HARNESS_PLAYWRIGHT_DIR")
     if env:
@@ -35,11 +44,17 @@ def playwright_workdir() -> Path | None:
     for candidate in candidates:
         if (candidate / "node_modules" / "@playwright" / "test" / "package.json").exists():
             return candidate
+    if env:
+        raise PlaywrightProbeError(
+            f"HARNESS_PLAYWRIGHT_DIR={env}: @playwright/test не найден "
+            "(ожидался <dir>/node_modules/@playwright/test/package.json)"
+        )
     return None
 
 
-class PlaywrightProbeError(RuntimeError):
-    """Установка Playwright сломана: это ошибка, а не повод пропустить smoke."""
+def ci_environment() -> bool:
+    """True в CI: GitHub Actions и большинство CI выставляют CI=true."""
+    return os.environ.get("CI", "").strip().lower() not in ("", "0", "false")
 
 
 def chromium_executable(workdir: Path) -> Path | None:
@@ -96,22 +111,34 @@ def chromium_executable(workdir: Path) -> Path | None:
         ) from err
 
 
-def browser_smoke_skip_reason(workdir: Path | None) -> str | None:
+def browser_smoke_skip_reason(workdir: Path | None, *, ci: bool | None = None) -> str | None:
     """Причина явного пропуска browser smoke или None, если он может идти.
 
     Бросает PlaywrightProbeError, если Playwright установлен, но сломан.
+    ``ci`` переопределяет определение CI из окружения (нужно тестам).
+
+    В CI «Playwright есть, а браузера нет» — не пропуск, а поломка установки:
+    иначе упавшая загрузка Chromium оставила бы гейт зелёным. Локально
+    отсутствие остаётся явным skip'ом с причиной. Полное отсутствие
+    Playwright в CI, который его не ставит, тоже skip: красным должен быть
+    сломанный инструмент, а не каждая машина без браузера.
     """
+    if ci is None:
+        ci = ci_environment()
     if workdir is None:
         return (
             "Playwright не найден: задайте HARNESS_PLAYWRIGHT_DIR или "
             "установите @playwright/test в verify/node_modules"
         )
     if chromium_executable(workdir) is None:
-        return (
+        reason = (
             "Playwright браузер не установлен: выполните "
             "`npx playwright install chromium` в каталоге Playwright "
             f"({workdir}) или задайте PLAYWRIGHT_BROWSERS_PATH"
         )
+        if ci:
+            raise PlaywrightProbeError(f"в CI browser smoke не пропускается: {reason}")
+        return reason
     return None
 
 
@@ -413,6 +440,8 @@ class _RemoteHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args: object) -> None:
         pass
+
+
 class BrowserSmokeSkipReasonTest(unittest.TestCase):
     """Пропуск browser smoke обязан быть явным и объяснять причину."""
 
@@ -433,7 +462,7 @@ class BrowserSmokeSkipReasonTest(unittest.TestCase):
         )
 
     def test_missing_playwright_explains_how_to_provide_it(self) -> None:
-        reason = browser_smoke_skip_reason(None)
+        reason = browser_smoke_skip_reason(None, ci=False)
         self.assertIsNotNone(reason)
         self.assertIn("HARNESS_PLAYWRIGHT_DIR", reason or "")
 
@@ -441,7 +470,7 @@ class BrowserSmokeSkipReasonTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.fake_playwright(root, root / "missing" / "chrome")
-            reason = browser_smoke_skip_reason(root)
+            reason = browser_smoke_skip_reason(root, ci=False)
         self.assertIsNotNone(reason)
         self.assertIn("браузер не установлен", reason or "")
         self.assertIn("playwright install chromium", reason or "")
@@ -453,7 +482,42 @@ class BrowserSmokeSkipReasonTest(unittest.TestCase):
             executable.parent.mkdir()
             executable.write_text("")
             self.fake_playwright(root, executable)
-            self.assertIsNone(browser_smoke_skip_reason(root))
+            self.assertIsNone(browser_smoke_skip_reason(root, ci=True))
+
+    def test_ci_fails_when_playwright_has_no_browser(self) -> None:
+        """CI с поломанной установкой Chromium не должен оставаться зелёным."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_playwright(root, root / "missing" / "chrome")
+            with self.assertRaisesRegex(
+                PlaywrightProbeError, "в CI browser smoke не пропускается"
+            ) as caught:
+                browser_smoke_skip_reason(root, ci=True)
+        self.assertIn("playwright install chromium", str(caught.exception))
+
+    def test_ci_without_playwright_toolchain_still_skips(self) -> None:
+        """Python-only CI не ставит Playwright: это явный skip, а не поломка."""
+        reason = browser_smoke_skip_reason(None, ci=True)
+        self.assertIsNotNone(reason)
+        self.assertIn("HARNESS_PLAYWRIGHT_DIR", reason or "")
+
+    def test_ci_environment_detection(self) -> None:
+        cases = [("true", True), ("1", True), ("TRUE", True),
+                 ("", False), ("0", False), ("false", False)]
+        for value, expected in cases:
+            env = dict(os.environ)
+            env.pop("CI", None)
+            if value:
+                env["CI"] = value
+            with self.subTest(ci=value), mock.patch.dict(os.environ, env, clear=True):
+                self.assertIs(ci_environment(), expected)
+
+    def test_explicit_playwright_dir_without_package_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HARNESS_PLAYWRIGHT_DIR": str(Path(tmp) / "nope")}
+            with mock.patch.dict(os.environ, env):
+                with self.assertRaisesRegex(PlaywrightProbeError, "HARNESS_PLAYWRIGHT_DIR"):
+                    playwright_workdir()
 
     def test_unimportable_playwright_fails_instead_of_skipping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -472,6 +536,37 @@ class BrowserSmokeSkipReasonTest(unittest.TestCase):
             )
             with self.assertRaisesRegex(PlaywrightProbeError, "no browsers registered"):
                 browser_smoke_skip_reason(root)
+
+
+class ChromiumProbeFailureTest(unittest.TestCase):
+    """Сбой самой проверки Playwright не маскируется под «браузера нет»."""
+
+    def test_timeout_fails_instead_of_skipping(self) -> None:
+        timeout = subprocess.TimeoutExpired(cmd=["node", "-e", "probe"], timeout=60)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(subprocess, "run", side_effect=timeout):
+                with self.assertRaisesRegex(PlaywrightProbeError, "60 секунд"):
+                    chromium_executable(Path(tmp))
+
+    def test_missing_node_fails_instead_of_skipping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError("node")):
+                with self.assertRaisesRegex(PlaywrightProbeError, "не удалось запустить node"):
+                    chromium_executable(Path(tmp))
+
+    def test_unparsable_probe_output_fails_instead_of_skipping(self) -> None:
+        outputs = [
+            "not json",  # JSONDecodeError
+            json.dumps({"executable": "/x"}),  # KeyError: нет exists
+        ]
+        for stdout in outputs:
+            completed = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=stdout, stderr=""
+            )
+            with self.subTest(stdout=stdout), tempfile.TemporaryDirectory() as tmp:
+                with mock.patch.object(subprocess, "run", return_value=completed):
+                    with self.assertRaisesRegex(PlaywrightProbeError, "неожиданный вывод"):
+                        chromium_executable(Path(tmp))
 
 
 class BrowserSmokeFixtureTest(unittest.TestCase):
