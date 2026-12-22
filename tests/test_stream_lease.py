@@ -212,6 +212,32 @@ class AcquireTest(unittest.TestCase):
         selection = self._acquire(gh, payload_stream=2)
         self.assertEqual((selection["stream"], selection["stream_source"]), (2, "payload"))
 
+    def test_merger_payload_without_force_keeps_preference_semantics(self) -> None:
+        # repository_dispatch/merger: payload остаётся предпочтением.
+        gh = FakeLeaseGH()
+        selection = self._acquire(gh, payload_stream=5)
+        self.assertEqual(selection["stream"], 1)
+        self.assertEqual(selection["stream_source"], "lowest_free")
+
+    def test_force_stream5_is_acquired_when_stream1_free(self) -> None:
+        # Ручной workflow_dispatch inputs.stream=5: занимаем 5, не 1.
+        gh = FakeLeaseGH()
+        selection = self._acquire(gh, force_stream=5)
+        self.assertEqual(selection["stream"], 5)
+        self.assertEqual(selection["stream_source"], "forced")
+        # key_env форсированного потока прокидывается в lease и в output.
+        self.assertEqual(selection["key_env"], "FREELLMAPI_KEY")
+        self.assertEqual(gh.created, [(selection["lease_id"], 5)])
+        self.assertEqual(gh.created_key_envs, ["FREELLMAPI_KEY"])
+
+    def test_force_busy_stream_is_explicit_error(self) -> None:
+        gh = FakeLeaseGH([(100, 5)])
+        with self.assertRaises(review_streams.StreamCapacityError) as ctx:
+            self._acquire(gh, force_stream=5)
+        self.assertIn("forced stream 5", str(ctx.exception))
+        # Никакой подмены другим потоком и никакой лишней lease.
+        self.assertEqual(gh.created, [])
+
     def test_race_loser_takes_next_free_stream(self) -> None:
         # Гонка: у конкурента lease с меньшим id на том же потоке —
         # проигравший завершает свою lease и берёт следующий свободный.
@@ -551,6 +577,51 @@ class CliAcquireTest(unittest.TestCase):
         output = stdout.getvalue()
         self.assertIn("stream=1", output)
         self.assertIn("key_env=REVIEW_API_KEY", output)
+
+    def test_cli_force_stream_outputs_forced_selection(self) -> None:
+        # workflow_dispatch inputs.stream=5: CLI force отдаёт поток 5 и его
+        # key_env (по нему workflow стартует FreeLLMAPI-роутер).
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+
+        gh = FakeLeaseGH()
+        stdout = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"GH_TOKEN": "token"}, clear=False
+        ), mock.patch.object(
+            stream_lease, "LeaseGitHub", lambda token: gh
+        ), contextlib.redirect_stdout(stdout):
+            code = stream_lease.main(
+                ["acquire", "--repo", "o/fah-verify", "--force-stream", "5"]
+            )
+        self.assertEqual(code, 0)
+        output = stdout.getvalue()
+        self.assertIn("stream=5", output)
+        self.assertIn("stream_source=forced", output)
+        self.assertIn("key_env=FREELLMAPI_KEY", output)
+        self.assertEqual(gh.created_key_envs, ["FREELLMAPI_KEY"])
+
+    def test_cli_force_unknown_stream_is_clean_error(self) -> None:
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+
+        gh = FakeLeaseGH()
+        stderr = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"GH_TOKEN": "token"}, clear=False
+        ), mock.patch.object(
+            stream_lease, "LeaseGitHub", lambda token: gh
+        ), contextlib.redirect_stderr(stderr):
+            code = stream_lease.main(
+                ["acquire", "--repo", "o/fah-verify", "--force-stream", "99"]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("unknown review stream 99", stderr.getvalue())
+        self.assertEqual(gh.created, [])
 
 
 if __name__ == "__main__":

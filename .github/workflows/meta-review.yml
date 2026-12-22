@@ -72,7 +72,7 @@ on:
         type: string
         default: ""
       stream:
-        description: "номер потока ревью (декларативный список review_streams); пусто — выбрать по live active runs"
+        description: "номер потока ревью (декларативный список review_streams); пусто — выбрать по live active runs; ручной запуск с явным номером занимает именно его (занят — явная ошибка)"
         required: false
         type: string
         default: ""
@@ -206,6 +206,14 @@ jobs:
               exit 1
               ;;
           esac
+          # Ручной тест: явный inputs.stream авторитетен ТОЛЬКО для
+          # workflow_dispatch (force-stream в lease). Payload
+          # repository_dispatch/merger остаётся предпочтением (lowest
+          # free) -- дефолтное поведение не меняется.
+          force_stream=""
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            force_stream="$MANUAL_STREAM"
+          fi
           if [ -z "$repo" ]; then
             repo="free-autonomy-harness/fah-work"
           fi
@@ -226,6 +234,7 @@ jobs:
           reject_multiline "$issue_number" issue_number
           reject_multiline "$stream" stream
           reject_multiline "$fallback_streams" fallback_streams
+          reject_multiline "$force_stream" force_stream
           case "$repo" in
             */*) ;;
             *) echo "repo must be owner/name, got $repo" >&2; exit 1 ;;
@@ -305,6 +314,7 @@ jobs:
             printf 'issue_repo=%s\n' "$issue_repo"
             printf 'issue_number=%s\n' "$issue_number"
             printf 'stream=%s\n' "$stream"
+            printf 'force_stream=%s\n' "$force_stream"
             printf 'fallback_streams=%s\n' "$fallback_streams"
             printf 'repositories=%s\n' "$scope"
           } >> "$GITHUB_OUTPUT"
@@ -403,10 +413,13 @@ jobs:
       # счётчику прогонов). Гонка двух прогонов разрешается
       # детерминированно по id lease (меньший id побеждает), проигравший
       # берёт следующий свободный. Payload-поток от dispatcher'а —
-      # предпочтение. Исчерпание всех потоков — ЯВНАЯ fail-closed ошибка
-      # (exit 2 → fallback failure check run → verdict unavailable), без
-      # shared-потоков. Список потоков/моделей декларативен: fah.config.yml
-      # review.streams (scripts/review_streams.py только читает его).
+      # предпочтение. Исключение -- ручной workflow_dispatch с явным
+      # inputs.stream: поток авторитетен (--force-stream), lease занимает
+      # именно его или падает fail-closed без подмены. Исчерпание всех
+      # потоков — ЯВНАЯ fail-closed ошибка (exit 2 → fallback failure
+      # check run → verdict unavailable), без shared-потоков. Список
+      # потоков/моделей декларативен: fah.config.yml review.streams
+      # (scripts/review_streams.py только читает его).
       #
       # Шаг стоит ПОСЛЕ выпуска App-токена: при исчерпании потоков или
       # сбое lease API Fallback failure check run должен опубликовать
@@ -420,14 +433,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUNS_REPO: ${{ github.repository }}
           PAYLOAD_STREAM: ${{ steps.pr.outputs.stream }}
+          # Только ручной workflow_dispatch с явным inputs.stream:
+          # force-поток авторитетен. Пусто для dispatch/merger.
+          FORCE_STREAM: ${{ steps.pr.outputs.force_stream }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
+          force_args=()
+          if [ -n "$FORCE_STREAM" ]; then
+            # Ручной тест: занимаем именно выбранный поток или падаем
+            # явно (занят/неизвестен) -- без тихой подмены другим.
+            force_args+=(--force-stream "$FORCE_STREAM")
+          fi
           python scripts/stream_lease.py acquire \
             --repo "$RUNS_REPO" \
             --payload-stream "$PAYLOAD_STREAM" \
             --run-id "$RUN_ID" \
-            --run-attempt "$RUN_ATTEMPT"
+            --run-attempt "$RUN_ATTEMPT" \
+            "${force_args[@]}"
 
       - name: Resolve FreeLLMAPI endpoint
         id: freellmapi_endpoint

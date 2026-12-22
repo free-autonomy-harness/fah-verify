@@ -21,7 +21,10 @@ CLI:
 
 - ``acquire`` — захватить поток, напечатать/записать
   ``stream=``/``lease_id=``/``stream_source=``/``busy_stream_ids=``/``
-  fallback_streams=``; исчерпание/гонка — exit 2 с точной причиной;
+  fallback_streams=``; исчерпание/гонка — exit 2 с точной причиной.
+  ``--force-stream N`` (ручной workflow_dispatch) делает поток N
+  авторитетным: занят/неизвестен/ключ исчерпан — явная ошибка без
+  подмены другим потоком; без флага payload остаётся предпочтением;
 - ``release`` — завершить свою lease (status=completed, conclusion
   neutral); сбой release не фатален (lease стареет по TTL).
 
@@ -204,6 +207,7 @@ def _select_from_leases(
     streams: Sequence[review_streams.ReviewStream] | None,
     key_limits: Mapping[str, int] | None,
     identity: Mapping[str, str] | None,
+    force_stream: int | str | None = None,
 ) -> dict[str, Any]:
     """Выбор потока по lease-списку (одна точка для select и TOCTOU-перечитки)."""
     return select_review_stream(
@@ -217,6 +221,7 @@ def _select_from_leases(
             else None
         ),
         identity=identity,
+        force_stream=force_stream,
     )
 
 
@@ -248,6 +253,7 @@ def acquire(
     streams: Sequence[review_streams.ReviewStream] | None = None,
     key_limits: Mapping[str, int] | None = None,
     identity: Mapping[str, str] | None = None,
+    force_stream: int | str | None = None,
 ) -> dict[str, Any]:
     """Захватить свободный поток; возвращает выбор с lease_id.
 
@@ -260,6 +266,12 @@ def acquire(
     подменяется. ``identity`` (см. review_streams.key_identity_map)
     схлопывает alias-имена одного ключа, чтобы лимит не удваивался.
     ``None`` (default) — прежняя lease только по потокам.
+
+    ``force_stream`` (ручной workflow_dispatch с явным inputs.stream)
+    делает поток авторитетным: занимается именно он, если свободен; занят/
+    неизвестен/ключ исчерпан — явная fail-closed ошибка без подмены другим
+    потоком. ``None`` (default) сохраняет прежнюю семантику payload-
+    предпочтения (lowest free).
 
     TOCTOU между листингом и claim'ом закрывается перечиткой lease'ов
     непосредственно перед созданием своей lease: если поток заняли,
@@ -283,6 +295,7 @@ def acquire(
                 streams=streams,
                 key_limits=key_limits,
                 identity=identity,
+                force_stream=force_stream,
             )
             # TOCTOU: непосредственно перед claim'ом перечитать все lease'ы.
             # Поток могли занять между первым листингом и create; тогда
@@ -301,6 +314,7 @@ def acquire(
                     streams=streams,
                     key_limits=key_limits,
                     identity=identity,
+                    force_stream=force_stream,
                 )
         except StreamCapacityError:
             # Канон UVA-12: все потоки заняты — явная fail-closed ошибка,
@@ -348,7 +362,8 @@ def acquire(
             selection["lease_attempt"] = attempt
             return selection
         # Гонка проиграна: на потоке чужая lease с меньшим id. Освобождаем
-        # свою заявку и берём следующий свободный поток по свежему списку.
+        # свою заявку и повторяем по свежему списку; под force_stream повтор
+        # снова требует тот же поток и упадёт явно, если он занят.
         gh.complete_lease(repo, lease_id)
         payload_stream = None
         last_error = StreamConfigError(
@@ -407,6 +422,9 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
         streams=streams,
         key_limits=key_limits,
         identity=identity,
+        # Ручной workflow_dispatch с явным inputs.stream: поток
+        # авторитетен. Пусто (dispatch/merger) -- прежнее предпочтение.
+        force_stream=args.force_stream or None,
     )
     lines = {
         "stream": str(selection["stream"]),
@@ -462,6 +480,14 @@ def main(argv: list[str] | None = None) -> int:
         "--payload-stream",
         default="",
         help="поток от dispatcher'а (предпочтение; lowest free всё равно приоритетен)",
+    )
+    p_acquire.add_argument(
+        "--force-stream",
+        default="",
+        help=(
+            "явный поток ручного workflow_dispatch: занимается именно он, "
+            "занят/неизвестен -- fail-closed без подмены другим потоком"
+        ),
     )
     p_acquire.add_argument("--run-id", default="", help="github.run_id для audit")
     p_acquire.add_argument("--run-attempt", default="", help="github.run_attempt")
