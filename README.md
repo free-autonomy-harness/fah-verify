@@ -158,8 +158,10 @@ Branch protection для `fah-verify` применяется автоматич�
 (failover) — активный стек владельца 2026-12-21. GLM в активных потоках не
 используется; deepseek/mistral dormant: deepseek подключается только
 декларативно через `CHEAPLLM_API_KEY` с graceful skip без секрета, mistral
-на NVIDIA мёртв (HTTP 410) и не воскрешается. Поток 4 ходит своим ключом
-`NVIDIA_API_KEY_2`, потоки 1–3 — `REVIEW_API_KEY`. `select_stream` берёт
+на NVIDIA мёртв (HTTP 410) и не воскрешается. Поток 4 объявлен с
+`key_env: NVIDIA_API_KEY_2` (lease/ёмкость), потоки 1–3 — с `REVIEW_API_KEY`;
+вызов LLM во всех потоках идёт с единым `REVIEW_API_KEY`, который выбирает
+`review.key_chain`. `select_stream` берёт
 свободный поток с наименьшим номером; все заняты — явная fail-closed
 ошибка. Workflow
 (`.github/workflows/meta-review.yml`, шаг «Select review stream») выбирает
@@ -175,12 +177,14 @@ Branch protection для `fah-verify` применяется автоматич�
 запуске скрипта без выбранного потока. CI primary — первая модель выбранного
 потока (`select_stream`: lowest-numbered free); модели потоков перечислены
 выше (`review.streams`).
-Ключи: потоки 1–3 ходят с ключом `REVIEW_API_KEY`, поток 4 — с ключом
-`NVIDIA_API_KEY_2`.
+Ключи: потоки 1–3 объявлены с `REVIEW_API_KEY`, поток 4 — с
+`NVIDIA_API_KEY_2` (lease/ёмкость); вызов LLM идёт с единым
+`REVIEW_API_KEY`, который выбирает `review.key_chain`.
 Reviewer-ключ собирается декларативной цепочкой в шаге «Select reviewer
 key» (`scripts/nvidia_key.py --chain review`): explicit `REVIEW_API_KEY` →
-порядок `review.key_chain` из `fah.config.yml` (сейчас `nvidia`;
-`nvidia` резолвится последним fallback'ом). Значения не печатаются:
+порядок `review.key_chain` из `fah.config.yml` (сейчас `[nvidia]` —
+единственная запись; `nvidia` резолвится в service-очередь NVIDIA Q2).
+Значения не печатаются:
 Review PR получает только имя через `secrets[steps.review-key.outputs.name]`.
 Ключ одного провайдера никогда не отправляется на endpoint другого
 (SubQ-ключ на NVIDIA и наоборот — fail-closed). Fallback срабатывает при
@@ -189,8 +193,8 @@ Review PR получает только имя через `secrets[steps.review-
 
 | Параметр | Workflow env (`meta-review.yml`) | Script defaults (`meta_review.py`) |
 |---|---|---|
-| legacy primary, `REVIEW_MODEL` | `vars.REVIEW_MODEL` или `minimaxai/minimax-m3.1-flash` | `z-ai/glm-5.3-flash` (`DEFAULT_MODEL`) |
-| legacy fallback, `REVIEW_FALLBACK_MODELS` | `z-ai/glm-5.3-flash` | `minimaxai/minimax-m3.1-flash` |
+| legacy primary, `REVIEW_MODEL` | `vars.REVIEW_MODEL` или `minimaxai/minimax-m3.1-flash` | `minimaxai/minimax-m3.1-flash` (`DEFAULT_MODEL`) |
+| legacy fallback, `REVIEW_FALLBACK_MODELS` | `thinkingmachines/inkling-2-small` | `minimaxai/minimax-m3.1-flash` |
 | попытки, `REVIEW_MAX_ATTEMPTS` | `2` | `2` |
 | бюджет review, `REVIEW_BUDGET_SECONDS` | `1500` с от начала review | `1500` с |
 | timeout попытки, `REVIEW_LLM_TIMEOUT` | `600` с | `600` с |
@@ -203,10 +207,8 @@ Script defaults (`meta_review.py`) остаются 1500/600/60.
 Цепочка deadline-aware: timeout попытки не выходит за остаток бюджета минус
 резерв на публикацию, при остатке <60 с цепочка останавливается с failure.
 
-Fail-closed: пустая reviewer-цепочка (`REVIEW_API_KEY`, SubQ family
-`SUBQ_API_KEY.._16` и NVIDIA Q2 все пусты) → failure («reviewer unavailable»)
-(SubQ-поток без SubQ-ключа: попытка SubQ падает, цепочка уходит на
-failover-потоки); непарсимый ответ всех моделей цепочки → failure;
+Fail-closed: пустая reviewer-цепочка (`REVIEW_API_KEY` и NVIDIA Q2 все
+пусты) → failure («reviewer unavailable»); непарсимый ответ всех моделей цепочки → failure;
 недоступность всех моделей цепочки → failure (не approve); любой сбой →
 failure с причиной; fallback-шаг в workflow ставит failure, если скрипт не
 успел опубликовать check run.
@@ -231,8 +233,9 @@ meta-edit триггер был мёртв (snapshot `memory/published.json` ч�
 используются: вердикт запрашивается явным dispatch.
 
 Настройка: reviewer-ключ задаётся цепочкой `REVIEW_API_KEY` (explicit,
-необязателен) → `SUBQ_API_KEY` (+ `_2..16`) → NVIDIA Q2 (`VERIFY_NVIDIA_API_KEY`
-или `NVIDIA_API_KEY_2..16`); отдельный `REVIEW_API_KEY` больше не обязателен.
+необязателен) → NVIDIA Q2 по `review.key_chain: [nvidia]`
+(`VERIFY_NVIDIA_API_KEY` или `NVIDIA_API_KEY_2..16`); SubQ-ключи из цепочки
+убраны 2026-12-21, отдельный `REVIEW_API_KEY` больше не обязателен.
 Ключи SubQ и NVIDIA не подменяют друг друга. Отдельный reviewer App
 установлен на репо с meta-edit PR. Новый секрет для токена
 задавать не нужно: токен выпускается по `REVIEWER_APP_ID` (repo-секрет

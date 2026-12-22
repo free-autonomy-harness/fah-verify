@@ -1994,7 +1994,7 @@ class ReviewConfigEnvTest(unittest.TestCase):
         )
 
     def test_unset_env_uses_defaults(self) -> None:
-        self.assertEqual(meta_review.DEFAULT_MODEL, "z-ai/glm-5.3-flash")
+        self.assertEqual(meta_review.DEFAULT_MODEL, "minimaxai/minimax-m3.1-flash")
         self.assertEqual(
             meta_review.parse_fallback_models(None),
             ["minimaxai/minimax-m3.1-flash"],
@@ -4742,7 +4742,7 @@ class HardeningRegressionTest(unittest.TestCase):
 
     # M12: дефолтная модель не Kimi.
     def test_default_model_is_allowed_model(self) -> None:
-        self.assertEqual(meta_review.DEFAULT_MODEL, "z-ai/glm-5.3-flash")
+        self.assertEqual(meta_review.DEFAULT_MODEL, "minimaxai/minimax-m3.1-flash")
         self.assertNotIn("kimi", meta_review.DEFAULT_MODEL)
 
     # L5: уже усечённый diff не усекается повторно (legacy-вызов без флага).
@@ -4822,7 +4822,7 @@ class MetaReviewStreamsTest(unittest.TestCase):
             "repo": REPO,
             "pr_number": 7,
             "review_api_key": "secret",
-            "model": "z-ai/glm-5.3-flash",
+            "model": self.MINIMAX,
             "llm": llm,
             "sleep": sleeps.append,
             "retry_backoff_seconds": lambda: 7.0,
@@ -4846,9 +4846,9 @@ class MetaReviewStreamsTest(unittest.TestCase):
             return meta_review.review_pull(fake_gh, **params)
 
     def test_stream4_401_is_fatal_without_failover(self) -> None:
-        # Поток 4 (minimax/inkling на NVIDIA_API_KEY_2): 401 — невалиден
-        # ключ маршрута, fail-closed немедленно, без failover на потоки 1-3
-        # (как у остальных NVIDIA-потоков).
+        # Поток 4 (minimax/inkling): 401 — невалиден ключ маршрута,
+        # fail-closed немедленно, без failover на потоки 1-3 (как у
+        # остальных NVIDIA-потоков).
         llm, calls = self._llm(
             {self.MINIMAX: meta_review.NvidiaHTTPError(401, "invalid_api_key")}
         )
@@ -5059,9 +5059,9 @@ class MetaReviewStreamsTest(unittest.TestCase):
     def test_no_stream_keeps_legacy_chain(self) -> None:
         # Без --stream прежняя цепочка: model + REVIEW_FALLBACK_MODELS,
         # stream у попыток None.
-        llm, calls = self._llm({"z-ai/glm-5.3-flash": self.APPROVE})
+        llm, calls = self._llm({self.MINIMAX: self.APPROVE})
         result = self._review(llm)
-        self.assertEqual(calls, ["z-ai/glm-5.3-flash"])
+        self.assertEqual(calls, [self.MINIMAX])
         self.assertIsNone(result["stream"])
         self.assertEqual(result["stream_chain"], [])
         self.assertIsNone(result["verdict_stream"])

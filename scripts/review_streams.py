@@ -12,8 +12,10 @@ SubQ-поток добавлен по предложению владельца 
   владельца 2026-12-21: только minimax и inkling. GLM в активных потоках
   не используется; deepseek/mistral dormant (deepseek — только
   декларативно через ``CHEAPLLM_API_KEY`` с graceful skip без секрета;
-  mistral на NVIDIA мёртв, HTTP 410, и не воскрешается). Поток 4 ходит
-  своим ключом ``NVIDIA_API_KEY_2``, потоки 1–3 — ``REVIEW_API_KEY``.
+  mistral на NVIDIA мёртв, HTTP 410, и не воскрешается). Поток 4 объявлен
+  с ``key_env: NVIDIA_API_KEY_2`` (lease/ёмкость), потоки 1–3 — с
+  ``REVIEW_API_KEY``; вызов LLM идёт с единым ``REVIEW_API_KEY``, который
+  выбирает ``review.key_chain``.
 
 Мульти-ключ (канон MULTI_KEY_SUPPORT 2026-12-19): поток несёт ЯВНЫЙ
 ``key_env`` — имя env-переменной со своим ключом. Если ``key_env`` не задан,

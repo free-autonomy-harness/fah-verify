@@ -87,7 +87,7 @@ NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 # NVIDIA (upstream model id — без префикса: subq-savant-1.4).
 SUBQ_URL = "https://api.subq.ai/v1/chat/completions"
 SUBQ_MODEL_PREFIX = "subq/"
-DEFAULT_MODEL = "z-ai/glm-5.3-flash"
+DEFAULT_MODEL = "minimaxai/minimax-m3.1-flash"
 # Fallback-цепочка ревьюера: REVIEW_MODEL (--model) — первичная модель, затем
 # известные рабочие модели (по умолчанию MiniMax; env
 # REVIEW_FALLBACK_MODELS — comma-list). Нужна для больших diff, где

@@ -159,8 +159,8 @@ class StreamAnchorTest(unittest.TestCase):
 class DefaultStreamsTest(unittest.TestCase):
     def test_owner_stream_scheme_exact_models_and_order(self) -> None:
         # Схема владельца 2026-12-21: в каждом потоке minimax (primary) →
-        # inkling-2-small (failover); потоки 1–3 через REVIEW_API_KEY,
-        # поток 4 — через NVIDIA_API_KEY_2.
+        # inkling-2-small (failover); потоки 1–3 объявлены с REVIEW_API_KEY,
+        # поток 4 — с NVIDIA_API_KEY_2 (lease/ёмкость).
         # Список декларативен (fah.config.yml), в коде константы 4 нет.
         active_chain = (
             "minimaxai/minimax-m3.1-flash",
