@@ -21,8 +21,10 @@ CLI:
 
 - ``acquire`` — захватить поток, напечатать/записать
   ``stream=``/``lease_id=``/``stream_source=``/``busy_stream_ids=``/``
-  fallback_streams=``/``waited_seconds=``; исчерпание/гонка — exit 2 с
-  точной причиной. ``--wait-seconds`` (default 0) включает bounded
+  fallback_streams=``/``waited_seconds=`` (в отчёте точное дробное
+  значение, в GITHUB_OUTPUT — целые секунды вверх для бюджета workflow);
+  исчерпание/гонка — exit 2 с точной причиной. ``--wait-seconds``
+  (default 0) включает bounded
   ожидание свободного потока с экспоненциальным backoff
   (``--wait-initial``/``--wait-max``): все потоки заняты — ждём, пока
   lease не освободится или бюджет не исчерпается, затем прежний
@@ -503,6 +505,26 @@ def _write_output(name: str, value: str) -> None:
         print(f"stream_lease: cannot write GITHUB_OUTPUT: {exc}", file=sys.stderr)
 
 
+def _waited_seconds_forms(value: Any) -> tuple[str, str]:
+    """Две формы фактического ожидания: точная для отчёта, целая для workflow.
+
+    ``acquire`` копит ``waited_seconds`` как float: паузы backoff бывают
+    дробными, и прежний ``int()`` молча усекал короткое ожидание (0.4 -> 0).
+    Отчёт печатает точное значение (до миллисекунд, без хвостовых нулей), а
+    GITHUB_OUTPUT остаётся целым для арифметики бюджета шага «Fit review
+    budget to lease wait»: округление ВВЕРХ, чтобы ненулевое ожидание не
+    исчезало и бюджет не завышался.
+    """
+    try:
+        waited = float(value or 0)
+    except (TypeError, ValueError):
+        waited = 0.0
+    if not math.isfinite(waited) or waited < 0:
+        waited = 0.0
+    report = f"{waited:.3f}".rstrip("0").rstrip(".") or "0"
+    return report, str(math.ceil(waited))
+
+
 def _cmd_acquire(args: argparse.Namespace) -> int:
     token = os.environ.get("GH_TOKEN", "").strip()
     gh = LeaseGitHub(token)
@@ -546,6 +568,9 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
         wait_initial=args.wait_initial,
         wait_max=args.wait_max,
     )
+    waited_report, waited_integer = _waited_seconds_forms(
+        selection.get("waited_seconds")
+    )
     lines = {
         "stream": str(selection["stream"]),
         "lease_id": str(selection["lease_id"]),
@@ -556,11 +581,14 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
         ),
         "fallback_streams": str(selection["fallback_streams"]),
         "lease_attempt": str(selection["lease_attempt"]),
-        "waited_seconds": str(int(selection.get("waited_seconds") or 0)),
+        "waited_seconds": waited_report,
     }
+    # Workflow читает waited_seconds как целое (арифметика бюджета):
+    # отчёт выше сохраняет дробь, output округляет вверх.
+    outputs = {**lines, "waited_seconds": waited_integer}
     for key, value in lines.items():
         print(f"{key}={value}")
-        _write_output(key, value)
+        _write_output(key, outputs[key])
     return 0
 
 
