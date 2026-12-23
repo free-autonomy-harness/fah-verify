@@ -191,6 +191,13 @@ BLOB_TOTAL_MAX_CHARS = 2_000_000
 BLOB_MODIFIED_MAX_FILES = 4
 BLOB_SECTION_MAX_CHARS = CHUNK_MAX_CHARS
 BLOB_INFO_CONTEXT_LINES = 40
+# BLOB_INFO_LINE_MAX_CHARS: предел длины ОДНОЙ preview-строки в
+# секции-информации oversized-файла. Без него файл с очень длинными
+# строками (minified JS, однострочные JSON) раздувал секцию до сотен KB:
+# diff превышал MAX_DIFF_CHARS, prepare_diff усекал его и ревью
+# детерминированно реджектилось вместо chunks-пути. Клип применяется только
+# к preview-строкам base/head, с маркером «… (+N chars)» вместо остатка.
+BLOB_INFO_LINE_MAX_CHARS = 300
 MAX_FORCED_CHUNKS = _MAX_CHUNKS_CAP
 # Файловая секция unified diff'а начинается строкой ``diff --git ``. Якорь
 # на начало строки обязателен: в hunk-контенте такая строка всегда имеет
@@ -1637,6 +1644,20 @@ def _removed_file_sections(path: str, text: str) -> list[str]:
     return sections
 
 
+def _clip_info_preview_line(line: str) -> str:
+    """Клипнуть preview-строку секции-информации до BLOB_INFO_LINE_MAX_CHARS.
+
+    Длинная строка blob'а не должна раздувать секцию выше MAX_DIFF_CHARS:
+    показываются первые BLOB_INFO_LINE_MAX_CHARS символов, а маркер
+    «… (+N chars)» честно сообщает, сколько символов опущено. Короткие
+    строки возвращаются без изменений (никакого маркера).
+    """
+    limit = BLOB_INFO_LINE_MAX_CHARS
+    if len(line) <= limit:
+        return line
+    return f"{line[:limit]} … (+{len(line) - limit} chars)"
+
+
 def _oversized_file_info_section(
     path: str, base_text: str, head_text: str | None, *, head_error: str = ""
 ) -> str:
@@ -1677,7 +1698,7 @@ def _oversized_file_info_section(
         )
     else:
         preview = base_lines
-    out.extend(" " + line for line in preview)
+    out.extend(" " + _clip_info_preview_line(line) for line in preview)
     if head_lines is not None:
         out.append("head content preview:")
         if len(head_lines) > 2 * BLOB_INFO_CONTEXT_LINES:
@@ -1688,7 +1709,7 @@ def _oversized_file_info_section(
             )
         else:
             head_preview = head_lines
-        out.extend(" " + line for line in head_preview)
+        out.extend(" " + _clip_info_preview_line(line) for line in head_preview)
     return "\n".join(out)
 
 
