@@ -510,6 +510,22 @@ class CapacityWaitTest(unittest.TestCase):
         self.assertEqual(gh.created, [])
 
 
+class WaitedSecondsFormTest(unittest.TestCase):
+    """Дробное ожидание не теряется при выводе (нит ревью verify#56)."""
+
+    def test_report_keeps_fraction_and_output_rounds_up(self) -> None:
+        # int() усекал 0.4 до 0: отчёт обязан сохранить дробь, а целый
+        # GITHUB_OUTPUT для бюджета workflow округляется вверх.
+        self.assertEqual(stream_lease._waited_seconds_forms(0.4), ("0.4", "1"))
+        self.assertEqual(stream_lease._waited_seconds_forms(12.7), ("12.7", "13"))
+        self.assertEqual(stream_lease._waited_seconds_forms(105.0), ("105", "105"))
+        self.assertEqual(stream_lease._waited_seconds_forms(0), ("0", "0"))
+        self.assertEqual(stream_lease._waited_seconds_forms(None), ("0", "0"))
+        self.assertEqual(
+            stream_lease._waited_seconds_forms(float("nan")), ("0", "0")
+        )
+
+
 class LeaseGitHubValidationTest(unittest.TestCase):
     def test_missing_token_fails_closed(self) -> None:
         import os
@@ -762,6 +778,68 @@ class CliAcquireTest(unittest.TestCase):
         self.assertIn("all review streams are busy", stderr.getvalue())
         self.assertIn("2700s TTL", stderr.getvalue())
         self.assertEqual(gh.created, [])
+
+    def test_cli_waited_seconds_fraction_survives_to_report(self) -> None:
+        # acquire копит дробное ожидание: прежний int() усекал 0.4 до 0 и
+        # молча терял факт ожидания. Отчёт печатает точное значение, а
+        # GITHUB_OUTPUT остаётся целым (вверх) для бюджета workflow.
+        import contextlib
+        import io
+        import os
+        import tempfile
+        from unittest import mock
+
+        for pause, report, integer in ((0.4, "0.4", "1"), (12.7, "12.7", "13")):
+            with self.subTest(pause=pause):
+                gh = FakeLeaseGH(
+                    [(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6)]
+                )
+                sleeps: list[float] = []
+
+                def sleep(seconds: float) -> None:
+                    sleeps.append(seconds)
+                    # После первой паузы поток 1 освобождается.
+                    if len(sleeps) == 1:
+                        gh.leases = [row for row in gh.leases if row[0] != 100]
+
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with tempfile.TemporaryDirectory() as tmp:
+                    output_path = os.path.join(tmp, "github_output")
+                    with mock.patch.dict(
+                        os.environ,
+                        {"GH_TOKEN": "token", "GITHUB_OUTPUT": output_path},
+                        clear=False,
+                    ), mock.patch.object(
+                        stream_lease, "LeaseGitHub", lambda token: gh
+                    ), mock.patch.object(
+                        stream_lease.time, "sleep", sleep
+                    ), contextlib.redirect_stdout(
+                        stdout
+                    ), contextlib.redirect_stderr(
+                        stderr
+                    ):
+                        code = stream_lease.main(
+                            [
+                                "acquire",
+                                "--repo",
+                                "o/fah-verify",
+                                "--wait-seconds",
+                                "100",
+                                "--wait-initial",
+                                str(pause),
+                                "--wait-max",
+                                str(pause),
+                            ]
+                        )
+                    with open(output_path, encoding="utf-8") as fh:
+                        output = fh.read()
+                self.assertEqual(code, 0)
+                self.assertEqual(sleeps, [pause])
+                self.assertIn(
+                    f"waited_seconds={report}", stdout.getvalue()
+                )
+                self.assertIn(f"waited_seconds={integer}\n", output)
 
     def test_cli_force_unknown_stream_is_clean_error(self) -> None:
         import contextlib
