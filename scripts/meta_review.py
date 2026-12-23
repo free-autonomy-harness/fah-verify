@@ -115,6 +115,19 @@ DEFAULT_MAX_ATTEMPTS = 2
 PUBLISH_RESERVE_SECONDS = 60
 PUBLISH_RESERVE = PUBLISH_RESERVE_SECONDS
 MIN_REMAINING_SECONDS = 60
+# Preflight доступности кандидатов ПЕРЕД полным циклом попыток (FIX
+# provider-preflight): короткая дешёвая проба каждой пары (модель, ключ),
+# чтобы мёртвый провайдер/модель отсеивались за секунды, а не выжигали весь
+# бюджет ревью основными попытками (deadline между SSE-событиями).
+# Таймаут пробы на порядки меньше LLM_TIMEOUT (600 с) и всегда ограничен
+# остатком бюджета. Env REVIEW_PREFLIGHT_TIMEOUT: 0/не задан отключает
+# пробу (она стоит дополнительных вызовов модели), meta-review workflow
+# включает её этим значением. Проба не ретраится и не даёт вердикта: её
+# ошибка только отсеивает кандидата, а ошибки не превращаются в success
+# (fail-closed).
+PREFLIGHT_TIMEOUT_SECONDS = 10
+# Минимальный запрос пробы: один короткий ответ, не verdict-JSON.
+PREFLIGHT_PROMPT = "Reply with the single word: OK"
 # Один повтор ТОЙ ЖЕ модели при HTTP 5xx/read timeout: jitter-backoff
 # 5–15 с в пределах общего бюджета. Повтор не расширяет цепочку моделей:
 # distinct-моделей по-прежнему не больше max_attempts (default 2), третья
@@ -2643,6 +2656,8 @@ class ReviewLLMConfig:
     budget_seconds: int
     llm_timeout: int
     publish_reserve_seconds: int
+    # Таймаут preflight-пробы на кандидата; 0 — preflight отключён.
+    preflight_timeout: int = 0
     chunk_threshold_chars: int = CHUNK_THRESHOLD_CHARS
     chunk_max_chars: int = CHUNK_MAX_CHARS
     max_chunks: int = MAX_CHUNKS
@@ -2778,6 +2793,7 @@ def review_config_from_env(
     budget_seconds: int | None = None,
     llm_timeout: int | None = None,
     publish_reserve_seconds: int | None = None,
+    preflight_timeout: int | None = None,
     chunk_threshold_chars: int | None = None,
     chunk_max_chars: int | None = None,
     max_chunks: int | None = None,
@@ -2788,7 +2804,9 @@ def review_config_from_env(
     (default 2), ``REVIEW_BUDGET_SECONDS`` (default 1500 — бюджет от начала
     review), ``REVIEW_LLM_TIMEOUT`` (default 600 на попытку),
     ``REVIEW_PUBLISH_RESERVE_SECONDS`` (default 60; алиас
-    ``REVIEW_PUBLISH_RESERVE``), ``REVIEW_CHUNK_THRESHOLD_CHARS`` /
+    ``REVIEW_PUBLISH_RESERVE``), ``REVIEW_PREFLIGHT_TIMEOUT`` (default 0 --
+    preflight выключен; короткая проба кандидатов перед циклом попыток,
+    workflow включает 10), ``REVIEW_CHUNK_THRESHOLD_CHARS`` /
     ``REVIEW_CHUNK_MAX_CHARS`` / ``REVIEW_MAX_CHUNKS`` (порог и лимиты
     чанкинга diff). Любой мусор — ``ReviewError``.
     """
@@ -2831,6 +2849,14 @@ def review_config_from_env(
             default=PUBLISH_RESERVE_SECONDS,
             minimum=0,
             maximum=_MAX_PUBLISH_RESERVE_SECONDS,
+        ),
+        preflight_timeout=_resolve_int(
+            preflight_timeout,
+            source.get("REVIEW_PREFLIGHT_TIMEOUT"),
+            name="REVIEW_PREFLIGHT_TIMEOUT",
+            default=0,
+            minimum=0,
+            maximum=LLM_TIMEOUT,
         ),
         chunk_threshold_chars=_resolve_int(
             chunk_threshold_chars,
@@ -3084,6 +3110,181 @@ def _plan_review_keys(
     return _ReviewKeyPlan(env=env, chain=chain, streams=streams)
 
 
+def _resolve_attempt_key(
+    attempt_stream: int | None,
+    *,
+    streams_by_id: Mapping[int, Any],
+    key_env: Mapping[str, str],
+    review_api_key: str,
+) -> tuple[str, str]:
+    """Env-имя и значение ключа попытки (значение никогда не логируется).
+
+    Поток без известного ключа резолвится каноном ``review_streams``:
+    отсутствующий ключ НЕ подменяется чужим (возвращается пустое значение).
+    Legacy-попытка без потока ходит с ``REVIEW_API_KEY``. Один и тот же
+    резолв используют основной цикл и preflight: ключ кандидата не может
+    разойтись между пробой и попыткой.
+    """
+    if attempt_stream is None or attempt_stream not in streams_by_id:
+        return (
+            review_streams.REVIEW_KEY_ENV,
+            str(review_api_key or "").strip(),
+        )
+    stream_entry = streams_by_id[attempt_stream]
+    try:
+        name = review_streams.resolve_stream_key(stream_entry, key_env)
+    except review_streams.KeyUnavailableError:
+        return review_streams.stream_key_env(stream_entry), ""
+    return name, str(key_env.get(name) or "").strip()
+
+
+@dataclass(frozen=True)
+class _PreflightReport:
+    """Итог preflight-пробы кандидатов: живые в прежнем порядке + audit.
+
+    ``attempts`` — записи в формате model_attempts (``attempt=0``,
+    ``preflight=True``) только по ОТСЕЯННЫМ кандидатам; ``pruned`` —
+    человекочитаемые строки «поток/модель/key_env/класс» без секретов;
+    ``all_dead`` = все кандидаты отсеяны, и ``reason`` даёт unavailable-
+    диагностику (пустой вердикт/тихий reject запрещены).
+    """
+
+    live_entries: tuple[tuple[int | None, str], ...]
+    attempts: tuple[dict[str, Any], ...]
+    pruned: tuple[str, ...]
+    budget_exhausted: bool
+    last_error: str
+
+    @property
+    def all_dead(self) -> bool:
+        return not self.live_entries
+
+    def reason(self, *, total: int, preflight_timeout: int) -> str:
+        detail = "; ".join(self.pruned) or "no candidates"
+        last = f"; last error: {self.last_error}" if self.last_error else ""
+        state = (
+            " (review budget exhausted during preflight)"
+            if self.budget_exhausted
+            else ""
+        )
+        return (
+            "reviewer unavailable: preflight pruned all "
+            f"{total} candidate(s) before the review attempts "
+            f"(preflight timeout {preflight_timeout}s){state}{last}: {detail}"
+        )
+
+
+def _preflight_entries(
+    entries: Sequence[tuple[int | None, str]],
+    *,
+    llm: Any,
+    review_api_key: str,
+    key_env: Mapping[str, str],
+    streams: Sequence[Any],
+    cfg: ReviewLLMConfig,
+    review_started: float,
+    clock_fn: Callable[[], float],
+    accepts_timeout: bool,
+) -> _PreflightReport:
+    """Короткая проба каждого кандидата (модель, ключ) ДО полного цикла.
+
+    Каждая пара (stream, model) один раз вызывается с ``PREFLIGHT_PROMPT`` и
+    таймаутом ``min(cfg.preflight_timeout, остаток - publish_reserve)``:
+    мёртвый провайдер/модель отсеивается за секунды, а не за полный
+    attempt-timeout. Проба НЕ ретраится и НЕ даёт вердикта: любой ответ
+    означает «жив» (содержимое игнорируется), любое исключение — «мёртв»
+    с классом из ``_llm_error_diagnostic``. Бюджет ревью общий: пробы идут
+    на тех же часах от ``review_started``; исчерпанный остаток прекращает
+    пробы (fail-closed, не вызов на честном слове). Порядок живых
+    кандидатов сохраняется.
+    """
+    streams_by_id = {item.stream_id: item for item in streams}
+    live: list[tuple[int | None, str]] = []
+    attempts: list[dict[str, Any]] = []
+    pruned: list[str] = []
+    budget_exhausted = False
+    last_error = ""
+
+    def _prune(attempt_stream: int | None, attempt_model: str, why: str) -> None:
+        pruned.append(f"stream {attempt_stream} model {attempt_model}: {why}")
+
+    for attempt_stream, attempt_model in entries:
+        if budget_exhausted:
+            _prune(attempt_stream, attempt_model, "not probed (budget exhausted)")
+            continue
+        key_name, key_value = _resolve_attempt_key(
+            attempt_stream,
+            streams_by_id=streams_by_id,
+            key_env=key_env,
+            review_api_key=review_api_key,
+        )
+        if not key_value:
+            last_error = f"stream {attempt_stream}: key env {key_name} is not set"
+            _prune(
+                attempt_stream, attempt_model, f"key_env {key_name}: key is not set"
+            )
+            continue
+        remaining = cfg.budget_seconds - (float(clock_fn()) - review_started)
+        if remaining < MIN_REMAINING_SECONDS:
+            budget_exhausted = True
+            _prune(attempt_stream, attempt_model, "not probed (budget exhausted)")
+            continue
+        probe_timeout = min(
+            cfg.preflight_timeout, int(remaining - cfg.publish_reserve_seconds)
+        )
+        if probe_timeout <= 0:
+            budget_exhausted = True
+            _prune(attempt_stream, attempt_model, "not probed (budget exhausted)")
+            continue
+        probe_started = float(clock_fn())
+        try:
+            if accepts_timeout:
+                llm(
+                    key_value,
+                    prompt=PREFLIGHT_PROMPT,
+                    model=attempt_model,
+                    timeout=probe_timeout,
+                )
+            else:
+                llm(key_value, prompt=PREFLIGHT_PROMPT, model=attempt_model)
+        except Exception as exc:  # noqa: BLE001 — проба: ошибка = мёртвый
+            status, kind, _retryable = _llm_error_diagnostic(exc)
+            sanitized = _sanitized_error(exc, status, kind)
+            last_error = sanitized
+            _prune(attempt_stream, attempt_model, f"key_env {key_name}: {sanitized}")
+            attempts.append(
+                {
+                    "model": attempt_model,
+                    "stream": attempt_stream,
+                    "attempt": 0,
+                    "ok": False,
+                    "duration_ms": max(
+                        0,
+                        int(round((float(clock_fn()) - probe_started) * 1000)),
+                    ),
+                    "error": sanitized,
+                    "error_status": status,
+                    "error_kind": kind,
+                    "preflight": True,
+                }
+            )
+            print(
+                f"meta_review: preflight stream {attempt_stream} "
+                f"model {attempt_model} key_env {key_name} "
+                f"unavailable: {sanitized}",
+                file=sys.stderr,
+            )
+            continue
+        live.append((attempt_stream, attempt_model))
+    return _PreflightReport(
+        live_entries=tuple(live),
+        attempts=tuple(attempts),
+        pruned=tuple(pruned),
+        budget_exhausted=budget_exhausted,
+        last_error=last_error,
+    )
+
+
 def _llm_accepts_timeout(llm: Any) -> bool:
     """Принимает ли callable параметр ``timeout`` (или ``**kwargs``).
 
@@ -3179,19 +3380,12 @@ def _run_review_unit(
 
     def _attempt_key(attempt_stream: int | None) -> tuple[str, str]:
         """Env-имя и значение ключа попытки (значение никогда не логируется)."""
-        if attempt_stream is None or attempt_stream not in streams_by_id:
-            return (
-                review_streams.REVIEW_KEY_ENV,
-                str(review_api_key or "").strip(),
-            )
-        stream_entry = streams_by_id[attempt_stream]
-        try:
-            # Тот же канон, что в lease: ключ потока из его key_env,
-            # отсутствующий ключ не подменяется чужим.
-            name = review_streams.resolve_stream_key(stream_entry, env_map)
-        except review_streams.KeyUnavailableError:
-            return review_streams.stream_key_env(stream_entry), ""
-        return name, str(env_map.get(name) or "").strip()
+        return _resolve_attempt_key(
+            attempt_stream,
+            streams_by_id=streams_by_id,
+            key_env=env_map,
+            review_api_key=review_api_key,
+        )
 
     def _live_key_candidates() -> list[str]:
         """Имена живых ключей цепочки, исключая уже отказавшие (401) значения."""
@@ -3553,8 +3747,9 @@ def _format_attempts_summary(result: dict[str, Any]) -> str:
         if not isinstance(entry, dict):
             continue
         model = re.sub(r"\s+", "_", str(entry.get("model") or "unknown"))[:128]
+        raw_attempt = entry.get("attempt")
         try:
-            attempt_no = int(entry.get("attempt") or 1)
+            attempt_no = int(raw_attempt) if raw_attempt is not None else 1
         except (TypeError, ValueError):
             attempt_no = 1
         try:
@@ -3567,6 +3762,9 @@ def _format_attempts_summary(result: dict[str, Any]) -> str:
             f"ok={str(bool(entry.get('ok'))).lower()}",
             f"duration_ms={duration_ms}",
         ]
+        if entry.get("preflight"):
+            # attempt=0 -- короткая проба до основного цикла, не вердикт.
+            parts.append("preflight=true")
         raw_stream = entry.get("stream")
         if isinstance(raw_stream, int) and not isinstance(raw_stream, bool):
             # Audit trail потока: вставляем сразу после model.
@@ -3700,6 +3898,7 @@ def review_pull(
     fallback_models: str | Iterable[str] | None = None,
     max_attempts: int | None = None,
     publish_reserve_seconds: int | None = None,
+    preflight_timeout: int | None = None,
     stream: str | int | None = None,
     fallback_streams: str | None = None,
     clock: Callable[[], float] | None = None,
@@ -3727,6 +3926,14 @@ def review_pull(
     слепого повтора не получают. Повтор не расширяет distinct-цепочку:
     моделей на поток не больше ``max_attempts``, третья модель одного
     потока не появляется.
+
+    Preflight (``preflight_timeout`` / ``REVIEW_PREFLIGHT_TIMEOUT`` > 0):
+    каждая пара (модель, ключ) цепочки один раз пробуется коротким
+    запросом ДО основного цикла; мёртвые (timeout/5xx/недоступный
+    endpoint/нет ключа) отсеиваются с явной строкой лога, живые идут в
+    прежнем порядке. Все мёртвые -- verdict ``unavailable`` с явной
+    диагностикой (не reject и не пустой вердикт); успешная проба сама
+    вердиктом не является, её ошибки не превращаются в success.
 
     Потоки ревью (схема владельца 2026-12-17): при заданном ``stream``
     (arg ``--stream`` / env ``REVIEW_STREAM``) цепочка строится из
@@ -4258,6 +4465,7 @@ def review_pull(
                     budget_seconds=budget_seconds,
                     llm_timeout=llm_timeout,
                     publish_reserve_seconds=publish_reserve_seconds,
+                    preflight_timeout=preflight_timeout,
                 )
                 primary_stream, entries = _resolve_attempt_chain(
                     model=model,
@@ -4321,8 +4529,41 @@ def review_pull(
                 result["budget_seconds"] = cfg.budget_seconds
                 attempts: list[dict[str, Any]] = []
                 accepts_timeout = _llm_accepts_timeout(llm)
+                # Preflight доступности кандидатов ДО полного цикла попыток
+                # (FIX provider-preflight): короткая проба каждой пары
+                # (модель, ключ), мёртвые отсеиваются, чтобы недоступный
+                # провайдер не выжигал бюджет attempt-timeout'ами. Все
+                # кандидаты мёртвые -- прежний unavailable-путь с явной
+                # диагностикой (не тихий reject и не пустой вердикт).
+                preflight_reason = ""
+                if cfg.preflight_timeout > 0:
+                    preflight = _preflight_entries(
+                        entries,
+                        llm=llm,
+                        review_api_key=review_api_key,
+                        key_env=key_plan.env,
+                        streams=key_plan.streams,
+                        cfg=cfg,
+                        review_started=review_started,
+                        clock_fn=clock_fn,
+                        accepts_timeout=accepts_timeout,
+                    )
+                    attempts.extend(preflight.attempts)
+                    if preflight.all_dead:
+                        preflight_reason = preflight.reason(
+                            total=len(entries),
+                            preflight_timeout=cfg.preflight_timeout,
+                        )
+                    else:
+                        # Живые идут в основной цикл в прежнем порядке.
+                        entries = list(preflight.live_entries)
 
-                if chunk_prompts:
+                if preflight_reason:
+                    result["verdict"] = "unavailable"
+                    result["conclusion"] = "failure"
+                    result["unavailable"] = True
+                    result["reasons"] = [preflight_reason]
+                elif chunk_prompts:
                     total = len(chunk_prompts)
                     result["prompt_chars"] = sum(len(text) for text in chunk_prompts)
                     result["chunks"] = total
