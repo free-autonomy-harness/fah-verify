@@ -7101,7 +7101,7 @@ class ModifiedFileSectionsTest(unittest.TestCase):
         self.assertIn(" base line 199", section)
         self.assertNotIn("head content preview", section)
 
-    def test_oversized_base_head_diff_falls_back_to_info_section(self) -> None:
+    def test_oversized_base_head_diff_is_chunked_with_honest_hunks(self) -> None:
         base_text = "\n".join(
             f"old line {i:05d} " + "y" * 100 for i in range(2000)
         )
@@ -7109,13 +7109,56 @@ class ModifiedFileSectionsTest(unittest.TestCase):
         sections, complete = meta_review._modified_file_sections(
             "docs/huge.md", base_text, head_text
         )
+        # Полный diff больше MAX_DIFF_CHARS, но честно режется на батчи:
+        # файл покрыт целиком, info-секции нет.
+        self.assertTrue(complete)
+        self.assertGreater(len(sections), 1)
+        for section in sections:
+            self.assertLessEqual(len(section), meta_review.CHUNK_MAX_CHARS)
+            self.assertTrue(
+                section.startswith(
+                    "diff --git a/docs/huge.md b/docs/huge.md\n"
+                    "--- a/docs/huge.md\n"
+                    "+++ b/docs/huge.md\n@@ "
+                )
+            )
+            self.assertNotIn("file too large for patch", section)
+            hunks = parse_hunk_counts(section)
+            self.assertTrue(hunks)
+            for old_expected, old_seen, new_expected, new_seen in hunks:
+                self.assertEqual(old_expected, old_seen)
+                self.assertEqual(new_expected, new_seen)
+
+    def test_oversized_modified_file_plans_chunks_under_forced_full(self) -> None:
+        # Repro fah-chronicle#128: index.html base 2000x50 / head 2000x60.
+        base_text = "\n".join(f"{i:04d} " + "b" * 45 for i in range(2000))
+        head_text = "\n".join(f"{i:04d} " + "h" * 55 for i in range(2000))
+        sections, complete = meta_review._modified_file_sections(
+            "index.html", base_text, head_text
+        )
+        self.assertTrue(complete)
+        self.assertTrue(
+            all(
+                len(section) <= meta_review.CHUNK_MAX_CHARS
+                for section in sections
+            )
+        )
+        chunks = meta_review.plan_diff_chunks(
+            "\n".join(sections), truncated=True, force_full=True
+        )
+        self.assertIsNotNone(chunks)
+        assert chunks is not None
+        self.assertTrue(all("index.html" in chunk.files for chunk in chunks))
+
+    def test_single_line_over_max_diff_chars_stays_incomplete(self) -> None:
+        line = "z" * (meta_review.MAX_DIFF_CHARS + 1)
+        sections, complete = meta_review._modified_file_sections(
+            "docs/minified.js", line, line.replace("z", "y")
+        )
+        # Строку нельзя резать: прежний info/incomplete путь (fail-closed).
         self.assertFalse(complete)
         self.assertEqual(len(sections), 1)
-        section = sections[0]
-        self.assertIn("file too large for patch", section)
-        self.assertIn("head blob", section)
-        self.assertIn(" old line 00000", section)
-        self.assertIn(" new line 01999", section)
+        self.assertIn("file too large for patch", sections[0])
 
 
 class OversizedInfoLineClipTest(unittest.TestCase):
@@ -7390,6 +7433,37 @@ class SynthesizeMissingPatchSectionsTest(unittest.TestCase):
         self.assertEqual(result.incomplete, ())
         self.assertIn("-old", result.text)
         self.assertIn("+new", result.text)
+
+    def test_modified_oversized_diff_is_chunked_not_incomplete(self) -> None:
+        # Repro fah-chronicle#128: modified index.html без patch,
+        # base 2000x50 / head 2000x60 — полный diff > MAX_DIFF_CHARS,
+        # но честно режется на батчи, а не в info/incomplete.
+        base_text = "\n".join(f"{i:04d} " + "b" * 45 for i in range(2000))
+        head_text = "\n".join(f"{i:04d} " + "h" * 55 for i in range(2000))
+        gh = FakeGH(
+            blob_texts={"index.html": base_text},
+            head_blob_texts={"index.html": head_text},
+        )
+        result = self._call(
+            gh, [{"filename": "index.html", "status": "modified"}]
+        )
+        self.assertEqual(result.covered, ("index.html",))
+        self.assertEqual(result.incomplete, ())
+        sections = [
+            segment for _path, segment in meta_review.split_diff_files(result.text)
+        ]
+        self.assertGreater(len(sections), 1)
+        self.assertTrue(
+            all(
+                len(section) <= meta_review.CHUNK_MAX_CHARS
+                for section in sections
+            )
+        )
+        self.assertIsNotNone(
+            meta_review.plan_diff_chunks(
+                result.text, truncated=True, force_full=True
+            )
+        )
 
     def test_modified_without_head_is_incomplete_not_covered(self) -> None:
         gh = FakeGH(blob_texts={"docs/guide.md": "base line\n" * 10})
