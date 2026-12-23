@@ -6311,6 +6311,92 @@ class ModifiedFileSectionsTest(unittest.TestCase):
         self.assertIn(" new line 01999", section)
 
 
+class OversizedInfoLineClipTest(unittest.TestCase):
+    """Preview-строки info-секции oversized-файла ограничены по длине.
+
+    Регрессия run 50967567236: 40+40 preview-строк без лимита на строку
+    давали секцию ~251K > MAX_DIFF_CHARS; prepare_diff усекал diff, и ревью
+    детерминированно реджектилось вместо chunks-пути.
+    """
+
+    LONG = 50_000
+
+    def _text(self, prefix: str, lines: int = 100) -> str:
+        return "\n".join(prefix * self.LONG for _ in range(lines))
+
+    def test_line_clip_constant(self) -> None:
+        self.assertEqual(meta_review.BLOB_INFO_LINE_MAX_CHARS, 300)
+
+    def test_short_line_is_returned_unchanged(self) -> None:
+        line = "z" * meta_review.BLOB_INFO_LINE_MAX_CHARS
+        self.assertEqual(meta_review._clip_info_preview_line(line), line)
+
+    def test_over_limit_line_keeps_prefix_and_reports_omitted_chars(self) -> None:
+        line = "z" * (meta_review.BLOB_INFO_LINE_MAX_CHARS + 25)
+        self.assertEqual(
+            meta_review._clip_info_preview_line(line),
+            "z" * meta_review.BLOB_INFO_LINE_MAX_CHARS + " … (+25 chars)",
+        )
+
+    def test_long_base_and_head_preview_lines_are_clipped(self) -> None:
+        section = meta_review._oversized_file_info_section(
+            "docs/minified.js", self._text("b"), self._text("h")
+        )
+        # Секция ограничена: 40 base + 40 head строк по ~300 символов на
+        # каждую сторону (с запасом сильно ниже MAX_DIFF_CHARS).
+        self.assertLess(len(section), 60_000)
+        self.assertLess(len(section), meta_review.MAX_DIFF_CHARS)
+        self.assertNotIn("b" * self.LONG, section)
+        self.assertNotIn("h" * self.LONG, section)
+        marker = (
+            f"… (+{self.LONG - meta_review.BLOB_INFO_LINE_MAX_CHARS} chars)"
+        )
+        base_part, head_part = section.split("head content preview:")
+        self.assertIn(marker, base_part)
+        self.assertIn(marker, head_part)
+        # Ни одна строка секции не длиннее клипа + маркера (+1 префикс).
+        max_line = 1 + meta_review.BLOB_INFO_LINE_MAX_CHARS + len(
+            f" … (+{self.LONG} chars)"
+        )
+        self.assertLessEqual(max(len(line) for line in section.splitlines()), max_line)
+
+    def test_short_preview_lines_keep_no_marker(self) -> None:
+        base_text = "\n".join(f"base line {i}" for i in range(100))
+        head_text = "\n".join(f"head line {i}" for i in range(100))
+        section = meta_review._oversized_file_info_section(
+            "docs/guide.md", base_text, head_text
+        )
+        self.assertIn(" base line 0", section)
+        self.assertIn(" head line 99", section)
+        self.assertNotIn("… (+", section)
+
+    def test_long_lines_keep_incomplete_flag_and_diff_not_truncated(self) -> None:
+        sections, complete = meta_review._modified_file_sections(
+            "docs/minified.js", self._text("b"), self._text("h")
+        )
+        self.assertFalse(complete)  # info-секция не покрывает файл
+        joined = "\n".join(sections)
+        prepared, truncated = meta_review.prepare_diff(joined)
+        self.assertFalse(truncated)
+        self.assertEqual(prepared, joined)
+        self.assertNotIn(meta_review.DIFF_TRUNCATED_HEADER, prepared)
+
+    def test_clipped_info_section_plans_chunks_under_forced_full(self) -> None:
+        sections, _complete = meta_review._modified_file_sections(
+            "docs/minified.js", self._text("b"), self._text("h")
+        )
+        diff = "\n".join(sections) + "\n" + make_diff_section("b.py", 100_000)
+        chunks = meta_review.plan_diff_chunks(
+            diff,
+            truncated=True,
+            force_full=True,
+            max_chunks=meta_review.MAX_FORCED_CHUNKS,
+        )
+        self.assertIsNotNone(chunks)
+        assert chunks is not None
+        self.assertIn("docs/minified.js", [f for c in chunks for f in c.files])
+
+
 class GitPathQuotingTest(unittest.TestCase):
     """_quote_git_path: пути в синтезированных секциях однозначно парсятся.
 
