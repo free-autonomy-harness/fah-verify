@@ -392,6 +392,124 @@ class AcquireTest(unittest.TestCase):
             self._acquire(gh)
 
 
+class CapacityWaitTest(unittest.TestCase):
+    """Bounded ожидание свободного потока: backoff, fail-closed, без steal."""
+
+    def _all_busy(self) -> FakeLeaseGH:
+        return FakeLeaseGH(
+            [(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6)]
+        )
+
+    def _acquire(self, gh: FakeLeaseGH, **kwargs: object) -> dict:
+        params = {
+            "payload_stream": None,
+            "run_id": "run-1",
+            "run_attempt": "1",
+            "now": FakeClock(),
+        }
+        params.update(kwargs)
+        return acquire(gh, "o/fah-verify", **params)  # type: ignore[arg-type]
+
+    def test_waits_with_backoff_until_stream_frees(self) -> None:
+        # Все потоки заняты; на третьей паузе поток 1 освобождается.
+        # Fake sleep: никаких реальных минут, время не идёт.
+        gh = self._all_busy()
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) == 3:
+                gh.leases = [row for row in gh.leases if row[0] != 100]
+
+        selection = self._acquire(
+            gh,
+            wait_seconds=600,
+            wait_initial=15,
+            wait_max=120,
+            sleep=sleep,
+        )
+        self.assertEqual(selection["stream"], 1)
+        # Backoff 15 → 30 → 60: не tight-loop и не фиксированная пауза.
+        self.assertEqual(sleeps, [15, 30, 60])
+        self.assertEqual(selection["waited_seconds"], 105)
+
+    def test_exhausted_budget_keeps_original_capacity_error(self) -> None:
+        # Бюджет исчерпан: прежняя capacity-ошибка (fail-closed), никакого
+        # перехвата чужого lease (ни create, ни complete).
+        gh = self._all_busy()
+        sleeps: list[float] = []
+        with self.assertRaises(review_streams.StreamCapacityError) as ctx:
+            self._acquire(
+                gh,
+                wait_seconds=100,
+                wait_initial=15,
+                wait_max=120,
+                sleep=sleeps.append,
+            )
+        self.assertIn("all review streams are busy", str(ctx.exception))
+        # 15+30+55 = 100: суммарно ровно бюджет, затем падение.
+        self.assertEqual(sleeps, [15, 30, 55])
+        self.assertEqual(gh.created, [])
+        self.assertEqual(gh.completed, [])
+        self.assertEqual(len(gh.leases), 6)
+
+    def test_backoff_doubles_and_caps(self) -> None:
+        # Паузы: 15, 30, 60, затем cap 120; ни одной нулевой/отрицательной.
+        gh = self._all_busy()
+        sleeps: list[float] = []
+        with self.assertRaises(review_streams.StreamCapacityError):
+            self._acquire(
+                gh,
+                wait_seconds=1000,
+                wait_initial=15,
+                wait_max=120,
+                sleep=sleeps.append,
+            )
+        self.assertEqual(sleeps[:6], [15, 30, 60, 120, 120, 120])
+        self.assertGreaterEqual(min(sleeps), 1)
+        self.assertEqual(sum(sleeps), 1000)
+
+    def test_free_stream_does_not_wait(self) -> None:
+        gh = FakeLeaseGH([(100, 1)])
+        sleeps: list[float] = []
+        selection = self._acquire(
+            gh, wait_seconds=600, wait_initial=15, wait_max=120,
+            sleep=sleeps.append,
+        )
+        self.assertEqual(selection["stream"], 2)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(selection["waited_seconds"], 0)
+
+    def test_zero_budget_keeps_immediate_failure(self) -> None:
+        # Default (wait_seconds=0) — прежнее поведение: сразу exit 2.
+        gh = self._all_busy()
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        with self.assertRaises(review_streams.StreamCapacityError):
+            self._acquire(gh, sleep=sleep)
+        self.assertEqual(sleeps, [])
+
+    def test_invalid_wait_params_fail_closed(self) -> None:
+        gh = FakeLeaseGH()
+        for bad in (
+            {"wait_seconds": float("nan")},
+            {"wait_seconds": float("inf")},
+            {"wait_seconds": -1},
+            {"wait_seconds": True},
+            {"wait_seconds": "oops"},
+            # Бюджет задан, но паузы нулевые/отрицательные.
+            {"wait_seconds": 10, "wait_initial": 0},
+            {"wait_seconds": 10, "wait_initial": 5, "wait_max": 1},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(review_streams.StreamConfigError):
+                    self._acquire(gh, **bad)
+        self.assertEqual(gh.created, [])
+
+
 class LeaseGitHubValidationTest(unittest.TestCase):
     def test_missing_token_fails_closed(self) -> None:
         import os
@@ -602,6 +720,48 @@ class CliAcquireTest(unittest.TestCase):
         self.assertIn("stream_source=forced", output)
         self.assertIn("key_env=FREELLMAPI_KEY", output)
         self.assertEqual(gh.created_key_envs, ["FREELLMAPI_KEY"])
+
+    def test_cli_wait_options_reach_acquire_and_fail_closed(self) -> None:
+        # CLI --wait-seconds: bounded ожидание реально включается (fake
+        # sleep), по исчерпании — exit 2 с прежней capacity-ошибкой и
+        # подсказкой про TTL, а не перехват чужого lease.
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+
+        gh = FakeLeaseGH(
+            [(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6)]
+        )
+        sleeps: list[float] = []
+        stderr = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"GH_TOKEN": "token"}, clear=False
+        ), mock.patch.object(
+            stream_lease, "LeaseGitHub", lambda token: gh
+        ), mock.patch.object(
+            stream_lease.time, "sleep", sleeps.append
+        ), contextlib.redirect_stderr(stderr):
+            code = stream_lease.main(
+                [
+                    "acquire",
+                    "--repo",
+                    "o/fah-verify",
+                    "--wait-seconds",
+                    "45",
+                    "--wait-initial",
+                    "10",
+                    "--wait-max",
+                    "10",
+                ]
+            )
+        self.assertEqual(code, 2)
+        # 10+10+10+10+5 = 45: бюджет исчерпан, tight-loop нет.
+        self.assertEqual(sleeps, [10, 10, 10, 10, 5])
+        self.assertIn("capacity exhausted", stderr.getvalue())
+        self.assertIn("all review streams are busy", stderr.getvalue())
+        self.assertIn("2700s TTL", stderr.getvalue())
+        self.assertEqual(gh.created, [])
 
     def test_cli_force_unknown_stream_is_clean_error(self) -> None:
         import contextlib

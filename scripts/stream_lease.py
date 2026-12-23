@@ -21,7 +21,12 @@ CLI:
 
 - ``acquire`` — захватить поток, напечатать/записать
   ``stream=``/``lease_id=``/``stream_source=``/``busy_stream_ids=``/``
-  fallback_streams=``; исчерпание/гонка — exit 2 с точной причиной.
+  fallback_streams=``/``waited_seconds=``; исчерпание/гонка — exit 2 с
+  точной причиной. ``--wait-seconds`` (default 0) включает bounded
+  ожидание свободного потока с экспоненциальным backoff
+  (``--wait-initial``/``--wait-max``): все потоки заняты — ждём, пока
+  lease не освободится или бюджет не исчерпается, затем прежний
+  fail-closed exit 2. Чужой lease при ожидании не перехватывается.
   ``--force-stream N`` (ручной workflow_dispatch) делает поток N
   авторитетным: занят/неизвестен/ключ исчерпан — явная ошибка без
   подмены другим потоком; без флага payload остаётся предпочтением;
@@ -35,12 +40,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
@@ -67,6 +73,17 @@ API_TIMEOUT = 30
 # Fail-closed граница пагинации: бесконечный листинг не маскируется
 # частичным списком (потерянная страница = ложный «свободный» поток).
 _LEASE_MAX_PAGES = 100
+
+# Bounded ожидание свободного потока. Default 0 — прежняя семантика:
+# исчерпание потоков сразу fail-closed (канон UVA-12). Workflow передаёт
+# бюджет ~10 минут, чтобы батч не терял прогоны, пока все потоки заняты
+# lease'ами (в т.ч. умерших прогонов: TTL держит поток до
+# LEASE_TTL_SECONDS). Ожидание не перехватывает чужой lease силой: оно
+# только повторяет листинг и выбор, а после исчерпания бюджета
+# пробрасывает прежнюю capacity-ошибку.
+WAIT_BUDGET_SECONDS = 0.0
+WAIT_INITIAL_SECONDS = 15.0
+WAIT_MAX_SECONDS = 120.0
 
 
 class LeaseGitHub:
@@ -241,7 +258,7 @@ def _lease_state(
     )
 
 
-def acquire(
+def _acquire_once(
     gh: LeaseGitHub,
     repo: str,
     *,
@@ -255,7 +272,7 @@ def acquire(
     identity: Mapping[str, str] | None = None,
     force_stream: int | str | None = None,
 ) -> dict[str, Any]:
-    """Захватить свободный поток; возвращает выбор с lease_id.
+    """Одна серия попыток захвата (без ожидания capacity).
 
     Гонка разрешается детерминированно (меньший id lease побеждает);
     исчерпание попыток/потоков — StreamCapacityError (fail-closed).
@@ -375,6 +392,106 @@ def acquire(
     )
 
 
+def _wait_number(name: str, value: Any, *, minimum: float) -> float:
+    """Валидировать длительность ожидания: finite float >= minimum.
+
+    ``nan``/``inf``/``bool``/строка-мусор отклоняются явной
+    StreamConfigError: иначе цикл ожидания мог бы не завершиться.
+    """
+    if isinstance(value, bool):
+        raise StreamConfigError(f"invalid {name} {value!r}: expected a number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise StreamConfigError(
+            f"invalid {name} {value!r}: expected a number"
+        ) from exc
+    if not math.isfinite(number) or number < minimum:
+        raise StreamConfigError(
+            f"invalid {name} {value!r}: expected a finite number >= {minimum:g}"
+        )
+    return number
+
+
+def acquire(
+    gh: LeaseGitHub,
+    repo: str,
+    *,
+    payload_stream: int | str | None,
+    run_id: str,
+    run_attempt: str,
+    now: Any = time.time,
+    attempts: int = LEASE_MAX_ATTEMPTS,
+    streams: Sequence[review_streams.ReviewStream] | None = None,
+    key_limits: Mapping[str, int] | None = None,
+    identity: Mapping[str, str] | None = None,
+    force_stream: int | str | None = None,
+    wait_seconds: float = WAIT_BUDGET_SECONDS,
+    wait_initial: float = WAIT_INITIAL_SECONDS,
+    wait_max: float = WAIT_MAX_SECONDS,
+    sleep: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Захватить поток с bounded ожиданием capacity; вернуть выбор с lease_id.
+
+    ``wait_seconds`` (default 0) — суммарный бюджет ожидания, когда все
+    потоки заняты: после каждой неудачной серии ждём с экспоненциальным
+    backoff (``wait_initial``, ×2, cap ``wait_max``) и повторяем. По
+    исчерпании бюджета пробрасывается ПОСЛЕДНЯЯ StreamCapacityError без
+    изменений (прежний fail-closed exit 2); чужой lease не перехватывается
+    и не завершается. Остальные ошибки (payload/конфиг) не ретраятся.
+
+    ``sleep`` инъектируется тестами (fake clock); default — time.sleep.
+    В результат добавляется ``waited_seconds`` (фактически проспано).
+    """
+    wait_seconds = _wait_number("wait_seconds", wait_seconds, minimum=0.0)
+    wait_initial = _wait_number("wait_initial", wait_initial, minimum=0.0)
+    wait_max = _wait_number("wait_max", wait_max, minimum=0.0)
+    if wait_seconds > 0:
+        if wait_initial <= 0:
+            raise StreamConfigError(
+                "invalid wait_initial: must be > 0 when wait_seconds is set"
+            )
+        if wait_max < wait_initial:
+            raise StreamConfigError(
+                "invalid wait_max: must be >= wait_initial"
+            )
+    sleeper = sleep or time.sleep
+    waited = 0.0
+    delay = wait_initial
+    while True:
+        try:
+            selection = _acquire_once(
+                gh,
+                repo,
+                payload_stream=payload_stream,
+                run_id=run_id,
+                run_attempt=run_attempt,
+                now=now,
+                attempts=attempts,
+                streams=streams,
+                key_limits=key_limits,
+                identity=identity,
+                force_stream=force_stream,
+            )
+        except StreamCapacityError as exc:
+            remaining = wait_seconds - waited
+            if remaining <= 0 or delay <= 0:
+                # Бюджет исчерпан: прежняя capacity-ошибка и fail-closed.
+                raise
+            pause = min(delay, remaining)
+            print(
+                f"stream_lease: {exc}; retry in {pause:.0f}s "
+                f"(waited {waited:.0f}/{wait_seconds:.0f}s)",
+                file=sys.stderr,
+            )
+            sleeper(pause)
+            waited += pause
+            delay = min(delay * 2, wait_max)
+            continue
+        selection["waited_seconds"] = waited
+        return selection
+
+
 def _write_output(name: str, value: str) -> None:
     output_path = os.environ.get("GITHUB_OUTPUT")
     if not output_path:
@@ -425,6 +542,9 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
         # Ручной workflow_dispatch с явным inputs.stream: поток
         # авторитетен. Пусто (dispatch/merger) -- прежнее предпочтение.
         force_stream=args.force_stream or None,
+        wait_seconds=args.wait_seconds,
+        wait_initial=args.wait_initial,
+        wait_max=args.wait_max,
     )
     lines = {
         "stream": str(selection["stream"]),
@@ -436,6 +556,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
         ),
         "fallback_streams": str(selection["fallback_streams"]),
         "lease_attempt": str(selection["lease_attempt"]),
+        "waited_seconds": str(int(selection.get("waited_seconds") or 0)),
     }
     for key, value in lines.items():
         print(f"{key}={value}")
@@ -492,6 +613,27 @@ def main(argv: list[str] | None = None) -> int:
     p_acquire.add_argument("--run-id", default="", help="github.run_id для audit")
     p_acquire.add_argument("--run-attempt", default="", help="github.run_attempt")
     p_acquire.add_argument(
+        "--wait-seconds",
+        type=float,
+        default=WAIT_BUDGET_SECONDS,
+        help=(
+            "суммарный бюджет ожидания свободного потока при capacity "
+            "(default 0: сразу fail-closed)"
+        ),
+    )
+    p_acquire.add_argument(
+        "--wait-initial",
+        type=float,
+        default=WAIT_INITIAL_SECONDS,
+        help="первая пауза backoff в секундах (default 15, далее ×2)",
+    )
+    p_acquire.add_argument(
+        "--wait-max",
+        type=float,
+        default=WAIT_MAX_SECONDS,
+        help="максимальная пауза backoff в секундах (default 120)",
+    )
+    p_acquire.add_argument(
         "--enforce-capacity",
         action="store_true",
         help=(
@@ -517,7 +659,14 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except StreamCapacityError as exc:
         # Явная capacity-ошибка: все потоки заняты (канон UVA-12).
-        print(f"stream_lease: capacity exhausted: {exc}", file=sys.stderr)
+        # Подсказка про TTL: lease умершего прогона держит поток до
+        # LEASE_TTL_SECONDS, пока GitHub не завершит check run.
+        print(
+            f"stream_lease: capacity exhausted: {exc}; "
+            f"a dead run's lease holds its stream up to "
+            f"{LEASE_TTL_SECONDS}s TTL",
+            file=sys.stderr,
+        )
         return 2
     except StreamConfigError as exc:
         print(f"stream_lease: {exc}", file=sys.stderr)

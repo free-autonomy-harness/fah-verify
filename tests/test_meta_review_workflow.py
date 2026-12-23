@@ -244,9 +244,41 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn("python scripts/stream_lease.py acquire", run)
         self.assertIn("--payload-stream", run)
         self.assertIn("--run-id", run)
+        # Bounded retry capacity: бюджет ~10 минут с backoff передаётся
+        # в скрипт, а не крутится tight-loop в shell.
+        self.assertEqual(env["WAIT_SECONDS"], "600")
+        self.assertEqual(env["WAIT_INITIAL_SECONDS"], "15")
+        self.assertEqual(env["WAIT_MAX_SECONDS"], "120")
+        self.assertIn('--wait-seconds "$WAIT_SECONDS"', run)
+        self.assertIn('--wait-initial "$WAIT_INITIAL_SECONDS"', run)
+        self.assertIn('--wait-max "$WAIT_MAX_SECONDS"', run)
         # Никаких shared-потоков и count-аппроксимаций в шаге.
         self.assertNotIn("stream_shared", run)
         self.assertNotIn("active_others", run)
+        # Ожидание не перехватывает чужой lease силой.
+        for forbidden in ("--force-release", "steal", "release-stream"):
+            self.assertNotIn(forbidden, run)
+
+        # Бюджет ревью уменьшается на фактическое ожидание (пол 1320s):
+        # ожидание не растягивает job сверх timeout.
+        budget = _step(doc, "Fit review budget to lease wait")
+        self.assertEqual(
+            budget["env"]["WAITED_SECONDS"],
+            "${{ steps.stream.outputs.waited_seconds }}",
+        )
+        self.assertEqual(budget["env"]["REVIEW_BUDGET_SECONDS"], "1800")
+        self.assertEqual(budget["env"]["REVIEW_MIN_BUDGET_SECONDS"], "1320")
+        names = [step.get("name") for step in _steps(doc)]
+        self.assertLess(
+            names.index("Select review stream"), names.index("Fit review budget to lease wait")
+        )
+        self.assertLess(
+            names.index("Fit review budget to lease wait"), names.index("Review PR")
+        )
+        self.assertEqual(
+            _step(doc, "Review PR")["env"]["REVIEW_BUDGET_SECONDS"],
+            "${{ steps.budget.outputs.review_budget_seconds }}",
+        )
 
         # Освобождение lease после ревью — always(), по lease_id.
         release = _step(doc, "Release review stream lease")
@@ -797,7 +829,19 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         for foreign in ("inkling", "minimax", "glm", "kimi"):
             self.assertNotIn(foreign, env["REVIEW_FALLBACK_MODELS"])
         self.assertEqual(env["REVIEW_MAX_ATTEMPTS"], "2")
-        self.assertEqual(env["REVIEW_BUDGET_SECONDS"], "1800")
+        # База бюджета живёт в шаге поправки на ожидание потока; Review PR
+        # получает уже скорректированное значение (см. отдельный тест
+        # арифметики timeout/lease TTL).
+        self.assertEqual(
+            env["REVIEW_BUDGET_SECONDS"],
+            "${{ steps.budget.outputs.review_budget_seconds }}",
+        )
+        self.assertEqual(
+            _step(doc, "Fit review budget to lease wait")["env"][
+                "REVIEW_BUDGET_SECONDS"
+            ],
+            "1800",
+        )
         self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "600")
         self.assertEqual(env["REVIEW_PUBLISH_RESERVE_SECONDS"], "60")
         # FreeLLMAPI-резерв: outputs роутера с fallback на vars/secrets;
@@ -816,14 +860,20 @@ class MetaReviewWorkflowTest(unittest.TestCase):
 
         Арифметика бюджета (``_run_attempt_chain``): timeout попытки =
         min(llm_timeout, remaining - reserve), reserve = 60s, цепочка
-        останавливается при remaining < 60s. ``LEASE_TTL_SECONDS`` читается
-        из ``scripts/review_streams.py`` (без импорта review-скриптов), чтобы
-        контракт TTL не дрейфовал от кода.
+        останавливается при remaining < 60s. Bounded ожидание потока
+        (wait) вычитается из бюджета ревью с полом min_budget, поэтому
+        конверт pre-review + review не растёт от ожидания.
+        ``LEASE_TTL_SECONDS`` читается из ``scripts/review_streams.py``
+        (без импорта review-скриптов), чтобы контракт TTL не дрейфовал
+        от кода.
         """
         doc = _workflow()
         job_timeout = int(doc["jobs"]["review"]["timeout-minutes"]) * 60
         env = _step(doc, "Review PR")["env"]
-        budget = int(env["REVIEW_BUDGET_SECONDS"])
+        budget_env = _step(doc, "Fit review budget to lease wait")["env"]
+        base_budget = int(budget_env["REVIEW_BUDGET_SECONDS"])
+        min_budget = int(budget_env["REVIEW_MIN_BUDGET_SECONDS"])
+        wait_max = int(_step(doc, "Select review stream")["env"]["WAIT_SECONDS"])
         llm_timeout = int(env["REVIEW_LLM_TIMEOUT"])
         reserve = int(env["REVIEW_PUBLISH_RESERVE_SECONDS"])
         lease_ttl = int(
@@ -837,12 +887,16 @@ class MetaReviewWorkflowTest(unittest.TestCase):
             + int(_step(doc, "Stop FreeLLMAPI router")["timeout-minutes"])
         ) * 60
 
-        # Роутер + бюджет + резерв публикации помещаются в job timeout:
-        # в худшем случае у job остаётся время на вердикт, а не на kill.
-        self.assertLessEqual(router + budget + reserve, job_timeout)
-        self.assertLessEqual(llm_timeout, budget - reserve)
-        # Две полные попытки (primary + fallback) без «огрызка» второй модели.
-        self.assertLessEqual(2 * llm_timeout, budget - reserve)
+        # Пол не ниже одной пары полных попыток + резерва.
+        self.assertLessEqual(min_budget, base_budget)
+        self.assertLessEqual(2 * llm_timeout + reserve, min_budget)
+        # Худший случай ожидания: waited + max(min, base - waited).
+        # При waited=wait_max это wait_max + min_budget; иначе base.
+        worst = max(base_budget, wait_max + min_budget)
+        # Роутер + худший конверт + резерв публикации помещаются в job
+        # timeout: в худшем случае у job остаётся время на вердикт.
+        self.assertLessEqual(router + worst + reserve, job_timeout)
+        self.assertLessEqual(llm_timeout, min_budget - reserve)
         # Post-review шаги (failure check run, summary, release lease) ~300s:
         # даже в худшем случае job не переживает свой lease.
         self.assertLessEqual(job_timeout + 300, lease_ttl)
