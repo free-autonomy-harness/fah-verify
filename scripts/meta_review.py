@@ -1758,6 +1758,18 @@ def _chunk_scope_block(
 _RESPONSE_RULES_HEADING = "## Правила ответа"
 
 
+def _insert_prompt_note(prompt: str, note: str) -> str:
+    """Вставить note перед последней секцией «Правила ответа» (или в конец).
+
+    rfind — чтобы заголовок, пришедший из diff-данных, не перехватывал
+    вставку. Сам diff-текст остаётся байт-в-байт.
+    """
+    position = prompt.rfind(_RESPONSE_RULES_HEADING)
+    if position >= 0:
+        return prompt[:position] + note + "\n\n" + prompt[position:]
+    return prompt.rstrip("\n") + "\n\n" + note + "\n"
+
+
 def _chunk_prompt(
     prompt: str,
     chunk: DiffChunk,
@@ -1770,14 +1782,273 @@ def _chunk_prompt(
     Блок ставится ВНЕ diff-текста (перед последней секцией «Правила ответа»,
     а если её нет — в конец prompt'а): сам сегмент остаётся байт-в-байт, а
     модель явно видит, что фрагмент i/N — штатная фрагментация, а не
-    усечение. rfind — чтобы заголовок, пришедший из diff-данных, не
-    перехватывал вставку.
+    усечение.
     """
     note = "---\n" + _chunk_scope_block(chunk, manifest=manifest, planned=planned)
-    position = prompt.rfind(_RESPONSE_RULES_HEADING)
-    if position >= 0:
-        return prompt[:position] + note + "\n\n" + prompt[position:]
-    return prompt.rstrip("\n") + "\n\n" + note + "\n"
+    return _insert_prompt_note(prompt, note)
+
+
+# --------------------------------------- absence-claim verification (#58)
+# Ревьюер видит только hunk'и patch'а (get_pull_diff): импорт/определение вне
+# показанного контекста выглядит отсутствующим. Живой факт fah-shell#54:
+# reject «тесты используют contextlib.redirect_stdout без импорта contextlib»,
+# хотя ``import contextlib`` есть в файле на exact head (строка 3, вне hunk'а).
+# Утверждение об отсутствии символа проверяется по ПОЛНОМУ содержимому файла
+# на exact head: если символ там есть, тот же фрагмент переспрашивается ОДИН
+# раз с фактическим доказательством. Настоящее отсутствие остаётся reject'ом
+# (fail-closed): без доказательства присутствия вердикт не меняется.
+ABSENCE_EVIDENCE_MAX_CHARS = 2_000
+_SYMBOL_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
+)
+# Явные формулировки «символ отсутствует»: только они дают право на
+# детерминированную проверку. Размытые причины не трогаются (fail-closed).
+_ABSENCE_CLAIM_PATTERNS = (
+    # «без импорта contextlib», «без импорта `contextlib`»
+    re.compile(r"без\s+импорт(?:а|ов)?\s+`?([A-Za-z_][A-Za-z0-9_.]*)", re.I),
+    # «нет импорта x», «импорт x отсутствует», «импорта x не хватает»
+    re.compile(r"нет\s+импорт(?:а|ов)?\s+`?([A-Za-z_][A-Za-z0-9_.]*)", re.I),
+    re.compile(
+        r"импорт(?:а|ов)?\s+`?([A-Za-z_][A-Za-z0-9_.]*)`?\s+"
+        r"(?:нет|отсутствует|не\s+хватает)",
+        re.I,
+    ),
+    # «x не импортирован(а)», «x не определён», «x не объявлен»
+    re.compile(r"`?([A-Za-z_][A-Za-z0-9_.]*)`?\s+не\s+импортир", re.I),
+    re.compile(r"`?([A-Za-z_][A-Za-z0-9_.]*)`?\s+не\s+определ[её]н", re.I),
+    re.compile(r"не\s+определ[её]н[аоы]?\s+`?([A-Za-z_][A-Za-z0-9_.]*)", re.I),
+    re.compile(r"`?([A-Za-z_][A-Za-z0-9_.]*)`?\s+не\s+объявлен", re.I),
+    # English phrasings
+    re.compile(r"missing\s+import\s+(?:of\s+)?`?([A-Za-z_][A-Za-z0-9_.]*)", re.I),
+    re.compile(r"without\s+importing\s+`?([A-Za-z_][A-Za-z0-9_.]*)", re.I),
+    re.compile(r"`?([A-Za-z_][A-Za-z0-9_.]*)`?\s+is\s+not\s+imported", re.I),
+    re.compile(r"undefined\s+`?([A-Za-z_][A-Za-z0-9_.]*)", re.I),
+)
+
+
+def _absence_claim_symbols(reason: str) -> list[str]:
+    """Символы, про отсутствие которых явно утверждает reason.
+
+    Возвращает уникальные имена в порядке появления; пустой список -- причина
+    вне этого класса (её не проверяем и не трогаем).
+    """
+    text = str(reason or "")
+    found: list[str] = []
+    for pattern in _ABSENCE_CLAIM_PATTERNS:
+        for match in pattern.finditer(text):
+            symbol = match.group(1).strip("`'\".,:;()[]")
+            if _SYMBOL_RE.fullmatch(symbol) and symbol not in found:
+                found.append(symbol)
+    return found
+
+
+def _module_bindings(
+    text: str,
+) -> tuple[dict[str, int], dict[str, tuple[str, int]]]:
+    """Имена верхнего уровня файла: (bindings, from_imports).
+
+    ``bindings``: имя -> строка (``import a.b`` даёт ``a``, ``import a as c`` --
+    ``c``, ``def f``/``class F``/``x = ...`` -- свои имена). ``from_imports``:
+    имя -> (модуль, строка) для ``from m import name [as alias]``.
+
+    Учитываются только строки с нулевым отступом: импорт внутри функции не
+    доказывает доступность имени в модуле (fail-closed).
+    """
+    bindings: dict[str, int] = {}
+    from_imports: dict[str, tuple[str, int]] = {}
+    for number, line in enumerate(str(text or "").splitlines(), start=1):
+        if not line or line[0].isspace():
+            continue
+        code = line.split("#", 1)[0].strip()
+        if not code:
+            continue
+        if code.startswith("import "):
+            for item in code[len("import "):].split(","):
+                parts = item.split()
+                if not parts:
+                    continue
+                if len(parts) >= 3 and parts[1] == "as":
+                    bindings.setdefault(parts[2], number)
+                else:
+                    bindings.setdefault(parts[0].split(".")[0], number)
+            continue
+        from_match = re.match(r"from\s+(\S+)\s+import\s+(.+)", code)
+        if from_match:
+            module = from_match.group(1)
+            names = from_match.group(2).strip("() ")
+            for item in names.split(","):
+                parts = item.split()
+                if not parts:
+                    continue
+                name = (
+                    parts[2]
+                    if len(parts) >= 3 and parts[1] == "as"
+                    else parts[0]
+                )
+                if name and name != "*":
+                    from_imports.setdefault(name, (module, number))
+            continue
+        definition = (
+            re.match(r"(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)", code)
+            or re.match(r"class\s+([A-Za-z_][A-Za-z0-9_]*)", code)
+            or re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]*)?=", code)
+        )
+        if definition:
+            bindings.setdefault(definition.group(1), number)
+    return bindings, from_imports
+
+
+def _line_at(text: str, number: int) -> str:
+    lines = str(text or "").splitlines()
+    if 1 <= number <= len(lines):
+        return lines[number - 1]
+    return ""
+
+
+def _module_symbol_evidence(text: str, symbol: str) -> tuple[int, str] | None:
+    """Строка module-level импорта/определения символа в полном файле.
+
+    Для ``root.tail`` достаточно ``import root``/``root = ...`` либо
+    ``from root import tail`` (модуль может быть и пакетом ``a.root``).
+    None -- символ не доказан этим файлом.
+    """
+    bindings, from_imports = _module_bindings(text)
+    parts = str(symbol or "").split(".")
+    root = parts[0]
+    if root in bindings:
+        number = bindings[root]
+        return number, _line_at(text, number)
+    if len(parts) > 1:
+        tail = parts[-1]
+        imported = from_imports.get(tail)
+        if imported is not None:
+            module, number = imported
+            if module == root or module.endswith("." + root):
+                return number, _line_at(text, number)
+    return None
+
+
+def _symbol_used(text: str, symbol: str) -> bool:
+    """Упоминается ли корень символа в тексте файла (использование/импорт)."""
+    root = str(symbol or "").split(".")[0]
+    if not root:
+        return False
+    return re.search(rf"(?<![\w.]){re.escape(root)}\b", str(text or "")) is not None
+
+
+def _absence_refutation_note(
+    reasons: Iterable[str],
+    *,
+    files: Iterable[str],
+    diff_text: str,
+    gh: Any,
+    repo: str,
+    ref: str,
+    cache: dict[str, str | None],
+) -> str:
+    """Доказательство присутствия символов или "" (вердикт не трогаем).
+
+    Проверяются ТОЛЬКО reject'ы, у которых КАЖДАЯ причина -- явное утверждение
+    об отсутствии символа: одна содержательная причина отменяет весь разбор.
+    Кандидаты -- файлы фрагмента, в diff-секции которых упомянут корень
+    символа; содержимое тянется из exact head (кеш на весь review). Если хоть
+    один файл использует символ, но не импортирует/не определяет его, --
+    доказательства нет и reject остаётся.
+    """
+    reason_texts = [str(item).strip() for item in reasons if str(item).strip()]
+    if not reason_texts:
+        return ""
+    claimed: list[str] = []
+    for reason in reason_texts:
+        symbols = _absence_claim_symbols(reason)
+        if not symbols:
+            return ""
+        claimed.extend(item for item in symbols if item not in claimed)
+    if not claimed:
+        return ""
+    segments = {path: segment for path, segment in split_diff_files(diff_text)}
+    names = [str(name) for name in files]
+    evidence: list[str] = []
+    for symbol in claimed:
+        root = symbol.split(".")[0]
+        candidates = [
+            name
+            for name in names
+            if re.search(
+                rf"(?<![\w.]){re.escape(root)}\b", segments.get(name, "")
+            )
+        ]
+        if not candidates:
+            return ""
+        found_for_symbol: list[str] = []
+        for name in candidates:
+            if name not in cache:
+                try:
+                    cache[name] = str(gh.get_file_text(repo, name, ref))
+                except Exception:  # noqa: BLE001 -- нет контекста: fail-closed
+                    cache[name] = None
+            text = cache[name]
+            if text is None:
+                return ""
+            located = _module_symbol_evidence(text, symbol)
+            if located is None:
+                if _symbol_used(text, symbol):
+                    # Символ реально используется, но не найден в полном
+                    # файле: утверждение может быть верным -- не опровергаем.
+                    return ""
+                continue
+            number, source = located
+            found_for_symbol.append(f"{name}:{number}: {source.strip()}")
+        if not found_for_symbol:
+            return ""
+        evidence.extend(found_for_symbol)
+    lines = "\n".join(f"- {item}" for item in evidence)
+    if len(lines) > ABSENCE_EVIDENCE_MAX_CHARS:
+        lines = lines[:ABSENCE_EVIDENCE_MAX_CHARS] + "\n- … (сокращено)"
+    return (
+        "---\n"
+        "ПРОВЕРКА ОТСУТСТВИЯ СИМВОЛОВ (полное содержимое файлов на exact head "
+        f"{ref}):\n"
+        f"{lines}\n"
+        "Это факты из ПОЛНОГО файла, а не из hunk-контекста: показанный diff "
+        "неполон, и импорт/определение мог быть вне его hunk'ов. Утверждение "
+        "об отсутствии опровергнуто. Пересмотри вердикт: если других причин "
+        "reject нет -- approve; если есть настоящая проблема -- reject с ней."
+    )
+
+
+def _review_with_absence_retry(
+    prompt: str,
+    *,
+    run: Callable[[str], dict[str, Any]],
+    files: Iterable[str],
+    diff_text: str,
+    gh: Any,
+    repo: str,
+    ref: str,
+    cache: dict[str, str | None],
+) -> dict[str, Any]:
+    """Один review-вызов; reject с опровергнутыми причинами переспрашивается.
+
+    Повтор ровно один: второй вердикт финален (approve/reject/unavailable --
+    как ответила модель). Без доказательства присутствия символа второй вызов
+    не делается и reject остаётся.
+    """
+    unit = run(prompt)
+    if str(unit.get("verdict") or "") != "reject":
+        return unit
+    note = _absence_refutation_note(
+        unit.get("reasons") or (),
+        files=files,
+        diff_text=diff_text,
+        gh=gh,
+        repo=repo,
+        ref=ref,
+        cache=cache,
+    )
+    if not note:
+        return unit
+    return run(_insert_prompt_note(prompt, note))
 
 
 def _chunk_table(outcomes: Iterable[ChunkOutcome]) -> str:
@@ -4863,6 +5134,29 @@ def review_pull(
                 result["budget_seconds"] = cfg.budget_seconds
                 attempts: list[dict[str, Any]] = []
                 accepts_timeout = _llm_accepts_timeout(llm)
+                # #58: полный текст файла на exact head тянется только при
+                # reject'е с явным утверждением об отсутствии символа; кеш
+                # общий на весь review (один файл -- один API-вызов).
+                file_text_cache: dict[str, str | None] = {}
+
+                def run_unit(text: str) -> dict[str, Any]:
+                    return _run_review_unit(
+                        text,
+                        llm=llm,
+                        review_api_key=review_api_key,
+                        entries=entries,
+                        key_env=key_plan.env,
+                        streams=key_plan.streams,
+                        key_chain=key_plan.chain,
+                        cfg=cfg,
+                        review_started=review_started,
+                        clock_fn=clock_fn,
+                        sleep_fn=sleep_fn,
+                        retry_backoff=_retry_backoff,
+                        accepts_timeout=accepts_timeout,
+                        attempts=attempts,
+                    )
+
                 # Preflight доступности кандидатов ДО полного цикла попыток
                 # (FIX provider-preflight): короткая проба каждой пары
                 # (модель, ключ), мёртвые отсеиваются, чтобы недоступный
@@ -4908,21 +5202,19 @@ def review_pull(
                         # Каждый chunk-call берёт timeout
                         # min(llm_timeout, remaining - publish_reserve) на
                         # общих часах review: бюджет не дублируется на чанк.
-                        unit = _run_review_unit(
+                        # #58: reject с опровергнутым полным файлом
+                        # утверждением об отсутствии символа переспрашивается
+                        # один раз с доказательством.
+                        chunk = (planned_chunks or [])[index - 1]
+                        unit = _review_with_absence_retry(
                             chunk_prompt,
-                            llm=llm,
-                            review_api_key=review_api_key,
-                            entries=entries,
-                            key_env=key_plan.env,
-                            streams=key_plan.streams,
-                            key_chain=key_plan.chain,
-                            cfg=cfg,
-                            review_started=review_started,
-                            clock_fn=clock_fn,
-                            sleep_fn=sleep_fn,
-                            retry_backoff=_retry_backoff,
-                            accepts_timeout=accepts_timeout,
-                            attempts=attempts,
+                            run=run_unit,
+                            files=chunk.files,
+                            diff_text=chunk.text,
+                            gh=gh,
+                            repo=repo,
+                            ref=publication_sha,
+                            cache=file_text_cache,
                         )
                         if unit["model"]:
                             last_model = str(unit["model"])
@@ -5026,21 +5318,17 @@ def review_pull(
                                 f"diff chunking: all {total} chunks approve",
                             ]
                 else:
-                    unit = _run_review_unit(
+                    # #58: тот же один retry для single-call пути; кандидаты --
+                    # файлы показанного (prepared) diff'а.
+                    unit = _review_with_absence_retry(
                         prompt,
-                        llm=llm,
-                        review_api_key=review_api_key,
-                        entries=entries,
-                        key_env=key_plan.env,
-                        streams=key_plan.streams,
-                        key_chain=key_plan.chain,
-                        cfg=cfg,
-                        review_started=review_started,
-                        clock_fn=clock_fn,
-                        sleep_fn=sleep_fn,
-                        retry_backoff=_retry_backoff,
-                        accepts_timeout=accepts_timeout,
-                        attempts=attempts,
+                        run=run_unit,
+                        files=file_names,
+                        diff_text=prepared_diff,
+                        gh=gh,
+                        repo=repo,
+                        ref=publication_sha,
+                        cache=file_text_cache,
                     )
                     if unit["verdict"] == "unavailable":
                         # Ни одна модель не дала вердикта — fail-closed.

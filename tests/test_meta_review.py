@@ -8532,5 +8532,175 @@ class ArtifactDiagnosticsTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "approve")
 
 
+class FileTextFakeGH(FakeGH):
+    """FakeGH с полным текстом файла на head (fah-verify#58)."""
+
+    def __init__(
+        self,
+        file_texts: dict[str, str] | None = None,
+        file_text_error: Exception | None = None,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.file_texts = dict(file_texts or {})
+        self.file_text_error = file_text_error
+        self.file_text_calls: list[tuple[str, str, str]] = []
+
+    def get_file_text(self, repo: str, path: str, ref: str) -> str:
+        self.file_text_calls.append((repo, path, ref))
+        if self.file_text_error is not None:
+            raise self.file_text_error
+        if path in self.file_texts:
+            return self.file_texts[path]
+        return super().get_file_text(repo, path, ref)
+
+
+def symbol_diff_section(path: str, symbol: str = "contextlib") -> str:
+    """Секция с hunk'ом, где символ используется, но импорт не показан."""
+    return (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        "@@ -1610,1 +1610,2 @@\n"
+        " old line\n"
+        f"+    {symbol}.redirect_stdout(io.StringIO())\n"
+    )
+
+
+class AbsenceClaimRetryFlowTest(unittest.TestCase):
+    """fah-shell#54: «нет импорта» по hunk-контексту не режет валидный PR.
+
+    Импорт вне показанного hunk'а проверяется по полному файлу на exact head:
+    если символ там есть, фрагмент переспрашивается один раз с доказательством.
+    Настоящее отсутствие остаётся reject'ом (никакого ослабления гейта).
+    """
+
+    PATH = "tests/test_publish_lessons.py"
+    REASON = "тесты используют contextlib.redirect_stdout без импорта contextlib"
+
+    def _gh(self, **kwargs: object) -> FileTextFakeGH:
+        kwargs.setdefault("pr", make_manual_pr())
+        kwargs.setdefault("files", [self.PATH])
+        kwargs.setdefault("diff", symbol_diff_section(self.PATH))
+        return FileTextFakeGH(**kwargs)  # type: ignore[arg-type]
+
+    def _review(self, gh: FakeGH, llm):
+        return meta_review.review_pull(
+            gh,
+            repo=MANUAL_REPO,
+            pr_number=7,
+            head_sha_hint=HEAD_SHA,
+            review_api_key="secret",
+            llm=llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+        )
+
+    def _llm(self, prompts: list[str], *, approve_on_evidence: bool):
+        def fake_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            if approve_on_evidence and "ПРОВЕРКА ОТСУТСТВИЯ СИМВОЛОВ" in prompt:
+                return json.dumps(
+                    {"verdict": "approve", "reasons": ["импорт есть в полном файле"]}
+                )
+            return json.dumps({"verdict": "reject", "reasons": [self.REASON]})
+
+        return fake_llm
+
+    def test_import_outside_hunk_is_refuted_and_reasked(self) -> None:
+        gh = self._gh(
+            file_texts={self.PATH: "import io\nimport contextlib\n\n\ndef test_x():\n    pass\n"}
+        )
+        prompts: list[str] = []
+        result = self._review(gh, self._llm(prompts, approve_on_evidence=True))
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("ПРОВЕРКА ОТСУТСТВИЯ СИМВОЛОВ", prompts[0])
+        self.assertIn("ПРОВЕРКА ОТСУТСТВИЯ СИМВОЛОВ", prompts[1])
+        self.assertIn(f"{self.PATH}:2: import contextlib", prompts[1])
+        # Полный файл читается на exact head проверяемого PR.
+        self.assertEqual(
+            gh.file_text_calls, [(MANUAL_REPO, self.PATH, HEAD_SHA)]
+        )
+
+    def test_truly_missing_import_stays_reject(self) -> None:
+        gh = self._gh(file_texts={self.PATH: "import io\n\n\ndef test_x():\n    pass\n"})
+        prompts: list[str] = []
+        result = self._review(gh, self._llm(prompts, approve_on_evidence=True))
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(result["conclusion"], "failure")
+        # Утверждение не опровергнуто -- второго вызова нет, reject остаётся.
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(len(gh.file_text_calls), 1)
+
+    def test_substantive_reason_is_not_retried(self) -> None:
+        gh = self._gh(file_texts={self.PATH: "import contextlib\n"})
+        prompts: list[str] = []
+
+        def fake_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            return json.dumps(
+                {"verdict": "reject", "reasons": ["правило размытое"]}
+            )
+
+        result = self._review(gh, fake_llm)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(gh.file_text_calls, [])
+
+    def test_file_fetch_error_keeps_reject(self) -> None:
+        gh = self._gh(file_text_error=meta_review.ReviewError("API down"))
+        prompts: list[str] = []
+        result = self._review(gh, self._llm(prompts, approve_on_evidence=True))
+        self.assertEqual(result["verdict"], "reject")
+        self.assertEqual(len(prompts), 1)
+
+    def test_chunked_reject_is_retried_with_full_file(self) -> None:
+        other = "src/other.py"
+        diff = (
+            make_diff_section(other, 1200)
+            + symbol_diff_section(self.PATH)
+            + "+" * 1200
+            + "\n"
+        )
+        gh = self._gh(
+            files=[other, self.PATH],
+            diff=diff,
+            file_texts={self.PATH: "import contextlib\n"},
+        )
+        prompts: list[str] = []
+
+        def fake_llm(api_key: str, *, prompt: str, model: str = "", **kwargs) -> str:
+            prompts.append(prompt)
+            if (
+                "contextlib" in prompt
+                and "ПРОВЕРКА ОТСУТСТВИЯ СИМВОЛОВ" not in prompt
+            ):
+                return json.dumps(
+                    {"verdict": "reject", "reasons": [self.REASON]}
+                )
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "REVIEW_CHUNK_THRESHOLD_CHARS": "1000",
+                "REVIEW_CHUNK_MAX_CHARS": "1500",
+                "REVIEW_MAX_CHUNKS": "4",
+            },
+        ):
+            result = self._review(gh, fake_llm)
+        self.assertEqual(result.get("chunks"), 2)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertTrue(
+            any("ПРОВЕРКА ОТСУТСТВИЯ СИМВОЛОВ" in prompt for prompt in prompts)
+        )
+        self.assertEqual(
+            gh.file_text_calls, [(MANUAL_REPO, self.PATH, HEAD_SHA)]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
