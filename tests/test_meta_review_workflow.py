@@ -332,6 +332,93 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         else:
             self.assertIn("PyYAML>=6.0,<7", run)
 
+    def test_reuse_step_contract(self) -> None:
+        """T133 PR-V1: reuse-check идёт до потока/ключа, с App-токеном."""
+        doc = _workflow()
+        names = [step.get("name") for step in _steps(doc)]
+        reuse = _step(doc, "Reuse completed meta-review")
+        self.assertEqual(reuse["id"], "reuse")
+        # Ручной dispatch -- тест-путь: reuse его не пропускает.
+        self.assertIn(
+            "github.event_name != 'workflow_dispatch'", str(reuse.get("if"))
+        )
+        # App-токен уже выпущен и сверен; поток/ключ ещё не тронуты.
+        self.assertLess(
+            names.index("Verify reviewer App token identity"),
+            names.index("Reuse completed meta-review"),
+        )
+        self.assertLess(
+            names.index("Reuse completed meta-review"),
+            names.index("Select review stream"),
+        )
+        self.assertLess(
+            names.index("Reuse completed meta-review"),
+            names.index("Select reviewer key (declarative chain)"),
+        )
+        env = reuse["env"]
+        # Чтение check runs PR-репозитория -- только App-токеном ревьюера.
+        self.assertEqual(env["GH_TOKEN"], "${{ steps.work.outputs.token }}")
+        self.assertEqual(env["REPO"], "${{ steps.pr.outputs.repo }}")
+        self.assertEqual(env["PR"], "${{ steps.pr.outputs.pr }}")
+        self.assertEqual(env["VERIFY_REPO"], "${{ github.repository }}")
+        self.assertEqual(
+            env["REVIEWER_APP_ID"], "${{ vars.EXPECTED_REVIEWER_APP_ID }}"
+        )
+        # В env только выражения/имена, никаких секретов-значений.
+        self.assertNotIn("secrets.", json.dumps(reuse))
+        run = reuse["run"]
+        self.assertIn("python scripts/meta_review.py", run)
+        for flag in (
+            "--skip-existing",
+            "--check-only",
+            "--verify-repo",
+            "--reviewer-app-id",
+        ):
+            self.assertIn(flag, run)
+        # Exact SHA из payload передаётся, только если он есть.
+        self.assertIn('args+=(--head-sha "$HEAD_SHA")', run)
+
+    def test_reuse_skip_gates_stream_key_and_fallback(self) -> None:
+        """При skip=true поток/ключ/ревью не запускаются, fallback молчит."""
+        doc = _workflow()
+        for name in (
+            "Install review dependencies",
+            "Select reviewer key (declarative chain)",
+            "Select review stream",
+            "Fit review budget to lease wait",
+            "Review PR",
+        ):
+            self.assertIn(
+                "steps.reuse.outputs.skip != 'true'",
+                str(_step(doc, name).get("if")),
+                name,
+            )
+        fallback = str(_step(doc, "Fallback failure check run").get("if"))
+        self.assertIn("always()", fallback)
+        self.assertIn("steps.reuse.outputs.skip != 'true'", fallback)
+
+    def test_reuse_skip_is_success_noop(self) -> None:
+        """Сценарий skip=true: ни ревью, ни failure check run не исполняются."""
+        doc = _workflow()
+        executed = [
+            step.get("name")
+            for step in _steps(doc)
+            if "steps.reuse.outputs.skip != 'true'"
+            not in str(step.get("if") or "")
+        ]
+        self.assertNotIn("Review PR", executed)
+        self.assertNotIn("Fallback failure check run", executed)
+        self.assertNotIn("Select review stream", executed)
+        # Always-шаги остаются и не публикуют failure: lease/verdict пусты,
+        # release гейтится lease_id, task-шаги -- reject.
+        self.assertIn("Job summary", executed)
+        release = _step(doc, "Release review stream lease")
+        self.assertIn("steps.stream.outputs.lease_id != ''", str(release["if"]))
+        summary = _step(doc, "Job summary")
+        self.assertEqual(
+            summary["env"]["REUSE_SKIP"], "${{ steps.reuse.outputs.skip }}"
+        )
+
     def test_release_stream_lease_runs_after_review(self) -> None:
         """Release lease — в КОНЦЕ job, после ревью и upload.
 

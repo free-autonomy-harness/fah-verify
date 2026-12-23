@@ -42,6 +42,21 @@ Fail-closed по всем фронтам:
 check run ``meta-review`` на том же head SHA был ``success`` и создан строго
 App'ом ревьюера (merger аутентифицирует вердикт по App id), поэтому
 ``meta-review`` на новом head после rebase нужно ставить заново.
+
+Идемпотентность (T133 PR-V1, ``--skip-existing``): перед новым ревью
+проверяются check runs на exact head SHA. Переиспользуется только САМЫЙ
+СВЕЖИЙ (по id) completed ``success`` run от reviewer App, чей
+``details_url`` ведёт на workflow run репозитория ревьюера, а
+опубликованный в summary ``Base: <sha>`` (metadata-блок ДО
+``diff_truncated:``) равен текущему base SHA PR. Это ровно reuse-контракт
+merger'а (PR-M2): skip -- подмножество его решения, поэтому merger,
+который сам не стал бы переиспользовать вердикт, никогда не получит
+проглоченный dispatch. Completed failure/reject/unavailable НЕ
+переиспользуются: retry-matrix merger'а (``unavailable`` -- один повтор,
+``reject`` -- новый head) иначе потеряла бы повтор. Сбой чтения
+check-runs -- fail-closed: ограниченные повторы с backoff только для
+403/429/5xx/сети, затем явная ошибка; это НЕ «прогона нет» (тихое ревью)
+и НЕ skip без проверки.
 """
 from __future__ import annotations
 
@@ -136,6 +151,21 @@ RETRY_BACKOFF_MIN_SECONDS = 5.0
 RETRY_BACKOFF_MAX_SECONDS = 15.0
 MAX_RETRY_PER_MODEL = 1
 CHECK_RUN_NAME = "meta-review"
+# T133 PR-V1 (идемпотентность meta-review): чтение check runs exact SHA всеми
+# страницами (``filter=all``) и bounded повторы только для временных сбоев.
+# 403/429 -- backoff, не tight-retry (STOP-10 спеки T133); после исчерпания
+# попыток -- явная ошибка (fail-closed), не «прогона нет» и не skip.
+CHECK_RUN_LIST_PER_PAGE = 100
+CHECK_RUN_LIST_MAX_PAGES = 10
+CHECK_RUN_LIST_ATTEMPTS = 3
+CHECK_RUN_LIST_BACKOFF_SECONDS = (2.0, 4.0)
+CHECK_RUN_LIST_RETRYABLE_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
+# Metadata-блок summary check run'а (контракт _publish): ровно одна строка
+# ``Base: <sha>`` ДО ``diff_truncated:``. Причины вердикта публикуются ПОСЛЕ
+# маркера и недоверенны -- Base оттуда не читается (prompt-injection не может
+# подделать привязку reuse к другому base).
+_BASE_LINE_RE = re.compile(r"^Base: ([0-9a-f]{40})$", re.MULTILINE)
+_METADATA_END_MARKER = "diff_truncated:"
 PR_LABEL = "harness:meta-edit"
 MODE_AUTO = "auto"
 MODE_MANUAL_CHANNEL = "manual-channel"
@@ -425,6 +455,31 @@ class GitHub:
             raise ReviewError(f"unexpected issue payload for {repo}#{number}")
         return data
 
+    def get_check_runs(
+        self,
+        repo: str,
+        head_sha: str,
+        *,
+        page: int = 1,
+        per_page: int = CHECK_RUN_LIST_PER_PAGE,
+    ) -> Any:
+        """Check runs коммита с точным именем ``meta-review``, все статусы.
+
+        ``filter=all`` обязателен: дефолт check-runs API (``filter=latest``)
+        вернул бы только последний run на имя и спрятал более старый
+        completed success за новым queued/in_progress. Пагинация -- на
+        вызывающем (``list_meta_review_check_runs``).
+        """
+        query = urllib.parse.urlencode(
+            {
+                "check_name": CHECK_RUN_NAME,
+                "filter": "all",
+                "per_page": int(per_page),
+                "page": int(page),
+            }
+        )
+        return self.get(f"/repos/{repo}/commits/{head_sha}/check-runs?{query}")
+
     def get_pull_diff(self, repo: str, number: int) -> str:
         return self.request(
             "GET",
@@ -562,6 +617,276 @@ class GitHub:
         а единственным merge-гейтом остаётся check run ``meta-review``.
         """
         self.post(f"/repos/{repo}/issues/{number}/comments", {"body": body})
+
+
+# ------------------------------------- reuse / idempotency (T133 PR-V1)
+@dataclass(frozen=True)
+class ReuseDecision:
+    """Решение о переиспользовании already completed meta-review на exact SHA.
+
+    ``reason`` -- наблюдаемый код решения (``reused``/``no-reviewer-run``/
+    ``latest-not-completed:<status>``/``latest-not-success:<conclusion>``/
+    ``base-missing``/``base-mismatch``/``details-url-invalid``/...): пишется в
+    лог и в workflow-output, чтобы решение не было тихим. ``check_run``
+    заполнен только при ``skip``. ``head_sha``/``base_sha`` -- фактические
+    координаты проверенного PR (для отчёта skip).
+    """
+
+    skip: bool
+    reason: str
+    head_sha: str = ""
+    base_sha: str = ""
+    check_run: dict[str, Any] | None = None
+
+
+def _check_run_id(run: Mapping[str, Any]) -> int:
+    raw = run.get("id")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        return 0
+    return raw
+
+
+def _check_run_app_id(run: Mapping[str, Any]) -> int:
+    app = run.get("app")
+    raw = app.get("id") if isinstance(app, Mapping) else None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return raw
+
+
+def published_base_sha(run: Mapping[str, Any]) -> str | None:
+    """Base SHA из metadata-блока summary; ``None`` при любом отклонении.
+
+    Контракт ``_publish``: ровно одна строка ``Base: <40 lowercase hex>``
+    ДО ``diff_truncated:``. Нет маркера/строки, несколько строк, битый SHA --
+    всё это ``None``: reuse запрещён, обычное ревью продолжает работать.
+    """
+    output = run.get("output")
+    summary = (
+        str(output.get("summary") or "") if isinstance(output, Mapping) else ""
+    )
+    marker = summary.find(_METADATA_END_MARKER)
+    if marker < 0:
+        return None
+    matches = _BASE_LINE_RE.findall(summary[:marker])
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def details_url_matches(url: str, verify_repo: str) -> bool:
+    """``details_url`` -- workflow run ровно в репозитории ревьюера.
+
+    Тот же контракт, что у merger'а (PR-M2): https, github.com, путь
+    ``/<verify_repo>/actions/runs/<numeric id>``. Пустой/чужой URL запрещает
+    reuse: иначе skip мог бы опереться на check, который merger не примет.
+    """
+    try:
+        parsed = urllib.parse.urlparse(str(url or ""))
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or parsed.netloc.casefold() != "github.com":
+        return False
+    prefix = f"/{verify_repo}/actions/runs/"
+    if not parsed.path.startswith(prefix):
+        return False
+    run_id = parsed.path[len(prefix) :]
+    return bool(run_id) and run_id.isdigit() and int(run_id) > 0
+
+
+def review_reuse_decision(
+    runs: Iterable[Any],
+    *,
+    head_sha: str,
+    base_sha: str,
+    reviewer_app_id: int,
+    verify_repo: str = "",
+) -> ReuseDecision:
+    """Можно ли переиспользовать существующий meta-review на exact head SHA.
+
+    Skip разрешён только когда САМЫЙ СВЕЖИЙ (max id) check run на exact SHA:
+
+    - имя ровно ``meta-review`` и ``app.id`` = reviewer App (чужой App или
+      lease-check не считаются);
+    - ``status == completed`` (queued/in_progress -- нет);
+    - ``conclusion == success`` (failure/reject/unavailable -- нет: их
+      retry-matrix не должна быть проглочена);
+    - ``details_url`` (если ``verify_repo`` задан) ведёт на run ревьюера;
+    - опубликованный ``Base`` равен текущему base SHA PR.
+
+    Более новый run всегда выигрывает: старый success не прячет за собой
+    поздний reject/unavailable. Порядок без числового id недоказуем --
+    такой список skip не даёт.
+    """
+    if not _EXACT_SHA_RE.fullmatch(str(head_sha or "")):
+        raise ReviewError(f"reuse: invalid head SHA {head_sha!r}")
+    if (
+        isinstance(reviewer_app_id, bool)
+        or not isinstance(reviewer_app_id, int)
+        or reviewer_app_id <= 0
+    ):
+        raise ReviewError(
+            f"reuse: invalid reviewer App id {reviewer_app_id!r}"
+        )
+    if verify_repo:
+        validate_repo_full_name(verify_repo, field="reuse verify repo")
+    if not _EXACT_SHA_RE.fullmatch(str(base_sha or "")):
+        return ReuseDecision(False, "base-sha-missing", head_sha, str(base_sha or ""))
+
+    candidates: list[dict[str, Any]] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        if str(run.get("name") or "") != CHECK_RUN_NAME:
+            continue
+        if str(run.get("head_sha") or "") != head_sha:
+            continue
+        if _check_run_app_id(run) != reviewer_app_id:
+            continue
+        candidates.append(run)
+    if not candidates:
+        return ReuseDecision(False, "no-reviewer-run", head_sha, base_sha)
+    if any(_check_run_id(run) == 0 for run in candidates):
+        # Более новый run без id мог бы спрятаться за старым success.
+        return ReuseDecision(False, "ambiguous-run-id", head_sha, base_sha)
+    latest = max(candidates, key=_check_run_id)
+    status = str(latest.get("status") or "")
+    if status != "completed":
+        return ReuseDecision(
+            False, f"latest-not-completed:{status or 'unknown'}", head_sha, base_sha
+        )
+    conclusion = str(latest.get("conclusion") or "")
+    if conclusion != "success":
+        return ReuseDecision(
+            False, f"latest-not-success:{conclusion or 'none'}", head_sha, base_sha
+        )
+    if verify_repo and not details_url_matches(
+        str(latest.get("details_url") or ""), verify_repo
+    ):
+        return ReuseDecision(False, "details-url-invalid", head_sha, base_sha)
+    published = published_base_sha(latest)
+    if published is None:
+        return ReuseDecision(False, "base-missing", head_sha, base_sha)
+    if published != base_sha:
+        return ReuseDecision(False, "base-mismatch", head_sha, base_sha)
+    return ReuseDecision(True, "reused", head_sha, base_sha, latest)
+
+
+def _list_meta_review_check_runs_once(
+    gh: GitHub, repo: str, head_sha: str
+) -> list[dict[str, Any]]:
+    """Одна попытка: все страницы check runs ``meta-review`` на exact SHA."""
+    runs: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        if page > CHECK_RUN_LIST_MAX_PAGES:
+            raise ReviewError(
+                f"check-runs pagination did not terminate for "
+                f"{CHECK_RUN_NAME}@{head_sha[:12]} "
+                f"(>{CHECK_RUN_LIST_MAX_PAGES} pages)"
+            )
+        data = gh.get_check_runs(repo, head_sha, page=page)
+        if not isinstance(data, dict):
+            raise ReviewError(
+                f"unexpected check-runs payload for {CHECK_RUN_NAME}@{head_sha[:12]}"
+            )
+        page_runs = data.get("check_runs")
+        if not isinstance(page_runs, list):
+            raise ReviewError(
+                f"check-runs payload has non-list check_runs for "
+                f"{CHECK_RUN_NAME}@{head_sha[:12]}"
+            )
+        runs.extend(item for item in page_runs if isinstance(item, dict))
+        if len(page_runs) < CHECK_RUN_LIST_PER_PAGE:
+            return runs
+        page += 1
+
+
+def list_meta_review_check_runs(
+    gh: GitHub,
+    repo: str,
+    head_sha: str,
+    *,
+    attempts: int = CHECK_RUN_LIST_ATTEMPTS,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Check runs ``meta-review`` exact SHA с bounded повторами.
+
+    Повторяются только временные сбои: HTTP 403/429/5xx и сетевые ошибки, с
+    backoff ``CHECK_RUN_LIST_BACKOFF_SECONDS`` (не tight-retry). Исчерпание
+    попыток, 401/404 и мусорный payload -- ``ReviewError`` (fail-closed):
+    вызывающий обязан НЕ трактовать это ни как «прогона нет», ни как «есть».
+    """
+    if not _EXACT_SHA_RE.fullmatch(str(head_sha or "")):
+        raise ReviewError(f"check-runs: invalid head SHA {head_sha!r}")
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
+        raise ReviewError(f"check-runs: invalid attempts {attempts!r}")
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+    last_error: BaseException | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return _list_meta_review_check_runs_once(gh, repo, head_sha)
+        except GitHubError as exc:
+            if exc.status not in CHECK_RUN_LIST_RETRYABLE_STATUSES:
+                raise ReviewError(
+                    f"cannot read {CHECK_RUN_NAME} check runs for "
+                    f"{head_sha[:12]}: GitHub {exc.status}"
+                ) from exc
+            last_error = exc
+        except ReviewError as exc:
+            if not isinstance(exc.__cause__, urllib.error.URLError):
+                raise
+            last_error = exc
+        if attempt < attempts:
+            index = min(attempt - 1, len(CHECK_RUN_LIST_BACKOFF_SECONDS) - 1)
+            sleeper(CHECK_RUN_LIST_BACKOFF_SECONDS[index])
+    raise ReviewError(
+        f"cannot read {CHECK_RUN_NAME} check runs for {head_sha[:12]} after "
+        f"{attempts} attempts: "
+        f"{type(last_error).__name__}: {str(last_error)[:160]}"
+    )
+
+
+def reuse_decision_for_pull(
+    gh: GitHub,
+    *,
+    repo: str,
+    pr_number: int,
+    head_sha_hint: str = "",
+    verify_repo: str = "",
+    reviewer_app_id: int = 0,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> ReuseDecision:
+    """Решение reuse для PR: exact head из API, затем check runs этого SHA.
+
+    Head всегда перечитывается из PR: payload SHA мог устареть. Если
+    подсказка не совпала с фактическим head -- skip запрещён (``head-changed``):
+    устаревший dispatch не должен тихо превращаться в no-op. PR не open --
+    тоже без skip (ревью дальше само откажет fail-closed).
+    """
+    pr = gh.get_pull(repo, pr_number)
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
+    base_sha = str((pr.get("base") or {}).get("sha") or "")
+    if not head_sha:
+        raise ReviewError("PR has no head SHA")
+    if str(pr.get("state") or "") != "open":
+        return ReuseDecision(False, "pr-not-open", head_sha, base_sha)
+    if head_sha_hint and head_sha_hint != head_sha:
+        return ReuseDecision(False, "head-changed", head_sha, base_sha)
+    runs = list_meta_review_check_runs(gh, repo, head_sha, sleep_fn=sleep_fn)
+    return review_reuse_decision(
+        runs,
+        head_sha=head_sha,
+        base_sha=base_sha,
+        reviewer_app_id=reviewer_app_id,
+        verify_repo=verify_repo,
+    )
+
+
+def _safe_output_reason(reason: str) -> str:
+    """Reason для GITHUB_OUTPUT: короткий код без управляющих символов."""
+    text = re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(reason or ""))
+    return text[:120]
 
 
 # --------------------------------------------------------------------- guards
@@ -4992,6 +5317,40 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help=(
+            "T133 PR-V1: переиспользовать completed success meta-review на "
+            "exact head SHA с тем же base SHA (поток и бюджет не расходуются); "
+            "сбой чтения check-runs -- fail-closed"
+        ),
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help=(
+            "вместе с --skip-existing: только записать решение "
+            "(skip/reason) в GITHUB_OUTPUT/--out, ревью не запускать"
+        ),
+    )
+    parser.add_argument(
+        "--verify-repo",
+        default=os.environ.get("VERIFY_REPO", ""),
+        help=(
+            "owner/name репозитория ревьюера для проверки details_url "
+            "check run'а (fah-verify); пусто -- проверка URL не выполняется"
+        ),
+    )
+    parser.add_argument(
+        "--reviewer-app-id",
+        type=int,
+        default=os.environ.get("EXPECTED_REVIEWER_APP_ID") or 0,
+        help=(
+            "id reviewer App: reuse засчитывается только его check run'ам "
+            "(default: env EXPECTED_REVIEWER_APP_ID)"
+        ),
+    )
+    parser.add_argument(
         "--post-failure",
         action="store_true",
         help="fallback-режим: поставить failure check run без ревью",
@@ -5013,6 +5372,16 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.check_only and not args.skip_existing:
+        print("error: --check-only requires --skip-existing", file=sys.stderr)
+        return 2
+    verify_repo = str(args.verify_repo or "")
+    if verify_repo:
+        try:
+            verify_repo = validate_repo_full_name(verify_repo, field="--verify-repo")
+        except ReviewError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     token = os.environ.get("GH_TOKEN", "").strip()
     if not token:
@@ -5052,6 +5421,108 @@ def main(argv: list[str] | None = None) -> int:
     if not args.pr:
         print("error: --pr is required", file=sys.stderr)
         return 2
+
+    reuse: ReuseDecision | None = None
+    if args.skip_existing:
+        if args.reviewer_app_id <= 0:
+            print(
+                "error: --skip-existing requires a positive --reviewer-app-id "
+                "(or EXPECTED_REVIEWER_APP_ID)",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            reuse = reuse_decision_for_pull(
+                gh,
+                repo=args.repo,
+                pr_number=args.pr,
+                head_sha_hint=args.head_sha,
+                verify_repo=verify_repo,
+                reviewer_app_id=args.reviewer_app_id,
+            )
+        except Exception as exc:  # noqa: BLE001 -- fail-closed без skip
+            # Ни «нет прогона» (тихое ревью), ни «есть» (тихий skip):
+            # решение неизвестно -- явный отказ. Workflow fallback публикует
+            # failure check run, merger применяет retry-класс unavailable.
+            print(
+                "meta_review: reviewer unavailable: cannot determine existing "
+                f"{CHECK_RUN_NAME} check runs: {type(exc).__name__}: {str(exc)[:200]}",
+                file=sys.stderr,
+            )
+            return 2
+        reused_run = reuse.check_run or {}
+        print(
+            "meta_review: reuse decision "
+            f"skip={'true' if reuse.skip else 'false'} "
+            f"reason={_safe_output_reason(reuse.reason)} "
+            f"head={reuse.head_sha or 'unknown'} "
+            f"base={reuse.base_sha or 'unknown'} "
+            f"check_id={_check_run_id(reused_run) or 'none'} "
+            f"app={_check_run_app_id(reused_run) or 'none'}"
+        )
+        if args.check_only:
+            # Только решение: ревью не запускается, поток не занимается.
+            _write_output("skip", "true" if reuse.skip else "false")
+            _write_output("reason", _safe_output_reason(reuse.reason))
+            decision_result = {
+                "repo": args.repo,
+                "pr": args.pr,
+                "skip": reuse.skip,
+                "reason": reuse.reason,
+                "head_sha": reuse.head_sha,
+                "base_sha": (
+                    reuse.base_sha
+                    if _EXACT_SHA_RE.fullmatch(reuse.base_sha or "")
+                    else ""
+                ),
+                "reused_check_run_id": _check_run_id(reused_run) or None,
+            }
+            _write_result(args.out, decision_result)
+            print(json.dumps(decision_result, ensure_ascii=False))
+            return 0
+        if reuse.skip:
+            result = {
+                "repo": args.repo,
+                "pr": args.pr,
+                "verdict": "skipped",
+                "conclusion": "success",
+                "reasons": [
+                    "existing completed meta-review success on exact head SHA "
+                    f"{reuse.head_sha} with matching base SHA {reuse.base_sha} "
+                    f"(check id {_check_run_id(reused_run)}); new review was "
+                    "not started: review stream and budget are not used"
+                ],
+                "lesson_id": "",
+                "issue": args.issue_number or None,
+                "issue_repo": args.issue_repo,
+                "issue_number": args.issue_number,
+                "channel_id": args.channel_id,
+                "mode": args.mode,
+                "head_sha": reuse.head_sha,
+                "base_sha": reuse.base_sha,
+                "diff_truncated": False,
+                # Check на exact SHA уже существует (переиспользован):
+                # fallback failure check run не должен публиковать второй,
+                # пустой failure поверх валидного success.
+                "check_posted": True,
+                "comment_posted": False,
+                "skipped": True,
+                "skip_reason": reuse.reason,
+                "reused_check_run_id": _check_run_id(reused_run),
+                "model_chain": [],
+                "stream": None,
+                "stream_chain": [],
+                "budget_seconds": None,
+                "model_attempts": [],
+                "prompt_chars": 0,
+            }
+            _write_output("skip", "true")
+            _write_output("check_posted", "true")
+            _write_output("conclusion", "success")
+            _write_result(args.out, result)
+            print(json.dumps(_stdout_result(result), ensure_ascii=False))
+            return 0
+        _write_output("skip", "false")
 
     try:
         result = review_pull(
