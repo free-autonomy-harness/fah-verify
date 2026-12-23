@@ -509,6 +509,87 @@ class CapacityWaitTest(unittest.TestCase):
                     self._acquire(gh, **bad)
         self.assertEqual(gh.created, [])
 
+    def test_non_capacity_errors_do_not_wait(self) -> None:
+        # Бюджет задан, но ошибка не capacity: ожидание не включается.
+        # Auth/API-сбой и битый payload lease'а падают сразу, не тратя
+        # бюджет на бессмысленные повторы (истечение TTL их не лечит).
+        import datetime as dt
+
+        class AuthDown(FakeLeaseGH):
+            def list_leases(self, repo: str) -> list[dict]:
+                self.list_calls += 1
+                raise review_streams.StreamConfigError("HTTP 401 Bad credentials")
+
+        class Garbage(FakeLeaseGH):
+            def list_leases(self, repo: str) -> list[dict]:
+                self.list_calls += 1
+                return [
+                    {
+                        "id": 1,
+                        "name": "meta-review-stream-lease",
+                        "status": "in_progress",
+                        "created_at": dt.datetime.now(dt.timezone.utc)
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "output": {"title": "stream=oops"},
+                        "external_id": "x",
+                    }
+                ]
+
+        for gh_cls, expected in (
+            (AuthDown, review_streams.StreamConfigError),
+            (Garbage, review_streams.LeasePayloadError),
+        ):
+            with self.subTest(error=expected.__name__):
+                gh = gh_cls()
+                sleeps: list[float] = []
+                with self.assertRaises(expected):
+                    self._acquire(
+                        gh,
+                        wait_seconds=600,
+                        wait_initial=15,
+                        wait_max=120,
+                        sleep=sleeps.append,
+                    )
+                # Ни одной паузы: wait-цикл реагирует только на capacity.
+                self.assertEqual(sleeps, [])
+                self.assertEqual(gh.created, [])
+
+    def test_retry_logs_attempts_with_progress(self) -> None:
+        # Каждая пауза видна в stderr: причина, длительность и прогресс
+        # бюджета. В лог попадают только ошибка и тайминги, без lease
+        # payload и без секретов.
+        import contextlib
+        import io
+
+        gh = self._all_busy()
+        sleeps: list[float] = []
+        stderr = io.StringIO()
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) == 2:
+                gh.leases = [row for row in gh.leases if row[0] != 100]
+
+        with contextlib.redirect_stderr(stderr):
+            selection = self._acquire(
+                gh,
+                wait_seconds=100,
+                wait_initial=15,
+                wait_max=120,
+                sleep=sleep,
+            )
+        self.assertEqual(selection["stream"], 1)
+        self.assertEqual(sleeps, [15, 30])
+        log = stderr.getvalue()
+        self.assertIn("retry in 15s (waited 0/100s)", log)
+        self.assertIn("retry in 30s (waited 15/100s)", log)
+        self.assertIn("all review streams are busy", log)
+        for line in log.splitlines():
+            self.assertTrue(line.startswith("stream_lease: "), line)
+            self.assertNotIn("Bearer", line)
+            self.assertNotIn("token", line)
+
 
 class WaitedSecondsFormTest(unittest.TestCase):
     """Дробное ожидание не теряется при выводе (нит ревью verify#56)."""
