@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import http.client
 import io
 import json
@@ -4158,6 +4159,97 @@ def parse_hunk_counts(text: str) -> list[tuple[int, int, int, int]]:
     return hunks
 
 
+def unified_diff_lines(base_text: str, head_text: str, path: str = "f.txt") -> list[str]:
+    """Unified diff base-vs-head с file-header'ом (как его строит meta_review)."""
+    return [f"diff --git a/{path} b/{path}"] + list(
+        difflib.unified_diff(
+            meta_review._split_content_lines(base_text),
+            meta_review._split_content_lines(head_text),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            lineterm="",
+        )
+    )
+
+
+def check_batched_hunk_headers(
+    testcase: unittest.TestCase,
+    unified: list[str],
+    sections: list[str],
+) -> None:
+    """Сверка ``@@ start,count`` батчей с позициями обхода оригинального diff.
+
+    ``parse_hunk_counts`` проверяет только counts; здесь start каждого
+    отрезка сверяется с реальным 1-based номером первой строки стороны (для
+    пустого диапазона — со строкой перед вставкой, git-норма). Так ловятся
+    и ``start=0`` при ``count>0``, и сдвиг старта на единицу, когда отрезок
+    начинается односторонней строкой.
+    """
+    # Поток body-строк с номерами строк сторон ПЕРЕД каждой строкой.
+    expected: list[tuple[int, int, str]] = []
+    old_pos = new_pos = 0
+    started = False
+    for line in unified:
+        match = re.match(
+            r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line
+        )
+        if match:
+            started = True
+            old_count = int(match.group(2)) if match.group(2) is not None else 1
+            new_count = int(match.group(4)) if match.group(4) is not None else 1
+            old_pos = int(match.group(1)) + (0 if old_count else 1)
+            new_pos = int(match.group(3)) + (0 if new_count else 1)
+            continue
+        if not started:
+            continue  # file-header ---/+++ до первого hunk'а
+        expected.append((old_pos, new_pos, line))
+        if line.startswith("\\"):
+            continue
+        if line.startswith("-") or line.startswith(" "):
+            old_pos += 1
+        if line.startswith("+") or line.startswith(" "):
+            new_pos += 1
+    cursor = 0
+    for section in sections:
+        segments: list[tuple[tuple[int, ...], list[str]]] = []
+        declared: tuple[int, ...] | None = None
+        body: list[str] | None = None
+        for line in section.splitlines():
+            match = re.match(r"^@@ -(\d+),(\d+) \+(\d+),(\d+) @@", line)
+            if match:
+                if declared is not None and body is not None:
+                    segments.append((declared, body))
+                declared = tuple(int(group) for group in match.groups())
+                body = []
+            elif body is not None:
+                body.append(line)
+        if declared is not None and body is not None:
+            segments.append((declared, body))
+        testcase.assertTrue(segments)
+        for (old_start, old_count, new_start, new_count), lines in segments:
+            first_old, first_new = expected[cursor][0], expected[cursor][1]
+            seen_old = seen_new = 0
+            for line in lines:
+                exp_old, exp_new, exp_line = expected[cursor]
+                testcase.assertEqual(line, exp_line)
+                cursor += 1
+                if line.startswith("\\"):
+                    continue
+                if line.startswith("-") or line.startswith(" "):
+                    seen_old += 1
+                if line.startswith("+") or line.startswith(" "):
+                    seen_new += 1
+            testcase.assertEqual(old_count, seen_old)
+            testcase.assertEqual(new_count, seen_new)
+            testcase.assertEqual(
+                old_start, first_old if seen_old else max(first_old - 1, 0)
+            )
+            testcase.assertEqual(
+                new_start, first_new if seen_new else max(first_new - 1, 0)
+            )
+    testcase.assertEqual(cursor, len(expected))
+
+
 PR20_COMMIT = "501f820a"
 
 
@@ -7128,6 +7220,11 @@ class ModifiedFileSectionsTest(unittest.TestCase):
             for old_expected, old_seen, new_expected, new_seen in hunks:
                 self.assertEqual(old_expected, old_seen)
                 self.assertEqual(new_expected, new_seen)
+        check_batched_hunk_headers(
+            self,
+            unified_diff_lines(base_text, head_text),
+            sections,
+        )
 
     def test_oversized_modified_file_plans_chunks_under_forced_full(self) -> None:
         # Repro fah-chronicle#128: index.html base 2000x50 / head 2000x60.
@@ -7143,12 +7240,106 @@ class ModifiedFileSectionsTest(unittest.TestCase):
                 for section in sections
             )
         )
+        check_batched_hunk_headers(
+            self,
+            unified_diff_lines(base_text, head_text, path="index.html"),
+            sections,
+        )
         chunks = meta_review.plan_diff_chunks(
             "\n".join(sections), truncated=True, force_full=True
         )
         self.assertIsNotNone(chunks)
         assert chunks is not None
         self.assertTrue(all("index.html" in chunk.files for chunk in chunks))
+
+    def test_multi_hunk_oversized_diff_is_chunked_with_honest_starts(self) -> None:
+        base_text = "\n".join(
+            f"line {i:05d} " + "x" * 50 for i in range(4000)
+        )
+        base_lines = base_text.split("\n")
+        head_text = "\n".join(
+            "CHANGED " + line if i % 8 == 0 else line
+            for i, line in enumerate(base_lines)
+        )
+        sections, complete = meta_review._modified_file_sections(
+            "docs/many.md", base_text, head_text
+        )
+        self.assertTrue(complete)
+        self.assertGreater(len(sections), 1)
+        self.assertTrue(
+            all(
+                len(section) <= meta_review.CHUNK_MAX_CHARS
+                for section in sections
+            )
+        )
+        check_batched_hunk_headers(
+            self,
+            unified_diff_lines(base_text, head_text, path="many.md"),
+            sections,
+        )
+
+    def test_mid_hunk_splits_keep_starts_honest(self) -> None:
+        base_text = "\n".join(f"line {i} " + "x" * 20 for i in range(300))
+        head_text = "\n".join(
+            "CHANGED " + line if i % 7 == 0 else line
+            for i, line in enumerate(base_text.split("\n"))
+        )
+        unified = unified_diff_lines(base_text, head_text)
+        # Крошечный лимит: границы батчей попадают внутрь hunk'ов на всех
+        # переходах (insert->context, delete->insert, ...) — именно там
+        # старт другой стороны нельзя фиксировать по первой строке.
+        sections = meta_review._modified_diff_batches(unified, max_chars=2500)
+        self.assertIsNotNone(sections)
+        assert sections is not None
+        self.assertGreater(len(sections), 1)
+        check_batched_hunk_headers(self, unified, sections)
+
+    def test_exact_chunk_max_boundary_is_kept(self) -> None:
+        base_text = "\n".join("x" * 100 for _ in range(10))
+        head_text = "\n".join("y" * 100 for _ in range(10))
+        unified = unified_diff_lines(base_text, head_text)
+        unlimited = meta_review._modified_diff_batches(
+            unified, max_chars=10**9, max_batches=10**6
+        )
+        self.assertIsNotNone(unlimited)
+        assert unlimited is not None
+        first = unlimited[0]
+        # Ровно на границе (==) батч не режется: переполнение строгое (>).
+        exact = meta_review._modified_diff_batches(
+            unified, max_chars=len(first), max_batches=10**6
+        )
+        self.assertIsNotNone(exact)
+        assert exact is not None
+        self.assertEqual(exact[0], first)
+        under = meta_review._modified_diff_batches(
+            unified, max_chars=len(first) - 1, max_batches=10**6
+        )
+        self.assertIsNotNone(under)
+        assert under is not None
+        self.assertLess(len(under[0]), len(first))
+
+    def test_batches_over_limit_fall_back_to_info(self) -> None:
+        base_text = "\n".join(f"{i:04d} " + "b" * 45 for i in range(200))
+        head_text = "\n".join(f"{i:04d} " + "h" * 55 for i in range(200))
+        unified = unified_diff_lines(base_text, head_text)
+        batches = meta_review._modified_diff_batches(
+            unified, max_chars=1000, max_batches=10**6
+        )
+        self.assertIsNotNone(batches)
+        assert batches is not None
+        self.assertGreater(len(batches), 1)
+        # Ровно на лимите батчей — честный план; на один меньше — None
+        # (info/incomplete: force_full-план столько не отревьюит).
+        self.assertIsNotNone(
+            meta_review._modified_diff_batches(
+                unified, max_chars=1000, max_batches=len(batches)
+            )
+        )
+        self.assertIsNone(
+            meta_review._modified_diff_batches(
+                unified, max_chars=1000, max_batches=len(batches) - 1
+            )
+        )
 
     def test_single_line_over_max_diff_chars_stays_incomplete(self) -> None:
         line = "z" * (meta_review.MAX_DIFF_CHARS + 1)

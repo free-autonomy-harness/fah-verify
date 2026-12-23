@@ -2328,13 +2328,18 @@ _UNIFIED_HUNK_HEADER_RE = re.compile(
 
 
 def _modified_hunk_header(
-    old_start: int, old_count: int, new_start: int, new_count: int, suffix: str
+    old_first: int, old_count: int, new_first: int, new_count: int, suffix: str
 ) -> str:
     """Заголовок hunk'а с явными пересчитанными диапазонами.
 
-    ``suffix`` (контекст после ``@@``) сохраняется как был: при нарезке
-    hunk'а на отрезки он остаётся верным описанием места.
+    ``*_first`` — 1-based номер первой строки стороны в отрезке. Непустой
+    диапазон начинается с неё; пустой адресуется строке перед вставкой
+    (git-норма), поэтому старт на единицу меньше (clamp на 0 для пустой
+    base/head стороны). ``suffix`` (контекст после ``@@``) сохраняется как
+    был: при нарезке hunk'а на отрезки он остаётся верным описанием места.
     """
+    old_start = old_first if old_count else max(old_first - 1, 0)
+    new_start = new_first if new_count else max(new_first - 1, 0)
     return f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{suffix}"
 
 
@@ -2355,6 +2360,11 @@ def _modified_diff_batches(
     одиночная строка с заголовками не влезает в MAX_DIFF_CHARS, батчей
     больше ``max_batches`` (force_full-план их не отревьюит) или diff не
     распознан как unified.
+
+    Батчи самодостаточны (file-header повторён в каждом), поэтому один файл
+    легально попадает в несколько чанков: scope-блок помечает его текущим
+    фрагментом, а CODE_MAP перечисляет hunk'и каждого батча со своими
+    честными якорями.
     """
     header_lines: list[str] = []
     index = 0
@@ -2368,7 +2378,7 @@ def _modified_diff_batches(
     current: list[str] = [header_text]
     current_len = len(header_text)
     header_index: int | None = None
-    old_start = new_start = old_count = new_count = 0
+    old_first = new_first = old_count = new_count = 0
     old_pos = new_pos = 0
     suffix = ""
 
@@ -2382,8 +2392,15 @@ def _modified_diff_batches(
     for line in unified[index:]:
         match = _UNIFIED_HUNK_HEADER_RE.match(line)
         if match is not None:
+            # old_pos/new_pos -- 1-based номера СЛЕДУЮЩИХ строк сторон.
+            # У пустого диапазона заголовок адресует строку перед вставкой,
+            # поэтому следующая строка стороны на единицу больше.
             old_pos = int(match.group(1))
+            if match.group(2) is not None and int(match.group(2)) == 0:
+                old_pos += 1
             new_pos = int(match.group(3))
+            if match.group(4) is not None and int(match.group(4)) == 0:
+                new_pos += 1
             suffix = match.group(5)
             header_index = None
             continue
@@ -2406,9 +2423,9 @@ def _modified_diff_batches(
             return None
         if header_index is not None:
             candidate = _modified_hunk_header(
-                old_start,
+                old_first,
                 old_count + add_old,
-                new_start,
+                new_first,
                 new_count + add_new,
                 suffix,
             )
@@ -2418,20 +2435,21 @@ def _modified_diff_batches(
             if current_len + delta > max_chars:
                 flush()
         if header_index is None:
-            # Пустой диапазон адресуется строке перед вставкой (git-норма);
-            # clamp на 0 для пустой base/head стороны.
-            old_start = old_pos if add_old else max(old_pos - 1, 0)
-            new_start = new_pos if add_new else max(new_pos - 1, 0)
+            # Старт отрезка фиксируется по номеру первой строки КАЖДОЙ
+            # стороны: односторонняя первая строка не сдвигает старт другой
+            # стороны, если позже в отрезок войдут её строки.
+            old_first = old_pos
+            new_first = new_pos
             old_count = new_count = 0
             current.append(
-                _modified_hunk_header(old_start, 0, new_start, 0, suffix)
+                _modified_hunk_header(old_first, 0, new_first, 0, suffix)
             )
             current_len += 1 + len(current[-1])
             header_index = len(current) - 1
         old_count += add_old
         new_count += add_new
         new_header = _modified_hunk_header(
-            old_start, old_count, new_start, new_count, suffix
+            old_first, old_count, new_first, new_count, suffix
         )
         current_len += (
             len(new_header) - len(current[header_index]) + 1 + len(line)
