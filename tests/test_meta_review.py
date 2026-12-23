@@ -20,7 +20,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -5467,6 +5467,312 @@ class MetaReviewStreamsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProviderPreflightTest(unittest.TestCase):
+    """Preflight доступности кандидатов до полного цикла попыток.
+
+    Короткая проба каждой пары (модель, ключ): мёртвые отсеиваются и не
+    сжигают бюджет attempt-timeout'ами, живые идут в основной цикл в
+    прежнем порядке; все мёртвые -- unavailable-диагностика (не тихий
+    reject/approve), а успешная проба сама вердиктом не является.
+    """
+
+    MODEL_A = "minimaxai/minimax-m3.1-flash"
+    MODEL_B = "thinkingmachines/inkling-2-small"
+    MODEL_C = "z-ai/glm-5.3-flash"
+    APPROVE = json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+    def _review(
+        self,
+        llm,
+        *,
+        clock=None,
+        env: dict[str, str] | None = None,
+        **overrides: object,
+    ) -> dict:
+        gh = FakeGH()
+        self.last_gh = gh
+        params: dict = {
+            "repo": REPO,
+            "pr_number": 7,
+            "review_api_key": "secret",
+            "model": self.MODEL_A,
+            "llm": llm,
+            "sleep": lambda _s: None,
+            "retry_backoff_seconds": lambda: 7.0,
+        }
+        if clock is not None:
+            params["clock"] = clock
+        params.update(overrides)
+        # Нейтральный env: конфиги/флаги цепочки из окружения хоста не
+        # протекают; явные env-override'ы теста передаются параметром env.
+        merged = {
+            key: value
+            for key, value in os.environ.items()
+            if key
+            not in (
+                "REVIEW_STREAMS",
+                "REVIEW_MAX_STREAMS",
+                "REVIEW_FALLBACK_MODELS",
+                "REVIEW_MODEL",
+                "REVIEW_PREFLIGHT_TIMEOUT",
+                "REVIEW_API_KEY",
+            )
+        }
+        merged.update(env or {})
+        with mock.patch.dict(os.environ, merged, clear=True):
+            return meta_review.review_pull(gh, **params)
+
+    def _llm(
+        self,
+        answers: dict[str, object],
+        *,
+        calls: list[tuple[str, str, int | None]] | None = None,
+        clock: FakeClock | None = None,
+    ):
+        """LLM-фейк: answers[model] -- ответ или Exception; пишет вызовы.
+
+        ``calls`` -- (model, prompt, timeout); при мёртвой модели часы
+        двигаются ровно на переданный timeout, чтобы тест видел реально
+        потраченное бюджетное время.
+        """
+        recorded = calls if calls is not None else []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", timeout=None, **kwargs):
+            recorded.append((model, prompt, timeout))
+            outcome = answers[model]
+            if isinstance(outcome, Exception):
+                if clock is not None and timeout is not None:
+                    clock.advance(timeout)
+                raise outcome
+            return str(outcome)
+
+        return llm, recorded
+
+    def test_dead_first_model_is_pruned_and_second_model_reaches_verdict(self) -> None:
+        clock = FakeClock()
+        started = clock.now
+        llm, calls = self._llm(
+            {
+                self.MODEL_A: TimeoutError("upstream read timeout"),
+                self.MODEL_B: self.APPROVE,
+            },
+            clock=clock,
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = self._review(
+                llm,
+                clock=clock,
+                preflight_timeout=10,
+                fallback_models=[self.MODEL_A, self.MODEL_B],
+            )
+        # Явная строка лога об отсеве: поток/модель/класс, без секретов.
+        log = stderr.getvalue()
+        self.assertIn(
+            f"preflight stream None model {self.MODEL_A} key_env REVIEW_API_KEY",
+            log,
+        )
+        self.assertIn("kind=timeout", log)
+        self.assertNotIn("secret", log)
+        # Проба A (мёртвая), проба B (живая), затем основной вызов B.
+        self.assertEqual(
+            [(model, prompt == meta_review.PREFLIGHT_PROMPT) for model, prompt, _t in calls],
+            [(self.MODEL_A, True), (self.MODEL_B, True), (self.MODEL_B, False)],
+        )
+        # Мёртвая модель «висела» только короткий preflight-таймаут,
+        # а не полный attempt-timeout 600 с -- бюджет не сожжён.
+        self.assertEqual(calls[0][2], 10)
+        self.assertLess(calls[0][2], meta_review.LLM_TIMEOUT)
+        self.assertEqual(clock.now - started, 10)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        # Artifact: мёртвый кандидат -- запись attempt=0 preflight=true;
+        # успешная проба в attempts не пишется.
+        preflight_attempts = [
+            entry
+            for entry in result["model_attempts"]
+            if entry.get("preflight")
+        ]
+        self.assertEqual(
+            [
+                (
+                    entry["model"],
+                    entry["stream"],
+                    entry["attempt"],
+                    entry["ok"],
+                    entry["error_kind"],
+                )
+                for entry in preflight_attempts
+            ],
+            [(self.MODEL_A, None, 0, False, "timeout")],
+        )
+        self.assertEqual(
+            [(entry["model"], entry["attempt"], entry["ok"]) for entry in result["model_attempts"]],
+            [(self.MODEL_A, 0, False), (self.MODEL_B, 1, True)],
+        )
+        # Публичная диагностика помечает пробу как preflight, не вердикт.
+        self.assertIn("preflight=true", self.last_gh.check_runs[0]["summary"])
+
+    def test_all_candidates_dead_yields_unavailable_diagnostics(self) -> None:
+        llm, calls = self._llm(
+            {
+                self.MODEL_A: meta_review.NvidiaHTTPError(504, "gateway"),
+                "nvidia/nemotron-3.5-super-vl-120b-a12b": TimeoutError(
+                    "upstream read timeout"
+                ),
+            }
+        )
+        result = self._review(llm, preflight_timeout=10, max_attempts=2)
+        self.assertEqual(len(calls), 2)  # только пробы, основных попыток нет
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        reason = result["reasons"][0]
+        self.assertIn("preflight", reason)
+        self.assertIn("pruned all 2 candidate(s)", reason)
+        self.assertIn(self.MODEL_A, reason)
+        self.assertIn("kind=http_5xx", reason)
+        self.assertIn("kind=timeout", reason)
+        # Не тихий reject и не пустой вердикт: явный unavailable-путь.
+        self.assertNotEqual(result["verdict"], "reject")
+        self.assertEqual(self.last_gh.check_runs[0]["conclusion"], "failure")
+        self.assertIn("reviewer unavailable", self.last_gh.comments[0])
+
+    def test_preflight_timeout_is_short_not_full_budget(self) -> None:
+        # Проба получает короткий preflight-таймаут (10), а не полный
+        # attempt-timeout (600): мёртвый кандидат не может сжечь бюджет.
+        timeouts: list[int | None] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", timeout=None, **kwargs):
+            timeouts.append(timeout)
+            raise meta_review.NvidiaHTTPError(504, "gateway")
+
+        result = self._review(
+            llm, preflight_timeout=10, llm_timeout=600, budget_seconds=1500
+        )
+        self.assertEqual(timeouts, [10, 10])
+        self.assertEqual(result["verdict"], "unavailable")
+
+    def test_probe_timeout_is_capped_by_remaining_budget(self) -> None:
+        timeouts: list[int | None] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", timeout=None, **kwargs):
+            timeouts.append(timeout)
+            raise TimeoutError("upstream read timeout")
+
+        # Остаток 65 с: проба = min(10, 65 - reserve 60) = 5 с.
+        result = self._review(
+            llm,
+            clock=FakeClock(),
+            preflight_timeout=10,
+            budget_seconds=65,
+            fallback_models=[],
+        )
+        self.assertEqual(timeouts, [5])
+        self.assertEqual(result["verdict"], "unavailable")
+
+    def test_budget_exhausted_before_probe_makes_no_call(self) -> None:
+        llm, calls = self._llm(
+            {self.MODEL_A: TimeoutError("upstream read timeout")}
+        )
+        result = self._review(llm, preflight_timeout=10, budget_seconds=30)
+        self.assertEqual(calls, [])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertIn("budget exhausted", result["reasons"][0])
+
+    def test_live_candidates_keep_chain_order(self) -> None:
+        env = {
+            "REVIEW_STREAMS": json.dumps(
+                [
+                    {
+                        "stream_id": 1,
+                        "models": [self.MODEL_A, self.MODEL_B],
+                        "key_env": "REVIEW_API_KEY",
+                    },
+                    {
+                        "stream_id": 2,
+                        "models": [self.MODEL_C],
+                        "key_env": "REVIEW_API_KEY",
+                    },
+                ]
+            )
+        }
+        llm, calls = self._llm(
+            {
+                self.MODEL_A: TimeoutError("upstream read timeout"),
+                self.MODEL_B: self.APPROVE,
+                self.MODEL_C: self.APPROVE,
+            }
+        )
+        result = self._review(llm, stream=1, preflight_timeout=10, env=env)
+        # Пробы всех кандидатов в порядке цепочки, затем основной вызов
+        # первого живого (B): порядок живых не переставлен.
+        self.assertEqual(
+            [model for model, _prompt, _t in calls],
+            [self.MODEL_A, self.MODEL_B, self.MODEL_C, self.MODEL_B],
+        )
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["stream"], 1)
+        self.assertEqual(result["verdict_stream"], 1)
+
+    def test_preflight_uses_stream_key_env(self) -> None:
+        # Identity model/base_url/key (#53): проба идёт с ключом СВОЕГО
+        # потока, а не с чужим.
+        env = {
+            "REVIEW_STREAMS": json.dumps(
+                [
+                    {
+                        "stream_id": 1,
+                        "models": [self.MODEL_A],
+                        "key_env": "REVIEW_API_KEY",
+                    },
+                    {
+                        "stream_id": 2,
+                        "models": [self.MODEL_C],
+                        "key_env": "NVIDIA_API_KEY_2",
+                    },
+                ]
+            ),
+            "REVIEW_API_KEY": "key-one",
+            "NVIDIA_API_KEY_2": "key-two",
+        }
+        keys: list[str] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs):
+            keys.append(api_key)
+            return self.APPROVE
+
+        result = self._review(
+            llm, stream=1, preflight_timeout=10, review_api_key="", env=env
+        )
+        # Две пробы (свои ключи), затем основной вызов первого живого.
+        self.assertEqual(keys, ["key-one", "key-two", "key-one"])
+        self.assertEqual(result["verdict"], "approve")
+
+    def test_successful_probe_is_not_a_verdict(self) -> None:
+        # Проба вернула approve-JSON, но основная попытка мертва: вердикт
+        # unavailable, а не approve (ошибки не превращаются в success).
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs):
+            if prompt == meta_review.PREFLIGHT_PROMPT:
+                return self.APPROVE
+            raise TimeoutError("upstream read timeout")
+
+        result = self._review(llm, preflight_timeout=10, fallback_models=[])
+        self.assertEqual(result["verdict"], "unavailable")
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertNotEqual(result["verdict"], "approve")
+
+    def test_preflight_is_opt_in_by_default(self) -> None:
+        # Без REVIEW_PREFLIGHT_TIMEOUT/явного параметра поведение прежнее:
+        # пробы нет, один основной вызов.
+        llm, calls = self._llm({self.MODEL_A: self.APPROVE})
+        result = self._review(llm, fallback_models=[])
+        self.assertEqual(
+            [(model, prompt == meta_review.PREFLIGHT_PROMPT) for model, prompt, _t in calls],
+            [(self.MODEL_A, False)],
+        )
+        self.assertEqual(result["verdict"], "approve")
 
 
 class MetaReviewFailoverMatrixTest(unittest.TestCase):

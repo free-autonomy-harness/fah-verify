@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,6 +19,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "meta-review.yml"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+import meta_review  # noqa: E402
 
 
 def _workflow() -> dict:
@@ -844,6 +848,15 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         )
         self.assertEqual(env["REVIEW_LLM_TIMEOUT"], "600")
         self.assertEqual(env["REVIEW_PUBLISH_RESERVE_SECONDS"], "60")
+        # Preflight доступности моделей/ключей включён в workflow и равен
+        # константе кода: короткая проба, не полный attempt-timeout.
+        self.assertEqual(
+            env["REVIEW_PREFLIGHT_TIMEOUT"],
+            str(meta_review.PREFLIGHT_TIMEOUT_SECONDS),
+        )
+        self.assertLess(
+            int(env["REVIEW_PREFLIGHT_TIMEOUT"]), int(env["REVIEW_LLM_TIMEOUT"])
+        )
         # FreeLLMAPI-резерв: outputs роутера с fallback на vars/secrets;
         # только имена/выражения, пусто -> graceful skip потока.
         self.assertEqual(

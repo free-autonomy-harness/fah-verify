@@ -726,6 +726,11 @@ jobs:
           # Бюджет с поправкой на ожидание потока (шаг Fit review budget).
           REVIEW_BUDGET_SECONDS: ${{ steps.budget.outputs.review_budget_seconds }}
           REVIEW_LLM_TIMEOUT: '600'
+          # Preflight доступности кандидатов (модель, ключ) перед полным
+          # циклом попыток: короткая проба отсеивает мёртвых за секунды,
+          # чтобы недоступный провайдер не выжигал весь бюджет 1800s.
+          # Значение = meta_review.PREFLIGHT_TIMEOUT_SECONDS (10).
+          REVIEW_PREFLIGHT_TIMEOUT: '10'
           REVIEW_PUBLISH_RESERVE_SECONDS: '60'
           # e3 (VERIFY17_TIMEOUT_ANALYSIS): текст исключения для kind=error
           # и parse_error пишется в artifact JSON (model_attempts), не в
