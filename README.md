@@ -211,14 +211,18 @@ Review PR получает только имя через `secrets[steps.review-
 | legacy primary, `REVIEW_MODEL` | `vars.REVIEW_MODEL` или `nvidia/nemotron-3.5-super-vl-120b-a12b` | `nvidia/nemotron-3.5-super-vl-120b-a12b` (`DEFAULT_MODEL`) |
 | legacy fallback, `REVIEW_FALLBACK_MODELS` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | `nvidia/nemotron-3.5-super-vl-120b-a12b` |
 | попытки, `REVIEW_MAX_ATTEMPTS` | `2` | `2` |
-| бюджет review, `REVIEW_BUDGET_SECONDS` | `1800` с от начала review | `1500` с |
+| бюджет review, `REVIEW_BUDGET_SECONDS` | `1800` с минус ожидание потока (пол `1320`) | `1500` с |
 | timeout попытки, `REVIEW_LLM_TIMEOUT` | `600` с | `600` с |
 | резерв публикации, `REVIEW_PUBLISH_RESERVE_SECONDS` | `60` с | `60` с |
 | job timeout | `40` мин | — |
 
-Бюджеты workflow сейчас 1800/600/60 при job timeout 40 мин: 1800 с бюджет
-цепочки, 600 с timeout попытки, 60 с резерв публикации, плюс FreeLLMAPI-роутер
-(Start ≤5 мин, Stop ≤1 мин). 2400 с job + 300 с запаса = 2700 с =
+Бюджеты workflow сейчас 1800/600/60 при job timeout 40 мин: 1800 с базовый
+бюджет цепочки, 600 с timeout попытки, 60 с резерв публикации, плюс
+FreeLLMAPI-роутер (Start ≤5 мин, Stop ≤1 мин). Шаг «Select review stream»
+ждёт свободный поток с backoff до 600 с (lease умершего прогона держит поток
+до TTL), а «Fit review budget» вычитает фактическое ожидание из бюджета
+ревью (пол 1320 с — две полные попытки + резерв), поэтому ожидание не
+растягивает job. 2400 с job + 300 с запаса = 2700 с =
 `LEASE_TTL_SECONDS`, job не переживает свой lease. Script defaults
 (`meta_review.py`) остаются 1500/600/60.
 Цепочка deadline-aware: timeout попытки не выходит за остаток бюджета минус

@@ -110,10 +110,14 @@ jobs:
       (github.event_name != 'workflow_dispatch' ||
        github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    # 40 мин = 2400s: бюджет цепочки 1800s + резерв публикации 60s +
+    # 40 мин = 2400s: базовый бюджет цепочки 1800s + резерв публикации 60s +
     # FreeLLMAPI-роутер (Start ≤300s + Stop ≤60s) + pre/post шаги ~180s
-    # ≈ 2400s. LLM_TIMEOUT=600s: две полные попытки (2×600=1200 ≤
-    # 1800-60=1740) и ещё 540s на другие модели/повторы. 2400s + 300s =
+    # ≈ 2400s. Bounded ожидание свободного потока (Select review stream,
+    # ≤600s) НЕ добавляется сверху: шаг «Fit review budget» вычитает
+    # фактическое ожидание из бюджета цепочки (минимум 1320s), поэтому
+    # pre-review + review остаются в исходном конверте 1800s+60s.
+    # LLM_TIMEOUT=600s: две полные попытки (2×600=1200 ≤ 1320-60=1260)
+    # гарантированы даже после максимального ожидания. 2400s + 300s =
     # 2700s = LEASE_TTL_SECONDS (review_streams.py): job не переживает
     # свой lease даже в худшем случае. При исчерпании бюджета job должен
     # успеть опубликовать failure check run (fail-closed) и release lease.
@@ -415,10 +419,17 @@ jobs:
       # берёт следующий свободный. Payload-поток от dispatcher'а —
       # предпочтение. Исключение -- ручной workflow_dispatch с явным
       # inputs.stream: поток авторитетен (--force-stream), lease занимает
-      # именно его или падает fail-closed без подмены. Исчерпание всех
-      # потоков — ЯВНАЯ fail-closed ошибка (exit 2 → fallback failure
-      # check run → verdict unavailable), без shared-потоков. Список
-      # потоков/моделей декларативен: fah.config.yml review.streams
+      # именно его или падает fail-closed без подмены.
+      #
+      # Bounded ожидание (P2, runs #942/#945/#947): все потоки заняты --
+      # повторяем с экспоненциальным backoff (15s ×2, cap 120s) до 600s
+      # суммарно. Это не ослабление UVA-12: после исчерпания бюджета --
+      # прежняя ЯВНАЯ fail-closed ошибка (exit 2 → fallback failure check
+      # run → verdict unavailable), без shared-потоков и без перехвата
+      # чужого lease (никакого steal/force-release). Ожидание нужно,
+      # потому что lease умершего прогона держит поток до TTL 2700s, а
+      # живые ревью освобождают потоки сами. Список потоков/моделей
+      # декларативен: fah.config.yml review.streams
       # (scripts/review_streams.py только читает его).
       #
       # Шаг стоит ПОСЛЕ выпуска App-токена: при исчерпании потоков или
@@ -438,6 +449,11 @@ jobs:
           FORCE_STREAM: ${{ steps.pr.outputs.force_stream }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          # Bounded ожидание capacity: шаг ждёт освободившийся поток, а не
+          # теряет прогон мгновенным exit 2. По исчерпании -- прежний fail.
+          WAIT_SECONDS: '600'
+          WAIT_INITIAL_SECONDS: '15'
+          WAIT_MAX_SECONDS: '120'
         run: |
           force_args=()
           if [ -n "$FORCE_STREAM" ]; then
@@ -450,7 +466,33 @@ jobs:
             --payload-stream "$PAYLOAD_STREAM" \
             --run-id "$RUN_ID" \
             --run-attempt "$RUN_ATTEMPT" \
+            --wait-seconds "$WAIT_SECONDS" \
+            --wait-initial "$WAIT_INITIAL_SECONDS" \
+            --wait-max "$WAIT_MAX_SECONDS" \
             "${force_args[@]}"
+
+      # Ожидание потока съедает время job'а, поэтому бюджет ревью
+      # уменьшается на фактически проспанное время (waited_seconds из
+      # lease-шага): pre-review + review остаются в конверте 1800s, job не
+      # растягивается. Пол 1320s сохраняет две полные LLM-попытки
+      # (2×600 + 60 резерва). Невалидный output -- явная ошибка, а не
+      # тихий полный бюджет.
+      - name: Fit review budget to lease wait
+        id: budget
+        env:
+          WAITED_SECONDS: ${{ steps.stream.outputs.waited_seconds }}
+          REVIEW_BUDGET_SECONDS: '1800'
+          REVIEW_MIN_BUDGET_SECONDS: '1320'
+        run: |
+          waited="${WAITED_SECONDS:-0}"
+          case "$waited" in
+            ''|*[!0-9]*) echo "error: invalid waited_seconds: $waited" >&2; exit 1 ;;
+          esac
+          budget=$((REVIEW_BUDGET_SECONDS - waited))
+          if [ "$budget" -lt "$REVIEW_MIN_BUDGET_SECONDS" ]; then
+            budget=$REVIEW_MIN_BUDGET_SECONDS
+          fi
+          echo "review_budget_seconds=$budget" >> "$GITHUB_OUTPUT"
 
       - name: Resolve FreeLLMAPI endpoint
         id: freellmapi_endpoint
@@ -681,7 +723,8 @@ jobs:
           NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
           NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
           REVIEW_MAX_ATTEMPTS: '2'
-          REVIEW_BUDGET_SECONDS: '1800'
+          # Бюджет с поправкой на ожидание потока (шаг Fit review budget).
+          REVIEW_BUDGET_SECONDS: ${{ steps.budget.outputs.review_budget_seconds }}
           REVIEW_LLM_TIMEOUT: '600'
           REVIEW_PUBLISH_RESERVE_SECONDS: '60'
           # e3 (VERIFY17_TIMEOUT_ANALYSIS): текст исключения для kind=error
