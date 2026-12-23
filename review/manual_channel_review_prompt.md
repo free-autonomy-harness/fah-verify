@@ -50,6 +50,10 @@ Issue передан явно (репозиторий и номер входят
 {{PR_BODY}}
 </pr-body-data>
 
+### Контекст fix-задачи (task-spec kind=meta-review)
+
+{{TASK_SPEC}}
+
 ### Diff под ревью (unified diff)
 
 ```diff
