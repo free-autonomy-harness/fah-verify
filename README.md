@@ -216,6 +216,16 @@ Review PR получает только имя через `secrets[steps.review-
 | резерв публикации, `REVIEW_PUBLISH_RESERVE_SECONDS` | `60` с | `60` с |
 | job timeout | `40` мин | — |
 
+Task-spec `kind=meta-review` (T130) передаётся ревьюеру как контекст:
+`--task-spec <inline JSON|путь к файлу|->`, default — env
+`META_REVIEW_TASK_SPEC`. Спека — тот же JSON-контракт T128, что у
+producer'а (`scripts/meta_review_task.py`), и валидируется против живого PR
+(`repo`/`pr`/`head_sha`/ветка, потолок `token_scope`): несовпадение или
+мусор — fail-closed, без тихого fallback. Спека попадает только в prompt
+как ДАННЫЕ: она не меняет режим, SHA, канал и не ослабляет гейт. Пусто —
+прежнее поведение без спеки. `meta-review.yml` пока спеку не передаёт:
+wiring подключается, когда dispatch начнёт присылать её в payload.
+
 Бюджеты workflow сейчас 1800/600/60 при job timeout 40 мин: 1800 с базовый
 бюджет цепочки, 600 с timeout попытки, 60 с резерв публикации, плюс
 FreeLLMAPI-роутер (Start ≤5 мин, Stop ≤1 мин). Шаг «Select review stream»

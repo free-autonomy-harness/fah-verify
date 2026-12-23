@@ -21,6 +21,10 @@ snapshot `memory/published.json` репозитория fah-work. PR несёт 
 
 {{PR_BODY}}
 
+### Контекст fix-задачи (task-spec kind=meta-review)
+
+{{TASK_SPEC}}
+
 ### Изменённые файлы (полный манифест по files API)
 
 {{FILES}}
