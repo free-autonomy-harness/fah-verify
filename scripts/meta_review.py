@@ -3819,6 +3819,14 @@ def _publish(
         if mode == MODE_MANUAL_CHANNEL
         else ("Issue" if mode in ("kernel", "target-register") else "Lesson")
     )
+    # Base SHA -- контракт reuse для merger'а (T133 PR-M2): строка ровно
+    # ``Base: <40 lowercase hex>`` в metadata-блоке ДО ``diff_truncated:``.
+    # Неизвестный/битый base не публикуется вовсе: пустая или чужая строка
+    # позволяла бы merger'у сопоставить reuse с неверным base.
+    base_sha = str(result.get("base_sha") or "")
+    base_line = (
+        f"Base: {base_sha}\n\n" if _EXACT_SHA_RE.fullmatch(base_sha) else ""
+    )
     stream_line = ""
     if isinstance(result.get("stream"), int):
         # Audit trail потока ревью: назначенный primary и упорядоченная
@@ -3865,6 +3873,7 @@ def _publish(
         summary=(
             f"{context_kind}: `{subject or 'unknown'}`\n\n"
             f"Verdict: `{verdict}`\n\n"
+            f"{base_line}"
             f"{stream_line}"
             f"diff_truncated: {str(bool(result.get('diff_truncated'))).lower()}\n\n"
             f"{fallback_line}"

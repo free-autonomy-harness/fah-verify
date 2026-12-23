@@ -1666,6 +1666,56 @@ class ReviewFlowTest(unittest.TestCase):
         self.assertEqual(gh.check_runs[0]["head_sha"], HEAD_SHA)
         self.assertNotEqual(gh.check_runs[0]["head_sha"], BASE_SHA)
 
+    def test_check_run_summary_publishes_base_sha_metadata(self) -> None:
+        # T133 PR-M2: merger переиспользует success только если Base-строка
+        # совпадает с текущим base SHA. Формат строки -- контракт: ровно
+        # ``Base: <40 lowercase hex>`` в metadata-блоке ДО diff_truncated.
+        for verdict in ("approve", "reject"):
+            with self.subTest(verdict=verdict):
+                gh = FakeGH()
+                llm, _ = self._llm(verdict, "причина вердикта")
+                meta_review.review_pull(
+                    gh,
+                    repo=REPO,
+                    pr_number=7,
+                    head_sha_hint=HEAD_SHA,
+                    review_api_key="secret",
+                    llm=llm,
+                )
+                summary = gh.check_runs[0]["summary"]
+                self.assertEqual(
+                    re.findall(r"^Base: ([0-9a-f]{40})$", summary, re.MULTILINE),
+                    [BASE_SHA],
+                )
+                self.assertLess(
+                    summary.index(f"Base: {BASE_SHA}"),
+                    summary.index("diff_truncated:"),
+                )
+
+    def test_check_run_summary_has_no_base_line_without_base_sha(self) -> None:
+        # Битый/пустой base не публикуется вовсе: merger не должен
+        # сопоставить reuse по пустой строке.
+        gh = FakeGH(pr=make_pr(base={"sha": "", "ref": "main"}))
+        llm, _ = self._llm("approve")
+        meta_review.review_pull(
+            gh, repo=REPO, pr_number=7, review_api_key="secret", llm=llm
+        )
+        self.assertNotIn("Base:", gh.check_runs[0]["summary"])
+
+    def test_post_failure_check_has_no_base_line(self) -> None:
+        # Fallback-путь без PR-контекста не выдумывает Base: reuse по нему
+        # невозможен (и не нужен -- вердикт failure).
+        gh = FakeGH()
+        meta_review.post_failure_check(
+            gh,
+            repo=REPO,
+            head_sha=HEAD_SHA,
+            reason="не удалось получить PR",
+            pr_number=7,
+            run_url="https://github.com/free-autonomy-harness/fah-verify/actions/runs/1",
+        )
+        self.assertNotIn("Base:", gh.check_runs[0]["summary"])
+
     def test_head_sha_mismatch_is_rejected(self) -> None:
         gh = FakeGH()
         llm, calls = self._llm("approve")
