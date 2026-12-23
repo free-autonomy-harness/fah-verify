@@ -365,12 +365,51 @@ jobs:
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
         run: python scripts/reviewer_app_identity.py
 
+      # T133 PR-V1 (идемпотентность meta-review): ДО выбора ключа/потока
+      # проверяем, нет ли на exact head SHA уже completed success check run'а
+      # `meta-review` от reviewer App с опубликованным Base текущего base SHA.
+      # Такой вердикт переиспользуется: поток не занимается, LLM не
+      # вызывается, шаг завершается success/no-op (skip=true). Это ровно
+      # reuse-контракт merger'а (PR-M2), поэтому merger никогда не получит
+      # проглоченный dispatch. Сбой чтения check-runs -- fail-closed (шаг
+      # красный, fallback failure), НЕ «прогона нет» и НЕ тихий skip:
+      # scripts/meta_review.py reuse_decision_for_pull.
+      - name: Reuse completed meta-review
+        id: reuse
+        # Ручной workflow_dispatch -- документированный тест-путь (force stream,
+        # approve/reject smoke): reuse не должен превращать его в no-op.
+        # Автоматический путь (repository_dispatch от merger/train) -- всегда.
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          # Чтение check runs PR-репозитория -- только App-токен ревьюера
+          # (у GITHUB_TOKEN fah-verify нет доступа к чужому репозиторию).
+          GH_TOKEN: ${{ steps.work.outputs.token }}
+          REPO: ${{ steps.pr.outputs.repo }}
+          PR: ${{ steps.pr.outputs.pr }}
+          HEAD_SHA: ${{ steps.pr.outputs.sha }}
+          VERIFY_REPO: ${{ github.repository }}
+          REVIEWER_APP_ID: ${{ vars.EXPECTED_REVIEWER_APP_ID }}
+        run: |
+          args=(
+            --skip-existing
+            --check-only
+            --repo "$REPO"
+            --pr "$PR"
+            --verify-repo "$VERIFY_REPO"
+            --reviewer-app-id "$REVIEWER_APP_ID"
+          )
+          if [ -n "$HEAD_SHA" ]; then
+            args+=(--head-sha "$HEAD_SHA")
+          fi
+          python scripts/meta_review.py "${args[@]}"
+
       # stream_lease.py выбирает потоки через review_streams.load_config,
       # а тот лениво импортирует PyYAML для чтения fah.config.yml (список
       # потоков/моделей). Без установки Select review stream падал с
       # exit 2 («PyYAML is required to read fah.config.yml»), и каждый
       # meta-review уходил в unavailable. Пин версии — requirements.txt.
       - name: Install review dependencies
+        if: steps.reuse.outputs.skip != 'true'
         run: python -m pip install -r requirements.txt
 
       # Reviewer-ключ: единый selector-формат scripts/nvidia_key.py по
@@ -388,6 +427,7 @@ jobs:
       # невозможен.
       - name: Select reviewer key (declarative chain)
         id: review-key
+        if: steps.reuse.outputs.skip != 'true'
         env:
           PR_NUMBER: ${{ steps.pr.outputs.pr }}
           # Явный override ревьюера приоритетнее; тоже отдаётся только именем.
@@ -442,6 +482,7 @@ jobs:
       # выпускается.
       - name: Select review stream
         id: stream
+        if: steps.reuse.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RUNS_REPO: ${{ github.repository }}
@@ -481,6 +522,7 @@ jobs:
       # ошибка, а не тихий полный бюджет.
       - name: Fit review budget to lease wait
         id: budget
+        if: steps.reuse.outputs.skip != 'true'
         env:
           WAITED_SECONDS: ${{ steps.stream.outputs.waited_seconds }}
           REVIEW_BUDGET_SECONDS: '1800'
@@ -696,6 +738,7 @@ jobs:
           echo "unified_key=$UNIFIED" >> "$GITHUB_OUTPUT"
       - name: Review PR
         id: review
+        if: steps.reuse.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
           # Reviewer-ключ: имя выбрал Select reviewer key по декларативной
@@ -888,7 +931,7 @@ jobs:
       # упал на import/интерпретаторе) — публикуем failure сами. Без ключа
       # approve невозможен в любом случае.
       - name: Fallback failure check run
-        if: always() && steps.review.outputs.check_posted != 'true'
+        if: always() && steps.reuse.outputs.skip != 'true' && steps.review.outputs.check_posted != 'true'
         env:
           GH_TOKEN: ${{ steps.work.outputs.token }}
           REPO: ${{ steps.pr.outputs.repo }}
@@ -939,6 +982,8 @@ jobs:
           CHANNEL_ID: ${{ steps.pr.outputs.channel_id }}
           STREAM: ${{ steps.stream.outputs.stream }}
           STREAM_SOURCE: ${{ steps.stream.outputs.stream_source }}
+          REUSE_SKIP: ${{ steps.reuse.outputs.skip }}
+          REUSE_REASON: ${{ steps.reuse.outputs.reason }}
         run: |
           {
             echo "## verify / meta-review"
@@ -947,6 +992,9 @@ jobs:
             echo "- head SHA: \`$HEAD_SHA\`"
             if [ -n "$CHANNEL_ID" ]; then
               echo "- channel: \`$CHANNEL_ID\`"
+            fi
+            if [ "$REUSE_SKIP" = "true" ]; then
+              echo "- reuse: \`skipped\` (\`$REUSE_REASON\`) -- поток и бюджет не расходовались"
             fi
             if [ -n "$STREAM" ]; then
               echo "- stream: \`$STREAM\` (\`$STREAM_SOURCE\`)"

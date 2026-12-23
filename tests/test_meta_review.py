@@ -124,6 +124,10 @@ class FakeGH:
         self.issue_calls: list[tuple[str, int]] = []
         self.check_runs: list[dict] = []
         self.comments: list[str] = []
+        # T133 PR-V1: страницы check runs exact SHA и сбой чтения.
+        self.check_run_pages: list[list[dict]] = []
+        self.check_run_error: Exception | None = None
+        self.check_run_calls: list[int] = []
 
     def get_pull(self, repo: str, number: int) -> dict:
         # Реальный pull payload всегда содержит changed_files; фейк держим
@@ -181,6 +185,19 @@ class FakeGH:
         if issue is None:
             raise meta_review.ReviewError(f"issue {number} not found")
         return issue
+
+    def get_check_runs(
+        self, repo: str, head_sha: str, *, page: int = 1, per_page: int = 100
+    ) -> dict:
+        self.check_run_calls.append(page)
+        if self.check_run_error is not None:
+            raise self.check_run_error
+        runs = (
+            self.check_run_pages[page - 1]
+            if page - 1 < len(self.check_run_pages)
+            else []
+        )
+        return {"total_count": len(runs), "check_runs": runs}
 
     def create_check_run(
         self,
@@ -2391,6 +2408,440 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(data["conclusion"], "failure")
         self.assertIn("channel_id", data["reasons"][0])
+
+
+VERIFY_REPO = "free-autonomy-harness/fah-verify"
+REVIEWER_APP_ID = 4242
+
+
+def make_review_check_run(**overrides: object) -> dict:
+    """Check run `meta-review` от reviewer App на exact SHA с Base в summary."""
+    run = {
+        "id": 100,
+        "name": "meta-review",
+        "head_sha": HEAD_SHA,
+        "status": "completed",
+        "conclusion": "success",
+        "app": {"id": REVIEWER_APP_ID},
+        "details_url": f"https://github.com/{VERIFY_REPO}/actions/runs/123456",
+        "output": {
+            "title": "meta-review: approve",
+            "summary": (
+                "Lesson: `lesson-1`\n\n"
+                "Verdict: `approve`\n\n"
+                f"Base: {BASE_SHA}\n\n"
+                "diff_truncated: false\n\n"
+                "model_attempts:\n- (none)\n\n- ok\n"
+            ),
+        },
+    }
+    run.update(overrides)
+    return run
+
+
+class ReviewReuseDecisionTest(unittest.TestCase):
+    """T133 PR-V1: skip только доказанного reuse, не ослабляя retry-классы."""
+
+    def _decide(self, runs: list, **overrides: object) -> meta_review.ReuseDecision:
+        options = {
+            "head_sha": HEAD_SHA,
+            "base_sha": BASE_SHA,
+            "reviewer_app_id": REVIEWER_APP_ID,
+            "verify_repo": VERIFY_REPO,
+        }
+        options.update(overrides)
+        return meta_review.review_reuse_decision(runs, **options)
+
+    def test_completed_success_with_matching_base_is_reused(self) -> None:
+        decision = self._decide([make_review_check_run()])
+        self.assertTrue(decision.skip)
+        self.assertEqual(decision.reason, "reused")
+        self.assertEqual(decision.check_run["id"], 100)
+        self.assertEqual(decision.head_sha, HEAD_SHA)
+        self.assertEqual(decision.base_sha, BASE_SHA)
+
+    def test_queued_and_in_progress_are_not_reused(self) -> None:
+        for status in ("queued", "in_progress"):
+            with self.subTest(status=status):
+                decision = self._decide(
+                    [make_review_check_run(status=status, conclusion=None)]
+                )
+                self.assertFalse(decision.skip)
+                self.assertEqual(
+                    decision.reason, f"latest-not-completed:{status}"
+                )
+
+    def test_completed_non_success_is_not_reused(self) -> None:
+        # Completed failure/reject/unavailable -- retry-классы merger'а:
+        # skip проглотил бы повтор, и merger ждал бы НОВЫЙ run до таймаута.
+        for conclusion in ("failure", "neutral", "cancelled", "timed_out", None):
+            with self.subTest(conclusion=conclusion):
+                decision = self._decide(
+                    [make_review_check_run(conclusion=conclusion)]
+                )
+                self.assertFalse(decision.skip)
+                self.assertTrue(
+                    decision.reason.startswith("latest-not-success:")
+                )
+
+    def test_newer_failure_is_not_hidden_by_older_success(self) -> None:
+        decision = self._decide(
+            [
+                make_review_check_run(id=100),
+                make_review_check_run(id=101, conclusion="failure"),
+            ]
+        )
+        self.assertFalse(decision.skip)
+        self.assertEqual(decision.reason, "latest-not-success:failure")
+
+    def test_only_reviewer_app_exact_name_and_sha_count(self) -> None:
+        foreign = (
+            make_review_check_run(app={"id": 7}),
+            make_review_check_run(app=None),
+            make_review_check_run(name="meta-review-stream-lease"),
+            make_review_check_run(head_sha="c" * 40),
+        )
+        for run in foreign:
+            with self.subTest(run=run):
+                decision = self._decide([run])
+                self.assertFalse(decision.skip)
+                self.assertEqual(decision.reason, "no-reviewer-run")
+
+    def test_base_line_contract(self) -> None:
+        cases = {
+            "missing": "Verdict: `approve`\n\ndiff_truncated: false\n",
+            "after-marker": f"diff_truncated: false\n\nBase: {BASE_SHA}\n",
+            "duplicate": (
+                f"Base: {BASE_SHA}\nBase: {BASE_SHA}\n\ndiff_truncated: false\n"
+            ),
+            "broken": "Base: not-a-sha\n\ndiff_truncated: false\n",
+        }
+        for name, summary in cases.items():
+            with self.subTest(name=name):
+                decision = self._decide(
+                    [
+                        make_review_check_run(
+                            output={"title": "x", "summary": summary}
+                        )
+                    ]
+                )
+                self.assertFalse(decision.skip)
+                self.assertEqual(decision.reason, "base-missing")
+
+    def test_base_mismatch_is_not_reused(self) -> None:
+        decision = self._decide([make_review_check_run()], base_sha="c" * 40)
+        self.assertFalse(decision.skip)
+        self.assertEqual(decision.reason, "base-mismatch")
+
+    def test_invalid_or_missing_base_sha_is_not_reused(self) -> None:
+        for base in ("", "not-a-sha", "B" * 40):
+            with self.subTest(base=base):
+                decision = self._decide(
+                    [make_review_check_run()], base_sha=base
+                )
+                self.assertFalse(decision.skip)
+                self.assertEqual(decision.reason, "base-sha-missing")
+
+    def test_details_url_must_be_reviewer_workflow_run(self) -> None:
+        for url in (
+            "",
+            "https://github.com/free-autonomy-harness/fah-work/actions/runs/1",
+            f"https://example.com/{VERIFY_REPO}/actions/runs/1",
+            f"https://github.com/{VERIFY_REPO}/actions/runs/not-a-number",
+        ):
+            with self.subTest(url=url):
+                decision = self._decide(
+                    [make_review_check_run(details_url=url)]
+                )
+                self.assertFalse(decision.skip)
+                self.assertEqual(decision.reason, "details-url-invalid")
+
+    def test_details_url_not_checked_without_verify_repo(self) -> None:
+        decision = self._decide(
+            [make_review_check_run(details_url="")], verify_repo=""
+        )
+        self.assertTrue(decision.skip)
+
+    def test_ambiguous_run_id_is_not_reused(self) -> None:
+        # Без числового id порядок runs недоказуем: свежий reject мог бы
+        # спрятаться за старым success.
+        decision = self._decide([make_review_check_run(id=None)])
+        self.assertFalse(decision.skip)
+        self.assertEqual(decision.reason, "ambiguous-run-id")
+
+    def test_invalid_inputs_fail_closed(self) -> None:
+        with self.assertRaises(meta_review.ReviewError):
+            self._decide([], head_sha="short")
+        for app_id in (0, -1, True, "42"):
+            with self.subTest(app_id=app_id), self.assertRaises(
+                meta_review.ReviewError
+            ):
+                self._decide([], reviewer_app_id=app_id)
+
+
+class ListMetaReviewCheckRunsTest(unittest.TestCase):
+    """Чтение check-runs: все страницы, bounded backoff, fail-closed."""
+
+    class _GH:
+        def __init__(self, pages: list, errors: list | None = None) -> None:
+            self.pages = list(pages)
+            self.errors = list(errors or [])
+            self.calls: list[int] = []
+
+        def get_check_runs(
+            self, repo: str, head_sha: str, *, page: int = 1, per_page: int = 100
+        ) -> dict:
+            self.calls.append(page)
+            if self.errors:
+                error = self.errors.pop(0)
+                if error is not None:
+                    raise error
+            return (
+                self.pages[page - 1]
+                if page - 1 < len(self.pages)
+                else {"total_count": 0, "check_runs": []}
+            )
+
+    def test_reads_all_pages(self) -> None:
+        gh = self._GH(
+            [
+                {"check_runs": [{"id": i} for i in range(100)]},
+                {"check_runs": [{"id": 100}]},
+            ]
+        )
+        runs = meta_review.list_meta_review_check_runs(
+            gh, REPO, HEAD_SHA, sleep_fn=lambda _s: None
+        )
+        self.assertEqual(len(runs), 101)
+        self.assertEqual(gh.calls, [1, 2])
+
+    def test_page_cap_fails_closed(self) -> None:
+        gh = self._GH(
+            [{"check_runs": [{"id": i} for i in range(100)]}]
+            * (meta_review.CHECK_RUN_LIST_MAX_PAGES + 1)
+        )
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.list_meta_review_check_runs(
+                gh, REPO, HEAD_SHA, sleep_fn=lambda _s: None
+            )
+
+    def test_malformed_payload_fails_closed(self) -> None:
+        for payload in (None, [], {"check_runs": "nope"}):
+            with self.subTest(payload=payload):
+                gh = self._GH([payload])
+                with self.assertRaises(meta_review.ReviewError):
+                    meta_review.list_meta_review_check_runs(
+                        gh, REPO, HEAD_SHA, sleep_fn=lambda _s: None
+                    )
+
+    def test_retryable_http_errors_backoff_then_succeed(self) -> None:
+        sleeps: list[float] = []
+        gh = self._GH(
+            [{"check_runs": []}],
+            [
+                meta_review.GitHubError(429, "rate", "/x"),
+                meta_review.GitHubError(503, "down", "/x"),
+            ],
+        )
+        runs = meta_review.list_meta_review_check_runs(
+            gh, REPO, HEAD_SHA, sleep_fn=sleeps.append
+        )
+        self.assertEqual(runs, [])
+        self.assertEqual(sleeps, [2.0, 4.0])
+        self.assertEqual(gh.calls, [1, 1, 1])
+
+    def test_non_retryable_http_error_fails_immediately(self) -> None:
+        sleeps: list[float] = []
+        gh = self._GH([], [meta_review.GitHubError(401, "auth", "/x")])
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.list_meta_review_check_runs(
+                gh, REPO, HEAD_SHA, sleep_fn=sleeps.append
+            )
+        self.assertEqual(sleeps, [])
+        self.assertEqual(gh.calls, [1])
+
+    def test_persistent_retryable_error_is_bounded(self) -> None:
+        sleeps: list[float] = []
+        gh = self._GH(
+            [],
+            [meta_review.GitHubError(500, "boom", "/x")]
+            * meta_review.CHECK_RUN_LIST_ATTEMPTS,
+        )
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.list_meta_review_check_runs(
+                gh, REPO, HEAD_SHA, sleep_fn=sleeps.append
+            )
+        self.assertEqual(sleeps, [2.0, 4.0])
+        self.assertEqual(len(gh.calls), meta_review.CHECK_RUN_LIST_ATTEMPTS)
+
+    def test_network_error_is_retried_payload_error_is_not(self) -> None:
+        sleeps: list[float] = []
+        try:
+            raise urllib.error.URLError("boom")
+        except urllib.error.URLError as cause:
+            network = meta_review.ReviewError("network error for /x")
+            network.__cause__ = cause
+        gh = self._GH([{"check_runs": []}], [network])
+        self.assertEqual(
+            meta_review.list_meta_review_check_runs(
+                gh, REPO, HEAD_SHA, sleep_fn=sleeps.append
+            ),
+            [],
+        )
+        self.assertEqual(sleeps, [2.0])
+
+        broken = self._GH([{"check_runs": "nope"}])
+        with self.assertRaises(meta_review.ReviewError):
+            meta_review.list_meta_review_check_runs(
+                broken, REPO, HEAD_SHA, sleep_fn=lambda _s: None
+            )
+        self.assertEqual(broken.calls, [1])
+
+
+class SkipExistingMainTest(unittest.TestCase):
+    """CLI --skip-existing: no-op success при reuse, fail-closed при сбое."""
+
+    def _run(
+        self, gh: FakeGH, argv: list[str], env: dict[str, str] | None = None
+    ) -> tuple[int, dict | None, dict[str, str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = str(Path(tmp) / "result.json")
+            output = Path(tmp) / "output"
+            output.write_text("", encoding="utf-8")
+            full_env = {
+                "GH_TOKEN": "t",
+                "REVIEW_API_KEY": "",
+                "GITHUB_OUTPUT": str(output),
+                "EXPECTED_REVIEWER_APP_ID": str(REVIEWER_APP_ID),
+                "VERIFY_REPO": VERIFY_REPO,
+            }
+            full_env.update(env or {})
+            with mock.patch.dict(
+                os.environ, full_env, clear=False
+            ), mock.patch.object(
+                meta_review, "GitHub", lambda token: gh
+            ), redirect_stdout(
+                io.StringIO()
+            ), redirect_stderr(
+                io.StringIO()
+            ):
+                rc = meta_review.main(argv + ["--out", out])
+            data = (
+                json.loads(Path(out).read_text(encoding="utf-8"))
+                if Path(out).exists()
+                else None
+            )
+            outputs = dict(
+                line.split("=", 1)
+                for line in output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+        return rc, data, outputs
+
+    def _gh(self, runs: list | None = None) -> FakeGH:
+        gh = FakeGH()
+        gh.check_run_pages = [list(runs or [])]
+        return gh
+
+    def _argv(self, *extra: str) -> list[str]:
+        return ["--repo", REPO, "--pr", "7", *extra]
+
+    def test_check_only_reports_skip_without_review_or_check_run(self) -> None:
+        gh = self._gh([make_review_check_run()])
+        rc, data, outputs = self._run(
+            gh, self._argv("--skip-existing", "--check-only")
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(outputs["skip"], "true")
+        self.assertEqual(outputs["reason"], "reused")
+        self.assertTrue(data["skip"])
+        self.assertEqual(data["reused_check_run_id"], 100)
+        # Поток/LLM/check run не тронуты: ревью не запускалось.
+        self.assertEqual(gh.check_runs, [])
+        self.assertEqual(gh.comments, [])
+        self.assertEqual(gh.check_run_calls, [1])
+
+    def test_check_only_reports_no_skip_without_reusable_run(self) -> None:
+        for runs in (
+            [],
+            [make_review_check_run(status="in_progress", conclusion=None)],
+            [make_review_check_run(conclusion="failure")],
+        ):
+            with self.subTest(runs=runs):
+                gh = self._gh(runs)
+                rc, data, outputs = self._run(
+                    gh, self._argv("--skip-existing", "--check-only")
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(outputs["skip"], "false")
+                self.assertFalse(data["skip"])
+                self.assertEqual(gh.check_runs, [])
+
+    def test_check_only_read_error_is_fail_closed(self) -> None:
+        gh = self._gh()
+        gh.check_run_error = meta_review.GitHubError(401, "auth", "/x")
+        rc, data, outputs = self._run(
+            gh, self._argv("--skip-existing", "--check-only")
+        )
+        self.assertEqual(rc, 2)
+        # Ни «нет прогона» (тихое ревью), ни «есть» (тихий skip): нет ни
+        # отчёта, ни skip-output; fallback workflow'а опубликует failure.
+        self.assertIsNone(data)
+        self.assertNotIn("skip", outputs)
+        self.assertEqual(gh.check_runs, [])
+
+    def test_skip_existing_full_mode_reuses_without_review(self) -> None:
+        gh = self._gh([make_review_check_run()])
+        rc, data, outputs = self._run(gh, self._argv("--skip-existing"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(outputs["skip"], "true")
+        self.assertEqual(data["verdict"], "skipped")
+        self.assertEqual(data["conclusion"], "success")
+        self.assertTrue(data["skipped"])
+        self.assertEqual(data["reused_check_run_id"], 100)
+        self.assertEqual(gh.check_runs, [])
+        self.assertEqual(gh.comments, [])
+
+    def test_skip_existing_full_mode_reviews_when_not_reusable(self) -> None:
+        gh = self._gh()
+        rc, data, outputs = self._run(gh, self._argv("--skip-existing"))
+        # Нет ключа -> прежний fail-closed unavailable-путь: ревью состоялось.
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["verdict"], "unavailable")
+        self.assertEqual(outputs["skip"], "false")
+        self.assertEqual(len(gh.check_runs), 1)
+
+    def test_head_changed_never_skips(self) -> None:
+        gh = self._gh([make_review_check_run()])
+        rc, data, outputs = self._run(
+            gh,
+            self._argv(
+                "--skip-existing", "--check-only", "--head-sha", "c" * 40
+            ),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(outputs["skip"], "false")
+        self.assertEqual(data["reason"], "head-changed")
+        # Check runs устаревшего SHA даже не читались.
+        self.assertEqual(gh.check_run_calls, [])
+
+    def test_check_only_requires_skip_existing(self) -> None:
+        gh = self._gh()
+        rc, data, outputs = self._run(gh, self._argv("--check-only"))
+        self.assertEqual(rc, 2)
+        self.assertIsNone(data)
+        self.assertEqual(outputs, {})
+
+    def test_skip_existing_requires_positive_app_id(self) -> None:
+        gh = self._gh()
+        rc, data, outputs = self._run(
+            gh,
+            self._argv("--skip-existing", "--check-only"),
+            env={"EXPECTED_REVIEWER_APP_ID": ""},
+        )
+        self.assertEqual(rc, 2)
+        self.assertIsNone(data)
+        self.assertEqual(outputs, {})
 
 
 KERNEL_REPO = "free-autonomy-harness/fah-core"

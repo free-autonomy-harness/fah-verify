@@ -234,6 +234,20 @@ Fail-closed: пустая reviewer-цепочка (`REVIEW_API_KEY` и NVIDIA Q2
 failure с причиной; fallback-шаг в workflow ставит failure, если скрипт не
 успел опубликовать check run.
 
+Идемпотентность (`--skip-existing`, T133 PR-V1): workflow-шаг «Reuse completed
+meta-review» ДО выбора ключа/потока читает check runs exact head SHA App-токеном
+ревьюера и переиспользует только самый свежий completed `success` run
+`meta-review` от reviewer App, чей `details_url` ведёт на run этого репозитория,
+а опубликованный в summary `Base: <sha>` (metadata-блок ДО `diff_truncated:`)
+равен текущему base SHA PR. Тогда поток не занимается, LLM не вызывается, шаг
+завершается success/no-op (`skip=true`). Это подмножество reuse-контракта
+merger'а (PR-M2): completed failure/reject/unavailable НЕ пропускаются, иначе
+потерялись бы retry-классы merger'а (`unavailable` — один повтор, `reject` —
+новый head). Сбой чтения check-runs — fail-closed: bounded повторы с backoff
+только для 403/429/5xx/сети, затем явная ошибка (не «прогона нет» и не skip без
+проверки). CLI: `--skip-existing` (с `--check-only` только фиксирует решение в
+`GITHUB_OUTPUT`/`--out`).
+
 Усечение diff — fail-closed контракт (`prepare_diff`, `MAX_DIFF_CHARS=200_000`
 не ослабляется): при превышении лимита подготовленный diff начинается с
 заголовка «... (diff обрезан / diff truncated: ...)» ДО содержимого и
