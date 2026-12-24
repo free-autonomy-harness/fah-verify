@@ -1051,7 +1051,7 @@ class MultiKeyTest(unittest.TestCase):
     def test_provider_limits_and_capacity_scale_with_keys(self) -> None:
         config = load_config()
         self.assertEqual(
-            provider_limits(config, env={}), {"nvidia": 1, "freellmapi": 1, "subq": 5}
+            provider_limits(config, env={}), {"nvidia": 5, "freellmapi": 1, "subq": 5}
         )
         self.assertEqual(provider_capacity({}, config), {"nvidia": 0, "freellmapi": 0, "subq": 0})
         self.assertEqual(
@@ -1074,7 +1074,7 @@ class MultiKeyTest(unittest.TestCase):
                 },
                 config,
             )["nvidia"],
-            3,
+            15,
         )
 
     def test_provider_capacity_ignores_subq_key_1(self) -> None:
@@ -1096,10 +1096,10 @@ class MultiKeyTest(unittest.TestCase):
             ),
             {"nvidia": 0, "freellmapi": 0, "subq": 10},
         )
-        # NVIDIA _1 легитимен: 1 ключ × лимит 1.
+        # NVIDIA _1 легитимен: 1 ключ × лимит 5.
         self.assertEqual(
             provider_capacity({"NVIDIA_API_KEY_1": "q1"}, config)["nvidia"],
-            1,
+            5,
         )
 
     def test_key_index_start_is_declarative(self) -> None:
@@ -1132,7 +1132,7 @@ class MultiKeyTest(unittest.TestCase):
         # Единое имя env-override: HARNESS_KEY_LIMIT_<PROVIDER>.
         self.assertEqual(
             provider_limits(config, env={"HARNESS_KEY_LIMIT_SUBQ": "7"}),
-            {"nvidia": 1, "freellmapi": 1, "subq": 7},
+            {"nvidia": 5, "freellmapi": 1, "subq": 7},
         )
         self.assertEqual(
             provider_capacity(
@@ -1189,7 +1189,7 @@ class MultiKeyTest(unittest.TestCase):
     def test_stream_key_limits_declarative(self) -> None:
         self.assertEqual(
             stream_key_limits(default_streams(), load_config(), env={}),
-            {"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1, "FREELLMAPI_KEY": 1},
+            {"REVIEW_API_KEY": 5, "NVIDIA_API_KEY_2": 5, "FREELLMAPI_KEY": 1},
         )
 
     def test_validate_streams_rejects_non_canonical_key_index(self) -> None:
@@ -1250,7 +1250,7 @@ class MultiKeyTest(unittest.TestCase):
                 config,
                 env={},
             ),
-            {"NVIDIA_API_KEY_1": 1},
+            {"NVIDIA_API_KEY_1": 5},
         )
         # Неизвестное семейство не получает лимит по маршруту потока.
         with self.assertRaises(StreamConfigError):
@@ -1360,7 +1360,7 @@ class MultiKeyTest(unittest.TestCase):
             streams, load_config(), identity=identity, env=env
         )
         # Sorted-представитель группы: NVIDIA_API_KEY_2 < REVIEW_API_KEY.
-        self.assertEqual(limits, {"NVIDIA_API_KEY_2": 1})
+        self.assertEqual(limits, {"NVIDIA_API_KEY_2": 5})
         # Failover-цепочка тоже не повторяет один ключ под двумя именами.
         self.assertEqual(
             key_failover_chain(streams, [1, 2], identity=identity),
@@ -1373,14 +1373,14 @@ class MultiKeyTest(unittest.TestCase):
         # Без identity оба имени дают по лимиту (2×) — регресс-якорь.
         self.assertEqual(
             stream_key_limits(streams, load_config(), env={}),
-            {"REVIEW_API_KEY": 1, "NVIDIA_API_KEY_2": 1},
+            {"REVIEW_API_KEY": 5, "NVIDIA_API_KEY_2": 5},
         )
         # Занятость lease'а на alias-имя схлопывается в ту же identity:
         # второй поток на alias-ключе недоступен.
-        leases = [{"stream": 1, "key_env": "REVIEW_API_KEY"}]
+        leases = [{"stream": 1, "key_env": "REVIEW_API_KEY"}] * 5
         self.assertEqual(
             busy_key_counts(leases, streams, identity=identity),
-            {"NVIDIA_API_KEY_2": 1},
+            {"NVIDIA_API_KEY_2": 5},
         )
         with self.assertRaises(StreamCapacityError):
             select_stream(

@@ -10,9 +10,9 @@ providers:
     # NVIDIA нумеруется с _1: NVIDIA_API_KEY_1 легитимен (Q1/Q2).
     key_index_start: 1
     queue: service
-    # Решение владельца 2026-12-19: 1 задача на NVIDIA-ключ.
+    # Решение владельца 2026-12-24: 5 задач на NVIDIA-ключ (Nemotron безлимитный).
     # Единое имя лимита; env-override: HARNESS_KEY_LIMIT_NVIDIA.
-    limit: 1
+    limit: 5
 
   freellmapi:
     # OpenAI-compatible роутер (маршрут-резерв потоков, модель auto).
