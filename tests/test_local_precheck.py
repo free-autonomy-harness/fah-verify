@@ -569,6 +569,78 @@ class GitHubApiErrorTest(unittest.TestCase):
         self.assertIn("***", text)
         self.assertTrue(text.startswith("local_precheck: error: "), text)
 
+    def test_indexed_and_extra_env_secrets_are_redacted(self) -> None:
+        # Автосбор секретов из os.environ: *_TOKEN, *_KEY, *_SECRET,
+        # *_PRIVATE_KEY и индексированные *_<DIGITS>; несекретный FOO_BAR_1
+        # не трогается.
+        env_secrets = {
+            "NVIDIA_API_KEY_2": "nvidia-val-2-secret",
+            "SUBQ_API_KEY_2": "subq-val-2-secret",
+            "VERIFY_NVIDIA_API_KEY": "verify-nvidia-secret",
+            "FREELLMAPI_KEY": "freellmapi-secret-val",
+            "CUSTOM_TOKEN_3": "custom-tok-3-secret",
+            "APP_PRIVATE_KEY": "app-priv-key-secret",
+            "MY_SECRET_16": "my-secret-16-val",
+        }
+        non_secret = "non-secret-foo-bar-1"
+        exc = local_precheck.mr.ReviewError(
+            " / ".join([*env_secrets.values(), non_secret])
+        )
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                os,
+                "environ",
+                {
+                    "GH_TOKEN": "dummy-token",
+                    "FOO_BAR_1": non_secret,
+                    **env_secrets,
+                },
+            ),
+            mock.patch.object(local_precheck.mr, "review_pull", side_effect=exc),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+        self.assertEqual(rc, 2)
+        text = err.getvalue()
+        for val in env_secrets.values():
+            self.assertNotIn(val, text)
+        self.assertIn(non_secret, text)
+        self.assertIn("***", text)
+
+    def test_redact_longest_first_and_shape_patterns(self) -> None:
+        # Longest-first не оставляет хвост более длинного секрета;
+        # shape-паттерны редактируются даже без записи в os.environ,
+        # без ложных срабатываний на обычные слова вроде task-1234.
+        short_secret = "shared-prefix-val"
+        long_secret = "shared-prefix-val-suffix"
+        text_in = (
+            f"long={long_secret} short={short_secret} "
+            "nv=nvapi-AbCd1234 sk=sk-XyZ98765 "
+            "gh=ghp_AbCdEfGh12345678 pat=github_pat_AbCdEfGh_12345678 "
+            "ok=task-1234 keep=visible-non-secret"
+        )
+        with mock.patch.object(
+            os,
+            "environ",
+            {
+                "NVIDIA_API_KEY": short_secret,
+                "NVIDIA_API_KEY_2": long_secret,
+                "FOO_BAR_1": "visible-non-secret",
+            },
+        ):
+            redacted = local_precheck._redact(text_in)
+        self.assertNotIn(long_secret, redacted)
+        self.assertNotIn(short_secret, redacted)
+        self.assertNotIn("-suffix", redacted)
+        self.assertNotIn("nvapi-", redacted)
+        self.assertNotIn("sk-XyZ98765", redacted)
+        self.assertNotIn("ghp_", redacted)
+        self.assertNotIn("github_pat_", redacted)
+        self.assertIn("task-1234", redacted)
+        self.assertIn("visible-non-secret", redacted)
+
 
 class SurrogateOutputTest(unittest.TestCase):
     class StrictUtf8Stream(io.StringIO):
