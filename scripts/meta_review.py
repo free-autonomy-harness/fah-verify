@@ -2322,6 +2322,151 @@ def _oversized_file_info_section(
     return "\n".join(out)
 
 
+_UNIFIED_HUNK_HEADER_RE = re.compile(
+    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"
+)
+
+
+def _modified_hunk_header(
+    old_first: int, old_count: int, new_first: int, new_count: int, suffix: str
+) -> str:
+    """Заголовок hunk'а с явными пересчитанными диапазонами.
+
+    ``*_first`` — 1-based номер первой строки стороны в отрезке. Непустой
+    диапазон начинается с неё; пустой адресуется строке перед вставкой
+    (git-норма), поэтому старт на единицу меньше (clamp на 0 для пустой
+    base/head стороны). ``suffix`` (контекст после ``@@``) сохраняется как
+    был: при нарезке hunk'а на отрезки он остаётся верным описанием места.
+    """
+    old_start = old_first if old_count else max(old_first - 1, 0)
+    new_start = new_first if new_count else max(new_first - 1, 0)
+    return f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{suffix}"
+
+
+def _modified_diff_batches(
+    unified: list[str],
+    *,
+    max_chars: int = CHUNK_MAX_CHARS,
+    max_batches: int = MAX_FORCED_CHUNKS,
+) -> list[str] | None:
+    """Нарезать unified diff modified-файла на батчи строк ≤ ``max_chars``.
+
+    Полный base-vs-head diff больше MAX_DIFF_CHARS, но его можно честно
+    разбить: каждая строка диффа сохраняется в исходном порядке, каждый
+    батч повторяет file-header и получает пересчитанные заголовки
+    ``@@ -o,n +h,m @@`` для своих отрезков hunk'ов (номера строк и counts
+    соответствуют ровно строкам этого батча). None — честный батчинг
+    невозможен, вызывающий остаётся на info/incomplete пути (fail-closed):
+    одиночная строка с заголовками не влезает в MAX_DIFF_CHARS, батчей
+    больше ``max_batches`` (force_full-план их не отревьюит) или diff не
+    распознан как unified.
+
+    Батчи самодостаточны (file-header повторён в каждом), поэтому один файл
+    легально попадает в несколько чанков: scope-блок помечает его текущим
+    фрагментом, а CODE_MAP перечисляет hunk'и каждого батча со своими
+    честными якорями.
+    """
+    header_lines: list[str] = []
+    index = 0
+    while index < len(unified) and not unified[index].startswith("@@"):
+        header_lines.append(unified[index])
+        index += 1
+    if not header_lines or index == len(unified):
+        return None
+    header_text = "\n".join(header_lines)
+    batches: list[str] = []
+    current: list[str] = [header_text]
+    current_len = len(header_text)
+    header_index: int | None = None
+    old_first = new_first = old_count = new_count = 0
+    old_pos = new_pos = 0
+    suffix = ""
+
+    def flush() -> None:
+        nonlocal current, current_len, header_index
+        batches.append("\n".join(current))
+        current = [header_text]
+        current_len = len(header_text)
+        header_index = None
+
+    for line in unified[index:]:
+        match = _UNIFIED_HUNK_HEADER_RE.match(line)
+        if match is not None:
+            # old_pos/new_pos -- 1-based номера СЛЕДУЮЩИХ строк сторон.
+            # У пустого диапазона заголовок адресует строку перед вставкой,
+            # поэтому следующая строка стороны на единицу больше.
+            old_pos = int(match.group(1))
+            if match.group(2) is not None and int(match.group(2)) == 0:
+                old_pos += 1
+            new_pos = int(match.group(3))
+            if match.group(4) is not None and int(match.group(4)) == 0:
+                new_pos += 1
+            suffix = match.group(5)
+            header_index = None
+            continue
+        if line.startswith("\\"):
+            # Маркер «No newline at end of file»: не расходует строки и
+            # приклеивается к предыдущей строке того же батча.
+            if header_index is None:
+                continue
+            current.append(line)
+            current_len += 1 + len(line)
+            continue
+        if line.startswith("-"):
+            add_old, add_new = 1, 0
+        elif line.startswith("+"):
+            add_old, add_new = 0, 1
+        elif line.startswith(" ") or line == "":
+            add_old, add_new = 1, 1
+        else:
+            # Не unified-строка: честные counts не гарантировать — fail-closed.
+            return None
+        if header_index is not None:
+            candidate = _modified_hunk_header(
+                old_first,
+                old_count + add_old,
+                new_first,
+                new_count + add_new,
+                suffix,
+            )
+            delta = (
+                len(candidate) - len(current[header_index]) + 1 + len(line)
+            )
+            if current_len + delta > max_chars:
+                flush()
+        if header_index is None:
+            # Старт отрезка фиксируется по номеру первой строки КАЖДОЙ
+            # стороны: односторонняя первая строка не сдвигает старт другой
+            # стороны, если позже в отрезок войдут её строки.
+            old_first = old_pos
+            new_first = new_pos
+            old_count = new_count = 0
+            current.append(
+                _modified_hunk_header(old_first, 0, new_first, 0, suffix)
+            )
+            current_len += 1 + len(current[-1])
+            header_index = len(current) - 1
+        old_count += add_old
+        new_count += add_new
+        new_header = _modified_hunk_header(
+            old_first, old_count, new_first, new_count, suffix
+        )
+        current_len += (
+            len(new_header) - len(current[header_index]) + 1 + len(line)
+        )
+        current[header_index] = new_header
+        current.append(line)
+        old_pos += add_old
+        new_pos += add_new
+    if header_index is not None:
+        batches.append("\n".join(current))
+    if not batches or len(batches) > max_batches:
+        return None
+    if any(len(batch) > MAX_DIFF_CHARS for batch in batches):
+        return None
+    return batches
+
+
 def _modified_file_sections(
     path: str,
     base_text: str,
@@ -2334,9 +2479,14 @@ def _modified_file_sections(
     Если head-blob доступен и полный unified diff помещается в
     MAX_DIFF_CHARS — честный diff base vs head (одна секция; чанковая
     группировка сделает её oversized-чанком при необходимости), ``complete
-    = True``. Иначе — секция-информация с размерами, причиной недоступности
-    head (``head_error``) и крайними строками; это НЕ покрытие файла:
-    ``complete = False`` (fail-closed, approve при таком файле запрещён).
+    = True``. Если diff больше MAX_DIFF_CHARS, но честно режется на батчи
+    строк (каждый ≤ CHUNK_MAX_CHARS, со своим file-header и пересчитанными
+    ``@@``-заголовками) — несколько секций, ``complete = True``: все строки
+    файла покрыты. Иначе (head недоступен, одиночная строка не влезает в
+    MAX_DIFF_CHARS, батчей больше лимита force_full-плана) — секция-
+    информация с размерами, причиной недоступности head (``head_error``) и
+    крайними строками; это НЕ покрытие файла: ``complete = False``
+    (fail-closed, approve при таком файле запрещён).
     """
     if head_text is None:
         return [
@@ -2361,7 +2511,16 @@ def _modified_file_sections(
     )
     if len(section) <= MAX_DIFF_CHARS:
         return [section], True
-    return [_oversized_file_info_section(path, base_text, head_text)], False
+    batches = _modified_diff_batches(
+        [
+            f"diff --git {_quote_git_path('a/' + path)} "
+            f"{_quote_git_path('b/' + path)}"
+        ]
+        + unified
+    )
+    if batches is None:
+        return [_oversized_file_info_section(path, base_text, head_text)], False
+    return batches, True
 
 
 def _fetch_base_blob_text(
