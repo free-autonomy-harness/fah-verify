@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.nvidia_key import (
+    bounded_secret_values,
     main,
     numbered_family_names,
     review_key_chain,
@@ -125,6 +126,70 @@ class NvidiaKeyConfigTest(unittest.TestCase):
         self.assertEqual(
             select_secret_name({}, secrets, "service"), "NVIDIA_API_KEY_4"
         )
+
+    def test_non_ascii_digits_are_rejected_by_selector(self) -> None:
+        with self.assertRaises(ValueError):
+            select_secret_name(
+                {},
+                {"NVIDIA_API_KEY_²": "superscript", "NVIDIA_API_KEY_٢": "arabic"},
+                "service",
+            )
+        self.assertEqual(
+            select_secret_name(
+                {},
+                {
+                    "NVIDIA_API_KEY_²": "superscript",
+                    "NVIDIA_API_KEY_٢": "arabic",
+                    "NVIDIA_API_KEY_4": "four",
+                },
+                "service",
+            ),
+            "NVIDIA_API_KEY_4",
+        )
+
+    def test_bounded_secret_values_includes_config_provider_secrets_and_checks_queue(self) -> None:
+        env = {
+            "CUSTOM_NVIDIA_SECRET": "custom-nvidia",
+            "CUSTOM_OTHER_SECRET": "custom-other",
+            "UNRELATED_SECRET": "must-not-be-read",
+        }
+        config_service = {
+            "providers": {
+                "nvidia": {"secret": "CUSTOM_NVIDIA_SECRET", "queue": "service"},
+                "other": {"secret": "CUSTOM_OTHER_SECRET"},
+            }
+        }
+        self.assertEqual(
+            bounded_secret_values(env, config_service, queue="service"),
+            {
+                "CUSTOM_NVIDIA_SECRET": "custom-nvidia",
+                "CUSTOM_OTHER_SECRET": "custom-other",
+            },
+        )
+        # При несовпадении providers.nvidia.queue с целевой очередью секрет не берётся.
+        self.assertEqual(
+            bounded_secret_values(env, config_service, queue="issue"),
+            {"CUSTOM_OTHER_SECRET": "custom-other"},
+        )
+
+    def test_main_uses_custom_nvidia_secret_from_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fah.config.yml"
+            path.write_text(
+                "providers:\n  nvidia:\n    secret: CUSTOM_NVIDIA_SECRET\n    queue: service\n",
+                encoding="utf-8",
+            )
+            env = {
+                "CUSTOM_NVIDIA_SECRET": "custom-q2",
+                "NVIDIA_API_KEY_2": "two",
+                "UNRELATED_SECRET": "must-not-be-read",
+            }
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+                "sys.argv",
+                ["nvidia_key.py", "--queue", "service", "--config", str(path)],
+            ), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(main(), 0)
+        self.assertEqual(stdout.getvalue().strip(), "CUSTOM_NVIDIA_SECRET")
 
     def test_main_empty_q2_fails_closed_without_q1_and_hides_values(self) -> None:
         env = {"NVIDIA_API_KEY": "q1-value", "NVIDIA_API_KEY_1": "odd-value"}
