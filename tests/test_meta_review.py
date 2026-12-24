@@ -1507,6 +1507,11 @@ class LegacyPromptSinglePassTest(unittest.TestCase):
             "T" * meta_review.MAX_TITLE_CHARS
             + "\n"
             + "B" * meta_review.MAX_BODY_CHARS
+            + "\n\n[PR body truncated: показаны первые "
+            + str(meta_review.MAX_BODY_CHARS)
+            + " из "
+            + str(len(body))
+            + " символов; остаток тела не передан]"
         )
         prompts = {
             "build_prompt": meta_review.build_prompt(
@@ -1536,7 +1541,10 @@ class LegacyPromptSinglePassTest(unittest.TestCase):
         }
         for name, prompt in prompts.items():
             with self.subTest(builder=name):
-                self.assertEqual(prompt, expected)
+                # Хвост тела не передан, усечение помечено явно.
+                self.assertTrue(prompt.startswith(expected))
+                self.assertNotIn("B" * (meta_review.MAX_BODY_CHARS + 1), prompt)
+                self.assertIn("ТЕЛО PR УСЕЧЕНО ДЛЯ PROMPT'А", prompt)
 
 
 class GuardTest(unittest.TestCase):
@@ -3962,6 +3970,7 @@ class ManualChannelModeTest(unittest.TestCase):
         self.assertNotIn("T" * (meta_review.MAX_TITLE_CHARS + 1), prompt)
         self.assertIn("B" * meta_review.MAX_BODY_CHARS, prompt)
         self.assertNotIn("B" * (meta_review.MAX_BODY_CHARS + 1), prompt)
+        self.assertIn("[PR body truncated:", prompt)
 
     def test_manual_review_uses_real_pr_title_and_body(self) -> None:
         title = "feat: нестандартный «ё» & <tag> — 🚀"

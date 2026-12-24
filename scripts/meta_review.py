@@ -2518,6 +2518,57 @@ def synthesize_missing_patch_sections(
     )
 
 
+def _bounded_body(body: str) -> str:
+    """PR body для prompt'а: обрезка по MAX_BODY_CHARS с явным маркером.
+
+    Молчаливое усечение скрывало от ревьюера хвост тела: он реджектил
+    «неоговорённые изменения», хотя обоснование было в отсечённой части
+    (issue #398, reject #970/#998/#1010). Маркер делает усечение фактом,
+    видимым в prompt'е; сам лимит не меняется.
+    """
+    text = str(body or "")
+    if len(text) <= MAX_BODY_CHARS:
+        return text
+    return (
+        text[:MAX_BODY_CHARS]
+        + f"\n\n[PR body truncated: показаны первые {MAX_BODY_CHARS} "
+        f"из {len(text)} символов; остаток тела не передан]"
+    )
+
+
+def _body_truncation_note(body: str) -> str:
+    """Note о усечённом теле PR или "" (тело влезло целиком).
+
+    Ревьюер не должен реджектить только за «изменение не описано в теле»:
+    описание могло быть в отсечённой части. Остальные проверки не
+    ослабляются, approve сам по себе не выдаётся.
+    """
+    text = str(body or "")
+    if len(text) <= MAX_BODY_CHARS:
+        return ""
+    return (
+        "---\n"
+        f"ТЕЛО PR УСЕЧЕНО ДЛЯ PROMPT'А: показаны первые {MAX_BODY_CHARS} "
+        f"из {len(text)} символов, хвост не передан.\n"
+        "Не ставь reject только за «изменение не описано в теле»: обоснование "
+        "могло быть в отсечённой части. Если без хвоста тела нельзя проверить "
+        "обоснованность изменения, укажи это в reasons и запроси полное тело PR. "
+        "Все остальные проверки действуют без ослабления: реальные проблемы "
+        "diff'а (безопасность, корректность, тесты, минимальность) — reject."
+    )
+
+
+def _render_review_prompt(
+    template: str, values: dict[str, str], *, body: str
+) -> str:
+    """render_prompt + note об усечении тела PR (если оно было усечено)."""
+    prompt = render_prompt(template, values)
+    note = _body_truncation_note(body)
+    if note:
+        prompt = _insert_prompt_note(prompt, note)
+    return prompt
+
+
 def build_prompt(
     template: str,
     *,
@@ -2537,13 +2588,13 @@ def build_prompt(
         "DIFF": diff_text,
         "CODE_MAP": _code_map_value(diff_text),
         "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-        "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+        "PR_BODY": _bounded_body(body),
     }
     # files=None — legacy-вызов без манифеста: {{FILES}} остаётся неизвестным
     # плейсхолдером (как в render_prompt), а не заменяется молча пустотой.
     if files is not None:
         values["FILES"] = format_files_manifest(files)
-    return render_prompt(template, values)
+    return _render_review_prompt(template, values, body=body)
 
 
 def build_kernel_prompt(
@@ -2566,11 +2617,11 @@ def build_kernel_prompt(
         "DIFF": diff_text,
         "CODE_MAP": _code_map_value(diff_text),
         "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-        "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+        "PR_BODY": _bounded_body(body),
     }
     if files is not None:
         values["FILES"] = format_files_manifest(files)
-    return render_prompt(template, values)
+    return _render_review_prompt(template, values, body=body)
 
 
 def build_target_register_prompt(
@@ -2594,12 +2645,12 @@ def build_target_register_prompt(
         "DIFF": diff_text,
         "CODE_MAP": _code_map_value(diff_text),
         "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-        "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+        "PR_BODY": _bounded_body(body),
         "ALIAS": alias,
     }
     if files is not None:
         values["FILES"] = format_files_manifest(files)
-    return render_prompt(template, values)
+    return _render_review_prompt(template, values, body=body)
 
 
 def build_manual_channel_prompt(
@@ -2634,7 +2685,7 @@ def build_manual_channel_prompt(
         issue_text = issue_text[:MAX_LESSON_CHARS] + "\n... (обрезано)"
     diff_text, _truncated = _resolve_prepared_diff(diff, diff_truncated)
     files_text = format_files_manifest(files)
-    return render_prompt(
+    return _render_review_prompt(
         template,
         {
             "CHANNEL_ID": str(channel_id or "")[:64],
@@ -2644,8 +2695,9 @@ def build_manual_channel_prompt(
             "DIFF": diff_text,
             "CODE_MAP": _code_map_value(diff_text),
             "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-            "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+            "PR_BODY": _bounded_body(body),
         },
+        body=body,
     )
 
 
