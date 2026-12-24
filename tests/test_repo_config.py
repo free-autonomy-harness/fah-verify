@@ -79,6 +79,26 @@ class RepoAnchorPinTest(unittest.TestCase):
                 {"owner": review_streams.REPO_ANCHOR["owner"], "repos": bad}
             )
 
+    def test_normalize_repo_aliases(self) -> None:
+        cfg = {
+            "owner": review_streams.REPO_ANCHOR["owner"],
+            "repos": dict(review_streams.REPO_ANCHOR["repos"]),
+            "repo_aliases": {
+                "free-autonomy-harness/fah-manage-settings-old": "manage",
+                "harness-core": "core",
+            },
+        }
+        self.assertEqual(
+            review_streams.normalize_repo("free-autonomy-harness/fah-manage-settings-old", cfg),
+            "free-autonomy-harness/fah-manage-settings",
+        )
+        self.assertEqual(review_streams.normalize_repo("harness-core", cfg), "free-autonomy-harness/fah-core")
+        self.assertEqual(review_streams.normalize_repo("owner/fain", cfg), "owner/fain")
+        self.assertTrue(review_streams.same_repo("harness-core", "free-autonomy-harness/fah-core", cfg))
+        bad = dict(cfg, repo_aliases={"free-autonomy-harness/old": "no-such-role"})
+        with self.assertRaises(StreamConfigError):
+            review_streams.normalize_repo("free-autonomy-harness/old", bad)
+
 
 if __name__ == "__main__":
     unittest.main()
