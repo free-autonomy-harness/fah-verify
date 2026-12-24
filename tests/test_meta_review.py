@@ -3776,6 +3776,48 @@ def make_manual_pr(**overrides: object) -> dict:
     return pr
 
 
+def make_policy_manifest(
+    *,
+    channel_id: str = "fah-shell-7",
+    repository: str = MANUAL_REPO,
+    head_ref: str = "manual/leaf-1",
+    pr: int = 7,
+    audit_head: str = "",
+) -> str:
+    """policy-блок канала в формате channel_gen (audit-комментарий опционален)."""
+    comment = (
+        f"    # Verified head {audit_head}; native test=success.\n"
+        if audit_head
+        else ""
+    )
+    return (
+        "version: 1\nowner: free-autonomy-harness\nchannels:\n"
+        f"  {channel_id}:\n"
+        f"{comment}"
+        "    enabled: true\n"
+        f"    repository: {repository}\n"
+        "    base_ref: main\n"
+        f"    head_ref: {head_ref}\n"
+        f"    pr: {pr}\n"
+        "    native_checks: [test]\n"
+        "    issue: null\n"
+        "    issue_repo: null\n"
+        "    allowed_paths: null\n"
+    )
+
+
+def make_policy_diff(text: str, path: str = "manual-dev-channels.yml") -> str:
+    """Unified diff, где policy-файл целиком добавлен."""
+    lines = text.splitlines()
+    body = "".join(f"+{line}\n" for line in lines)
+    return (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        f"@@ -1,0 +1,{len(lines)} @@\n" + body
+    )
+
+
 class ManualChannelModeTest(unittest.TestCase):
     """Manual-channel включается только явным mode и не угадывает задачу."""
 
@@ -3917,6 +3959,55 @@ class ManualChannelModeTest(unittest.TestCase):
         self.assertIn("- tests/test_lab.py", prompt)
         self.assertIn("<issue-data", prompt)
         self.assertIn("<pr-body-data", prompt)
+
+    def test_self_policy_block_audit_head_is_non_authoritative(self) -> None:
+        # Self-блок пишется до коммита: stale Verified head не reject, но
+        # ревьюер получает явную пометку audit-only.
+        manifest = make_policy_manifest(audit_head="b" * 40)
+        gh = self._gh(
+            files=["manual-dev-channels.yml"], diff=make_policy_diff(manifest)
+        )
+        llm, calls = self._llm("approve")
+        result = self._review(
+            gh, llm, requested_mode="manual-channel", channel_id="fah-shell-1"
+        )
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("audit only", calls[0]["prompt"])
+        self.assertTrue(result["policy_audit_notes"])
+
+    def test_non_self_policy_block_audit_head_mismatch_rejects(self) -> None:
+        manifest = make_policy_manifest(
+            head_ref="other/branch", audit_head="b" * 40
+        )
+        gh = self._gh(
+            files=["manual-dev-channels.yml"], diff=make_policy_diff(manifest)
+        )
+        llm, calls = self._llm("approve")
+        result = self._review(
+            gh, llm, requested_mode="manual-channel", channel_id="fah-shell-1"
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertIn("policy audit head mismatch", " ".join(result["reasons"]))
+
+    def test_audit_comment_cannot_replace_exact_head_check(self) -> None:
+        # Audit head совпадает с live head, но dispatch устарел: exact-head
+        # проверка PR по-прежнему жёсткая, LLM не вызывается.
+        manifest = make_policy_manifest(audit_head=HEAD_SHA)
+        gh = self._gh(
+            files=["manual-dev-channels.yml"], diff=make_policy_diff(manifest)
+        )
+        llm, calls = self._llm("approve")
+        result = self._review(
+            gh,
+            llm,
+            requested_mode="manual-channel",
+            channel_id="fah-shell-1",
+            head_sha_hint="c" * 40,
+        )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
 
     def test_build_manual_channel_prompt_substitutes_real_title_and_body(self) -> None:
         template = (
@@ -4165,6 +4256,68 @@ def parse_hunk_counts(text: str) -> list[tuple[int, int, int, int]]:
     if current is not None:
         hunks.append(tuple(current))  # type: ignore[arg-type]
     return hunks
+
+
+class PolicyAuditHeadTest(unittest.TestCase):
+    """Verified head policy-блока: self audit не строгий, обычный блок -- да."""
+
+    def _problems(
+        self,
+        *,
+        head_ref: str = "manual/leaf-1",
+        exact_head: str = HEAD_SHA,
+        **kwargs,
+    ):
+        blocks = meta_review.parse_policy_audit_blocks(
+            make_policy_manifest(**kwargs).splitlines()
+        )
+        return meta_review.policy_audit_head_problems(
+            blocks,
+            repo=MANUAL_REPO,
+            pr_number=7,
+            head_ref=head_ref,
+            exact_head=exact_head,
+        )
+
+    def test_self_block_with_older_audit_head_is_ok(self) -> None:
+        blocking, notes = self._problems(audit_head="b" * 40)
+        self.assertEqual(blocking, [])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("audit only", notes[0])
+
+    def test_non_self_block_with_mismatched_head_is_blocking(self) -> None:
+        blocking, notes = self._problems(
+            head_ref="other/branch", audit_head="b" * 40
+        )
+        self.assertEqual(len(blocking), 1)
+        self.assertEqual(notes, [])
+
+    def test_matching_audit_head_is_not_flagged(self) -> None:
+        blocking, notes = self._problems(audit_head=HEAD_SHA[:12])
+        self.assertEqual((blocking, notes), ([], []))
+
+    def test_block_of_another_pr_is_out_of_scope(self) -> None:
+        blocking, notes = self._problems(
+            pr=8, head_ref="other/branch", audit_head="b" * 40
+        )
+        self.assertEqual((blocking, notes), ([], []))
+
+    def test_policy_diff_parser_keeps_new_side_only(self) -> None:
+        manifest = make_policy_manifest(audit_head="b" * 40)
+        diff = make_policy_diff(manifest) + (
+            "diff --git a/scripts/x.py b/scripts/x.py\n"
+            "--- a/scripts/x.py\n"
+            "+++ b/scripts/x.py\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n"
+        )
+        lines = meta_review.policy_diff_new_lines(diff)
+        self.assertIsNotNone(lines)
+        self.assertEqual(lines, manifest.splitlines())
+        self.assertIsNone(
+            meta_review.policy_diff_new_lines("diff --git a/x b/x\n")
+        )
 
 
 PR20_COMMIT = "501f820a"
