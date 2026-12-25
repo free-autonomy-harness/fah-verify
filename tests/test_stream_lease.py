@@ -391,6 +391,161 @@ class AcquireTest(unittest.TestCase):
         with self.assertRaises(review_streams.LeasePayloadError):
             self._acquire(gh)
 
+    def test_resolve_lease_race_respects_key_limits_and_identity(self) -> None:
+        streams = (
+            review_streams.ReviewStream(1, ("a/b",), "REVIEW_API_KEY"),
+            review_streams.ReviewStream(2, ("c/d",), "NVIDIA_API_KEY_2"),
+            review_streams.ReviewStream(3, ("subq/model",), "SUBQ_API_KEY"),
+        )
+        identity = {
+            "REVIEW_API_KEY": "REVIEW_API_KEY",
+            "NVIDIA_API_KEY_2": "REVIEW_API_KEY",
+            "SUBQ_API_KEY": "SUBQ_API_KEY",
+        }
+        leases = [
+            {"lease_id": 101, "stream": 1, "key_env": "REVIEW_API_KEY"},
+            {"lease_id": 102, "stream": 2, "key_env": "NVIDIA_API_KEY_2"},
+            {"lease_id": 103, "stream": 3, "key_env": "SUBQ_API_KEY"},
+        ]
+        limits = {"REVIEW_API_KEY": 1, "SUBQ_API_KEY": 5}
+        # Меньший lease_id (101) на общем ключе побеждает; больший (102)
+        # на другом потоке того же alias-ключа при limit=1 проигрывает.
+        self.assertTrue(
+            stream_lease.resolve_lease_race(
+                my_lease_id=101,
+                my_stream=1,
+                leases=leases,
+                my_key_env="REVIEW_API_KEY",
+                streams=streams,
+                key_limits=limits,
+                identity=identity,
+            )
+        )
+        self.assertFalse(
+            stream_lease.resolve_lease_race(
+                my_lease_id=102,
+                my_stream=2,
+                leases=leases,
+                my_key_env="NVIDIA_API_KEY_2",
+                streams=streams,
+                key_limits=limits,
+                identity=identity,
+            )
+        )
+        # Другой ключ (SUBQ_API_KEY) не мешает и не блокируется.
+        self.assertTrue(
+            stream_lease.resolve_lease_race(
+                my_lease_id=103,
+                my_stream=3,
+                leases=leases,
+                my_key_env="SUBQ_API_KEY",
+                streams=streams,
+                key_limits=limits,
+                identity=identity,
+            )
+        )
+        # При limit=2 оба lease (101 и 102) помещаются.
+        self.assertTrue(
+            stream_lease.resolve_lease_race(
+                my_lease_id=102,
+                my_stream=2,
+                leases=leases,
+                my_key_env="NVIDIA_API_KEY_2",
+                streams=streams,
+                key_limits={"REVIEW_API_KEY": 2, "SUBQ_API_KEY": 5},
+                identity=identity,
+            )
+        )
+
+    def test_race_across_streams_same_alias_key_limit_one_loser_fails(self) -> None:
+        # Два потока делят один ключ через alias при limit=1.
+        # Конкурент с меньшим lease_id успевает занять поток 2 на alias-имени
+        # после нашей TOCTOU-перечитки: мы проигрываем гонку по identity,
+        # закрываем свой lease и при отсутствии других ключей падаем.
+        env = {
+            "REVIEW_API_KEY": "same-key-value",
+            "NVIDIA_API_KEY_2": "same-key-value",
+        }
+        streams = (
+            review_streams.ReviewStream(1, ("a/b",), "REVIEW_API_KEY"),
+            review_streams.ReviewStream(2, ("c/d",), "NVIDIA_API_KEY_2"),
+        )
+        identity = review_streams.key_identity_map(
+            env, [review_streams.stream_key_env(s) for s in streams]
+        )
+        limits = review_streams.stream_key_limits(
+            streams,
+            review_streams.load_config(),
+            identity=identity,
+            env=env,
+        )
+        gh = FakeLeaseGH()
+        original_list = gh.list_leases
+        state = {"injected": False}
+
+        def list_with_alias_competitor(repo: str) -> list[dict]:
+            if gh.created and not state["injected"]:
+                state["injected"] = True
+                our_id, _ = gh.created[-1]
+                gh.leases.append((our_id - 1, 2, "NVIDIA_API_KEY_2"))
+            return original_list(repo)
+
+        gh.list_leases = list_with_alias_competitor  # type: ignore[method-assign]
+        with self.assertRaises(review_streams.StreamCapacityError):
+            self._acquire(
+                gh,
+                streams=streams,
+                key_limits=limits,
+                identity=identity,
+            )
+        self.assertEqual(len(gh.created), 1)
+        self.assertEqual(gh.completed, [gh.created[0][0]])
+
+    def test_race_across_streams_same_key_env_loser_retries_on_other_key(self) -> None:
+        # Два потока с одним key_env (limit=1) + третий поток с другим ключом.
+        # Проигравший гонку по ключу закрывает свой lease и на следующей
+        # попытке захватывает поток со свободным ключом.
+        env = {
+            "REVIEW_API_KEY": "key-one",
+            "NVIDIA_API_KEY_2": "key-two",
+        }
+        streams = (
+            review_streams.ReviewStream(1, ("a/b",), "REVIEW_API_KEY"),
+            review_streams.ReviewStream(2, ("c/d",), "REVIEW_API_KEY"),
+            review_streams.ReviewStream(3, ("e/f",), "NVIDIA_API_KEY_2"),
+        )
+        identity = review_streams.key_identity_map(
+            env, [review_streams.stream_key_env(s) for s in streams]
+        )
+        limits = review_streams.stream_key_limits(
+            streams,
+            review_streams.load_config(),
+            identity=identity,
+            env=env,
+        )
+        gh = FakeLeaseGH()
+        original_list = gh.list_leases
+        state = {"injected": False}
+
+        def list_with_same_key_competitor(repo: str) -> list[dict]:
+            if gh.created and not state["injected"]:
+                state["injected"] = True
+                our_id, _ = gh.created[-1]
+                gh.leases.append((our_id - 1, 2, "REVIEW_API_KEY"))
+            return original_list(repo)
+
+        gh.list_leases = list_with_same_key_competitor  # type: ignore[method-assign]
+        selection = self._acquire(
+            gh,
+            streams=streams,
+            key_limits=limits,
+            identity=identity,
+        )
+        self.assertEqual(selection["stream"], 3)
+        self.assertEqual(selection["key_env"], "NVIDIA_API_KEY_2")
+        self.assertEqual(len(gh.created), 2)
+        self.assertEqual(gh.completed, [gh.created[0][0]])
+
 
 class CapacityWaitTest(unittest.TestCase):
     """Bounded ожидание свободного потока: backoff, fail-closed, без steal."""
@@ -694,6 +849,60 @@ class LeaseGitHubValidationTest(unittest.TestCase):
         self.assertEqual(lease_id, 7)
         title = requests[0][2]["output"]["title"]
         self.assertEqual(title, "stream=4 key_env=SUBQ_API_KEY")
+
+    def test_request_rejects_plain_http_and_foreign_hosts(self) -> None:
+        from unittest import mock
+
+        gh = LeaseGitHub("token")
+        bad_paths = [
+            "http://api.github.com/repos/o/fah-verify/check-runs",
+            "http://evil.example/steal",
+            "https://evil.example/steal",
+            "https://api.github.com.evil.example/repos/o/r",
+            "//evil.example/steal",
+            "repos/o/fah-verify/check-runs",
+            "",
+        ]
+        with mock.patch("urllib.request.urlopen") as mock_urlopen:
+            for bad_path in bad_paths:
+                with self.subTest(path=bad_path):
+                    with self.assertRaises(review_streams.StreamConfigError):
+                        gh._request("GET", bad_path)
+            mock_urlopen.assert_not_called()
+
+    def test_request_allows_relative_and_https_api_github(self) -> None:
+        from unittest import mock
+
+        gh = LeaseGitHub("token")
+        seen_urls: list[str] = []
+
+        class FakeResponse:
+            def __enter__(self) -> "FakeResponse":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"ok": true}'
+
+        def fake_urlopen(req: object, timeout: int = 30) -> FakeResponse:
+            seen_urls.append(getattr(req, "full_url"))
+            return FakeResponse()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertEqual(gh._request("GET", "/repos/o/r"), {"ok": True})
+            self.assertEqual(
+                gh._request("GET", "https://api.github.com/repos/o/r"),
+                {"ok": True},
+            )
+        self.assertEqual(
+            seen_urls,
+            [
+                "https://api.github.com/repos/o/r",
+                "https://api.github.com/repos/o/r",
+            ],
+        )
 
 
 class ReleaseTest(unittest.TestCase):

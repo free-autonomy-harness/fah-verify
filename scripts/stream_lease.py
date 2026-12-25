@@ -66,7 +66,6 @@ from review_streams import (  # noqa: E402
     busy_stream_ids,
     parse_leases,
     parse_stream_ids,
-    resolve_lease_race,
     select_review_stream,
 )
 
@@ -99,7 +98,19 @@ class LeaseGitHub:
     ) -> Any:
         if not self.token:
             raise StreamConfigError("GH_TOKEN is required for stream lease")
-        url = path if path.startswith("http") else "https://api.github.com" + path
+        if not isinstance(path, str):
+            raise StreamConfigError(
+                f"invalid GitHub API URL {path!r}: expected a string"
+            )
+        if path.startswith("https://api.github.com/"):
+            url = path
+        elif path.startswith("/") and not path.startswith("//"):
+            url = "https://api.github.com" + path
+        else:
+            raise StreamConfigError(
+                f"invalid GitHub API URL {path!r}: expected relative '/...' "
+                f"or 'https://api.github.com/...'"
+            )
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -244,6 +255,93 @@ def _select_from_leases(
     )
 
 
+def _lease_canonical_key(
+    lease: Mapping[str, Any],
+    *,
+    by_stream_id: Mapping[int, review_streams.ReviewStream],
+    identity: Mapping[str, str] | None,
+) -> str | None:
+    """Каноническое имя ключа для lease (по key_env или схеме потока)."""
+    name = str(lease.get("key_env") or "")
+    if not name:
+        sid = lease.get("stream")
+        stream = by_stream_id.get(sid) if isinstance(sid, int) else None
+        if stream is None:
+            return None
+        name = review_streams.stream_key_env(stream)
+    return str(identity.get(name) or name) if identity is not None else name
+
+
+def resolve_lease_race(
+    *,
+    my_lease_id: int,
+    my_stream: int,
+    leases: Any,
+    my_key_env: str = "",
+    streams: Sequence[review_streams.ReviewStream] | None = None,
+    key_limits: Mapping[str, int] | None = None,
+    identity: Mapping[str, str] | None = None,
+) -> bool:
+    """Детерминированный тай-брейк гонки lease: побеждает меньший id.
+
+    Помимо гонки на том же потоке (``review_streams.resolve_lease_race``),
+    при заданных ``key_limits``/``identity`` учитывает конкуренцию за тот же
+    канонический ключ (включая alias-имена через ``identity``) на разных
+    потоках: если среди активных lease с тем же ключом уже есть не меньше
+    ``key_limits[canonical_key]`` заявок с меньшим ``lease_id``, текущая
+    lease проигрывает гонку.
+    """
+    lease_list = list(leases)
+    if not review_streams.resolve_lease_race(
+        my_lease_id=my_lease_id,
+        my_stream=my_stream,
+        leases=lease_list,
+    ):
+        return False
+    if key_limits is None:
+        return True
+
+    ordered = review_streams.validate_streams(
+        streams if streams is not None else review_streams.load_streams()
+    )
+    by_id = {stream.stream_id: stream for stream in ordered}
+    raw_my_key = str(my_key_env or "")
+    if not raw_my_key:
+        my_stream_obj = by_id.get(my_stream)
+        if my_stream_obj is not None:
+            raw_my_key = review_streams.stream_key_env(my_stream_obj)
+    if not raw_my_key:
+        return True
+    my_canonical = (
+        str(identity.get(raw_my_key) or raw_my_key)
+        if identity is not None
+        else raw_my_key
+    )
+    limit = key_limits.get(my_canonical)
+    if limit is None:
+        return True
+    if limit <= 0:
+        return False
+
+    older_same_key = 0
+    for lease in lease_list:
+        if not isinstance(lease, dict):
+            continue
+        other_id = lease.get("lease_id")
+        if isinstance(other_id, bool) or not isinstance(other_id, int):
+            continue
+        if other_id == my_lease_id or other_id > my_lease_id:
+            continue
+        other_canonical = _lease_canonical_key(
+            lease, by_stream_id=by_id, identity=identity
+        )
+        if other_canonical == my_canonical:
+            older_same_key += 1
+            if older_same_key >= limit:
+                return False
+    return True
+
+
 def _lease_state(
     leases: list[dict[str, Any]],
     *,
@@ -376,6 +474,10 @@ def _acquire_once(
             my_lease_id=lease_id,
             my_stream=selection["stream"],
             leases=leases_after,
+            my_key_env=str(selection.get("key_env") or ""),
+            streams=streams,
+            key_limits=key_limits,
+            identity=identity,
         ):
             selection["lease_id"] = lease_id
             selection["lease_attempt"] = attempt

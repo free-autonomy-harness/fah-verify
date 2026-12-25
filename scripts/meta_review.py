@@ -1059,6 +1059,165 @@ def validate_manual_channel_context(
     return raw_channel, raw_sha, raw_issue_repo, issue_num
 
 
+# ------------------------------------------------ manual-channel policy audit
+POLICY_MANIFEST_NAME = "manual-dev-channels.yml"
+_POLICY_BLOCK_ID_RE = re.compile(r"^  ([^:#\s][^:#]*):\s*$")
+_POLICY_FIELD_RE = re.compile(r"^    ([a-z_]+):\s*(.*?)\s*$")
+_POLICY_AUDIT_HEAD_RE = re.compile(r"\bVerified head\s+([0-9a-f]{7,40})\b")
+
+
+@dataclass(frozen=True)
+class PolicyAuditBlock:
+    """Policy-блок канала из ``manual-dev-channels.yml``: поля + audit head."""
+
+    channel_id: str
+    repository: str = ""
+    head_ref: str = ""
+    pr: int = 0
+    audit_head: str = ""
+
+
+def policy_diff_new_lines(diff: str) -> list[str] | None:
+    """Новая сторона секции ``POLICY_MANIFEST_NAME`` из unified diff.
+
+    Возвращает контекст и добавленные строки в исходном порядке (удалённые
+    пропускаются), чтобы собранный текст совпадал с head-версией файла.
+    ``None`` -- файла нет в diff'е (не policy-PR). Несколько секций одного
+    файла склеиваются; неполный блок просто не даёт полей и не участвует.
+    """
+    target = POLICY_MANIFEST_NAME
+    lines: list[str] = []
+    in_target = False
+    seen = False
+    for raw in str(diff or "").splitlines():
+        if raw.startswith("diff --git "):
+            in_target = False
+            continue
+        if raw.startswith("+++ "):
+            name = raw[4:].strip()
+            if name.startswith("b/"):
+                name = name[2:]
+            in_target = name == target
+            seen = seen or in_target
+            continue
+        if not in_target or raw.startswith("@@"):
+            continue
+        if raw.startswith("+"):
+            lines.append(raw[1:])
+        elif raw.startswith(" "):
+            lines.append(raw[1:])
+    return lines if seen else None
+
+
+def parse_policy_audit_blocks(lines: Iterable[str]) -> list[PolicyAuditBlock]:
+    """Разобрать policy-блоки: 2-space id, 4-space поля, audit-комментарии.
+
+    Блок без полного набора полей всё равно возвращается: решение по нему
+    принимает вызывающий (сопоставление repository/pr/head_ref отсеет его).
+    """
+    blocks: list[PolicyAuditBlock] = []
+    current_id = ""
+    fields: dict[str, str] = {}
+    audit_head = ""
+
+    def flush() -> None:
+        nonlocal current_id, fields, audit_head
+        if current_id:
+            pr_text = fields.get("pr", "")
+            blocks.append(
+                PolicyAuditBlock(
+                    channel_id=current_id,
+                    repository=fields.get("repository", ""),
+                    head_ref=fields.get("head_ref", ""),
+                    pr=int(pr_text) if pr_text.isdigit() else 0,
+                    audit_head=audit_head,
+                )
+            )
+        current_id = ""
+        fields = {}
+        audit_head = ""
+
+    for line in lines:
+        block = _POLICY_BLOCK_ID_RE.match(line)
+        if block:
+            flush()
+            current_id = block.group(1).strip()
+            continue
+        if not current_id:
+            continue
+        field = _POLICY_FIELD_RE.match(line)
+        if field:
+            fields[field.group(1)] = field.group(2)
+            continue
+        head = _POLICY_AUDIT_HEAD_RE.search(line)
+        if head and not audit_head:
+            audit_head = head.group(1)
+    flush()
+    return blocks
+
+
+def _audit_head_matches(audit_head: str, exact_head: str) -> bool:
+    """Audit head может быть коротким префиксом exact head (7..40 hex)."""
+    left = str(audit_head or "").lower()
+    right = str(exact_head or "").lower()
+    if not left or not right:
+        return False
+    return left == right or right.startswith(left) or left.startswith(right)
+
+
+def policy_audit_head_problems(
+    blocks: Iterable[PolicyAuditBlock],
+    *,
+    repo: str,
+    pr_number: int,
+    head_ref: str,
+    exact_head: str,
+) -> tuple[list[str], list[str]]:
+    """Проверить ``Verified head`` policy-блоков, относящихся к этому PR.
+
+    Возвращает ``(blocking, notes)``. Self-канал (repository/pr совпадают с
+    ревьюируемым PR, head_ref -- его ветка) пишется в манифест ДО коммита,
+    поэтому его audit head по построению может быть старее exact head: это
+    audit only, повод не для reject, а для явной пометки ревьюеру (merger
+    всё равно перепроверяет live exact head). Блок с теми же repository/pr,
+    но чужим head_ref -- не self: расхождение audit head с exact head
+    остаётся blocking. Exact-head проверка PR (dispatched vs live) этим
+    механизмом не заменяется и не ослабляется.
+    """
+    blocking: list[str] = []
+    notes: list[str] = []
+    for block in blocks:
+        if block.repository != repo or block.pr != pr_number:
+            continue
+        if not block.audit_head or _audit_head_matches(block.audit_head, exact_head):
+            continue
+        if block.head_ref == head_ref:
+            notes.append(
+                f"self-channel {block.channel_id}: audit head "
+                f"{block.audit_head[:12]} != exact head {exact_head[:12]} "
+                "(audit only; trusted merger rechecks the live head)"
+            )
+            continue
+        blocking.append(
+            f"policy block {block.channel_id} ({block.head_ref}): audit head "
+            f"{block.audit_head[:12]} != exact head {exact_head[:12]}"
+        )
+    return blocking, notes
+
+
+def policy_audit_note_text(notes: Iterable[str]) -> str:
+    """Хвост prompt'а с неавторитетными audit-пометками (не пустой без notes)."""
+    items = [str(note) for note in notes if str(note)]
+    if not items:
+        return ""
+    return (
+        "\n\n### Policy audit notes (non-authoritative)\n\n"
+        + "\n".join(f"- {item}" for item in items)
+        + "\n\nThese values are audit only: the exact head above is authoritative "
+        "and is rechecked live by the trusted merger.\n"
+    )
+
+
 # ---------------------------------------------------------------- kernel mode
 def detect_mode(pr: dict[str, Any], labels: set[str]) -> str:
     """Режим ревью: ``meta-edit`` (старое поведение) или ``kernel``.
@@ -2518,6 +2677,57 @@ def synthesize_missing_patch_sections(
     )
 
 
+def _bounded_body(body: str) -> str:
+    """PR body для prompt'а: обрезка по MAX_BODY_CHARS с явным маркером.
+
+    Молчаливое усечение скрывало от ревьюера хвост тела: он реджектил
+    «неоговорённые изменения», хотя обоснование было в отсечённой части
+    (issue #398, reject #970/#998/#1010). Маркер делает усечение фактом,
+    видимым в prompt'е; сам лимит не меняется.
+    """
+    text = str(body or "")
+    if len(text) <= MAX_BODY_CHARS:
+        return text
+    return (
+        text[:MAX_BODY_CHARS]
+        + f"\n\n[PR body truncated: показаны первые {MAX_BODY_CHARS} "
+        f"из {len(text)} символов; остаток тела не передан]"
+    )
+
+
+def _body_truncation_note(body: str) -> str:
+    """Note о усечённом теле PR или "" (тело влезло целиком).
+
+    Ревьюер не должен реджектить только за «изменение не описано в теле»:
+    описание могло быть в отсечённой части. Остальные проверки не
+    ослабляются, approve сам по себе не выдаётся.
+    """
+    text = str(body or "")
+    if len(text) <= MAX_BODY_CHARS:
+        return ""
+    return (
+        "---\n"
+        f"ТЕЛО PR УСЕЧЕНО ДЛЯ PROMPT'А: показаны первые {MAX_BODY_CHARS} "
+        f"из {len(text)} символов, хвост не передан.\n"
+        "Не ставь reject только за «изменение не описано в теле»: обоснование "
+        "могло быть в отсечённой части. Если без хвоста тела нельзя проверить "
+        "обоснованность изменения, укажи это в reasons и запроси полное тело PR. "
+        "Все остальные проверки действуют без ослабления: реальные проблемы "
+        "diff'а (безопасность, корректность, тесты, минимальность) — reject."
+    )
+
+
+def _render_review_prompt(
+    template: str, values: dict[str, str], *, body: str
+) -> str:
+    """render_prompt + note об усечении тела PR (если оно было усечено)."""
+    prompt = render_prompt(template, values)
+    note = _body_truncation_note(body)
+    if note:
+        prompt = _insert_prompt_note(prompt, note)
+    return prompt
+
+
 def build_prompt(
     template: str,
     *,
@@ -2537,13 +2747,13 @@ def build_prompt(
         "DIFF": diff_text,
         "CODE_MAP": _code_map_value(diff_text),
         "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-        "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+        "PR_BODY": _bounded_body(body),
     }
     # files=None — legacy-вызов без манифеста: {{FILES}} остаётся неизвестным
     # плейсхолдером (как в render_prompt), а не заменяется молча пустотой.
     if files is not None:
         values["FILES"] = format_files_manifest(files)
-    return render_prompt(template, values)
+    return _render_review_prompt(template, values, body=body)
 
 
 def build_kernel_prompt(
@@ -2566,11 +2776,11 @@ def build_kernel_prompt(
         "DIFF": diff_text,
         "CODE_MAP": _code_map_value(diff_text),
         "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-        "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+        "PR_BODY": _bounded_body(body),
     }
     if files is not None:
         values["FILES"] = format_files_manifest(files)
-    return render_prompt(template, values)
+    return _render_review_prompt(template, values, body=body)
 
 
 def build_target_register_prompt(
@@ -2594,12 +2804,12 @@ def build_target_register_prompt(
         "DIFF": diff_text,
         "CODE_MAP": _code_map_value(diff_text),
         "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-        "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+        "PR_BODY": _bounded_body(body),
         "ALIAS": alias,
     }
     if files is not None:
         values["FILES"] = format_files_manifest(files)
-    return render_prompt(template, values)
+    return _render_review_prompt(template, values, body=body)
 
 
 def build_manual_channel_prompt(
@@ -2634,7 +2844,7 @@ def build_manual_channel_prompt(
         issue_text = issue_text[:MAX_LESSON_CHARS] + "\n... (обрезано)"
     diff_text, _truncated = _resolve_prepared_diff(diff, diff_truncated)
     files_text = format_files_manifest(files)
-    return render_prompt(
+    return _render_review_prompt(
         template,
         {
             "CHANNEL_ID": str(channel_id or "")[:64],
@@ -2644,8 +2854,9 @@ def build_manual_channel_prompt(
             "DIFF": diff_text,
             "CODE_MAP": _code_map_value(diff_text),
             "PR_TITLE": str(title or "")[:MAX_TITLE_CHARS],
-            "PR_BODY": str(body or "")[:MAX_BODY_CHARS],
+            "PR_BODY": _bounded_body(body),
         },
+        body=body,
     )
 
 
@@ -4938,6 +5149,27 @@ def review_pull(
             # guard контекста, result/summary честно покажут diff_truncated.
             prepared_diff, is_truncated = _prepare_review_diff(diff)
 
+            # Audit head self-канала (пишется до коммита) не сравниваем с
+            # exact head; для не-self блока того же PR расхождение остаётся
+            # reject'ом. Exact-head проверка PR выше не ослабляется.
+            policy_note = ""
+            policy_lines = policy_diff_new_lines(prepared_diff)
+            if policy_lines is not None:
+                blocking, audit_notes = policy_audit_head_problems(
+                    parse_policy_audit_blocks(policy_lines),
+                    repo=repo,
+                    pr_number=pr_number,
+                    head_ref=str((pr.get("head") or {}).get("ref") or ""),
+                    exact_head=head_sha,
+                )
+                if blocking:
+                    raise ReviewError(
+                        "policy audit head mismatch: " + "; ".join(blocking)
+                    )
+                policy_note = policy_audit_note_text(audit_notes)
+                if audit_notes:
+                    result["policy_audit_notes"] = audit_notes
+
             title = str(pr.get("title") or "").strip()
             issue_title = ""
             issue_body = ""
@@ -4988,7 +5220,7 @@ def review_pull(
                 title=title,
                 body=body,
                 diff_truncated=is_truncated,
-            )
+            ) + policy_note
 
             def chunk_builder(chunk: str) -> str:
                 return build_manual_channel_prompt(
@@ -5003,7 +5235,7 @@ def review_pull(
                     diff=chunk,
                     title=title,
                     body=body,
-                )
+                ) + policy_note
         else:
             check_meta_edit_files(files_raw)
 

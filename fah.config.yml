@@ -1,3 +1,17 @@
+# Identity репозиториев харнеса (A-39): owner + repos (роль → каноническое
+# имя БЕЗ owner). Сверка имён в коде — canonical_repo() (scripts/review_streams.py),
+# карта сверяется с REPO_ANCHOR-пином там и в остальных репо (fail-closed).
+owner: free-autonomy-harness
+repos:
+  core: fah-core
+  manage: fah-manage-settings
+  verify: fah-verify
+  work: fah-work
+  shell: fah-shell
+  docs: fah-docs
+  connection: fah-connection
+  console: fah-console
+
 # Декларативный конфиг репозитория (секретных значений здесь нет).
 # Только имена секретов, очереди и лимиты — значения живут в GitHub
 # secrets/vars и в этот файл не попадают.

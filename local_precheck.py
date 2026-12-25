@@ -15,6 +15,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import sys
 from typing import Any
 
@@ -25,12 +26,42 @@ import meta_review as mr  # noqa: E402
 
 REDACTED = "***"
 
+# Имена env-переменных с секретами (включая индексированные *_<ASCII_DIGITS>,
+# например NVIDIA_API_KEY_2..16, SUBQ_API_KEY_2..16, CUSTOM_TOKEN_3).
+_SECRET_ENV_NAME_RE = re.compile(
+    r"^(?:.*_)?(?:TOKEN|KEY|SECRET|PRIVATE_KEY)(?:_[0-9]+)?$"
+)
+
+# Shape-паттерны секретов на случай утечки ключа, отсутствующего в os.environ.
+_SECRET_SHAPE_RES = (
+    re.compile(r"\bnvapi-[A-Za-z0-9_-]{4,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{4,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{8,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"),
+)
+
+
+def _collect_env_secrets() -> tuple[str, ...]:
+    """Собрать непустые значения секретных переменных из ``os.environ``."""
+    values: list[str] = []
+    for name, value in os.environ.items():
+        if not value or not _SECRET_ENV_NAME_RE.match(name):
+            continue
+        stripped = value.strip()
+        if len(stripped) >= 4:
+            values.append(stripped)
+        if value != stripped and len(value) >= 4:
+            values.append(value)
+    return tuple(values)
+
 
 def _redact(text: str, *secrets: str) -> str:
-    """Заменить каждый непустой секрет на ``***``."""
-    for secret in secrets:
-        if secret:
-            text = text.replace(secret, REDACTED)
+    """Заменить каждый непустой секрет и shape-паттерны на ``***``."""
+    candidates = {s for s in (*secrets, *_collect_env_secrets()) if s}
+    for secret in sorted(candidates, key=len, reverse=True):
+        text = text.replace(secret, REDACTED)
+    for pattern in _SECRET_SHAPE_RES:
+        text = pattern.sub(REDACTED, text)
     return text
 
 
