@@ -6,6 +6,7 @@ capacity-ошибка, TTL умерших lease, release (и его fail-safe).
 """
 from __future__ import annotations
 
+import copy
 import re
 import sys
 import unittest
@@ -17,6 +18,17 @@ sys.path.insert(0, str(SCRIPTS))
 import review_streams  # noqa: E402
 import stream_lease  # noqa: E402
 from stream_lease import LeaseGitHub, acquire  # noqa: E402
+
+
+def _config_with_nvidia_limit(limit: int) -> dict:
+    """Копия репо-конфига с заданным лимитом NVIDIA.
+
+    Тесты с семантикой limit=1 не должны зависеть от значения в
+    fah.config.yml: владелец поднял repo-лимит NVIDIA до 5 (2026-12-24).
+    """
+    config = copy.deepcopy(review_streams.load_config())
+    config.setdefault("providers", {}).setdefault("nvidia", {})["limit"] = limit
+    return config
 
 
 class FakeClock:
@@ -162,7 +174,7 @@ class AcquireTest(unittest.TestCase):
         )
         limits = review_streams.stream_key_limits(
             streams,
-            review_streams.load_config(),
+            _config_with_nvidia_limit(1),
             identity=identity,
             env=env,
         )
@@ -475,7 +487,7 @@ class AcquireTest(unittest.TestCase):
         )
         limits = review_streams.stream_key_limits(
             streams,
-            review_streams.load_config(),
+            _config_with_nvidia_limit(1),
             identity=identity,
             env=env,
         )
@@ -519,7 +531,7 @@ class AcquireTest(unittest.TestCase):
         )
         limits = review_streams.stream_key_limits(
             streams,
-            review_streams.load_config(),
+            _config_with_nvidia_limit(1),
             identity=identity,
             env=env,
         )
