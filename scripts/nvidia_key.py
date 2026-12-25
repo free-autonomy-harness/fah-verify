@@ -27,7 +27,7 @@ from typing import Mapping
 
 import yaml
 
-_KEY_RE = re.compile(r"NVIDIA_API_KEY_(\d+)$")
+_KEY_RE = re.compile(r"NVIDIA_API_KEY_([0-9]+)$")
 # Allowlist нумерованных ключей владельца: верхняя граница имени, не ёмкость.
 _KEY_INDEX_MAX = 16
 # Канонический старт SubQ-семейства: SUBQ_API_KEY = ключ 1, дальше _2..16;
@@ -255,13 +255,31 @@ def select_review_key_name(
     )
 
 
-def bounded_secret_values(env: Mapping[str, str]) -> dict[str, str]:
+def bounded_secret_values(
+    env: Mapping[str, str],
+    config: Mapping[str, object] | None = None,
+    queue: str | None = None,
+) -> dict[str, str]:
     """Только разрешённые переменные ревьюера, не весь секретный JSON."""
     allowed = {_REVIEW_KEY_ENV, "NVIDIA_API_KEY", "VERIFY_NVIDIA_API_KEY", _SUBQ_KEY_ENV}
     allowed.update(f"NVIDIA_API_KEY_{index}" for index in range(1, _KEY_INDEX_MAX + 1))
     allowed.update(
         f"{_SUBQ_KEY_ENV}_{index}" for index in range(_SUBQ_INDEX_START, _KEY_INDEX_MAX + 1)
     )
+    providers = config.get("providers") if isinstance(config, Mapping) else None
+    if isinstance(providers, Mapping):
+        for provider_name, entry in providers.items():
+            if not isinstance(entry, Mapping):
+                continue
+            secret_name = str(entry.get("secret") or "").strip()
+            if not secret_name:
+                continue
+            if provider_name == "nvidia" and queue is not None:
+                configured_queue = str(entry.get("queue") or "").strip()
+                if configured_queue and configured_queue != queue:
+                    allowed.discard(secret_name)
+                    continue
+            allowed.add(secret_name)
     return {name: env[name] for name in allowed if str(env.get(name) or "").strip()}
 
 
@@ -278,8 +296,9 @@ def main() -> int:
     args = parser.parse_args()
     if (args.queue is None) == (args.chain is None):
         parser.error("exactly one of --queue or --chain is required")
-    secrets = bounded_secret_values(os.environ)
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
+    target_queue = "service" if args.chain == "review" else args.queue
+    secrets = bounded_secret_values(os.environ, config, queue=target_queue)
     if args.chain == "review":
         print(select_review_key_name(config, secrets, args.discriminator))
     else:
