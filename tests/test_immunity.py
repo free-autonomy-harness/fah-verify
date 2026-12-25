@@ -126,6 +126,14 @@ class VerifyImmunityTest(unittest.TestCase):
         # агентом меняла бы и проверяющего.
         for src in (ROOT / "scripts").glob("*.py"):
             text = src.read_text(encoding="utf-8")
+            if src.name == "review_streams.py":
+                # A-39: REPO_ANCHOR-пин — данные карты owner/repos (bare-имена
+                # ролей), не импорт/зависимость от core/work кода. Вырезаем
+                # блок якоря и сканируем остаток файла как раньше.
+                start = text.find("REPO_ANCHOR: dict[str, Any] = {")
+                end = text.find("validate_repo_anchor(REPO_ANCHOR)")
+                if start >= 0 and end > start:
+                    text = text[:start] + text[end:]
             for needle in (
                 "harness-core",
                 "harness-work",

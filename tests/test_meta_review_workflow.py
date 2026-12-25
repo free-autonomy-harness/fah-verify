@@ -763,16 +763,19 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertTrue((ROOT / "scripts" / "freellmapi_redact.py").is_file())
 
     def test_default_repo_uses_fah_work_after_rename(self) -> None:
+        # A-39: workflow-дефолт пуст; work собирается из owner репо
+        # (env MANUAL_REPO + shell-fallback), полного литерала нет.
         doc = _workflow()
         triggers = doc.get("on", doc.get(True))
         repo_input = triggers["workflow_dispatch"]["inputs"]["repo"]
-        self.assertEqual(
-            repo_input["default"],
-            "free-autonomy-harness/fah-work",
-        )
+        self.assertEqual(repo_input["default"], "")
         resolve = _step(doc, "Resolve PR coordinates")
+        self.assertEqual(
+            resolve["env"]["MANUAL_REPO"],
+            "${{ inputs.repo || format('{0}/fah-work', github.repository_owner) }}",
+        )
         self.assertIn(
-            'repo="free-autonomy-harness/fah-work"',
+            'repo="${GITHUB_REPOSITORY_OWNER}/fah-work"',
             resolve["run"],
         )
 

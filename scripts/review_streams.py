@@ -76,6 +76,7 @@ Fail-closed: невалидный конфиг (дубликаты, мусорн
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -233,6 +234,136 @@ LEASE_ANCHOR_SHA: str = STREAM_ANCHOR["anchor_sha"]
 LEASE_TTL_SECONDS: int = STREAM_ANCHOR["lease_ttl_seconds"]
 LEASE_PER_PAGE: int = STREAM_ANCHOR["lease_per_page"]
 LEASE_MAX_ATTEMPTS: int = STREAM_ANCHOR["lease_max_attempts"]
+
+# --- A-39: identity репозиториев из fah.config.yml -------------------------
+# Карта owner/repos живёт в fah.config.yml каждого репо; здесь — её пин
+# (REPO_ANCHOR + хеш) по образцу STREAM_ANCHOR выше: копии карты в репо
+# сверяются пином, дрейф = StreamConfigError (fail-closed). Значения —
+# только здесь (+ конфиг); второго литерала owner/fah-* в коде нет.
+REPO_ANCHOR: dict[str, Any] = {
+    "owner": "free-autonomy-harness",
+    "repos": {
+        "core": "fah-core",
+        "manage": "fah-manage-settings",
+        "verify": "fah-verify",
+        "work": "fah-work",
+        "shell": "fah-shell",
+        "docs": "fah-docs",
+        "connection": "fah-connection",
+        "console": "fah-console",
+    },
+}
+# sha256 канонического JSON карты (sort_keys, separators=(",", ":")) выше.
+REPO_MAP_SHA256 = (
+    "610077fd48a4db0ef5d8d0f72ff1cf93118baf4d87a8d18134606542e05fdcc0"
+)
+_REPO_ANCHOR_ROLES = frozenset(REPO_ANCHOR["repos"])
+_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def _repo_map_digest(owner: Any, repos: Any) -> str:
+    payload = json.dumps(
+        {"owner": owner, "repos": repos}, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def validate_repo_anchor(anchor: Any = None) -> dict[str, Any]:
+    """Строгая валидация пина карты owner/repos → StreamConfigError."""
+    anchor = REPO_ANCHOR if anchor is None else anchor
+    if not isinstance(anchor, dict) or set(anchor) != {"owner", "repos"}:
+        raise StreamConfigError("REPO_ANCHOR: нужны ровно ключи owner/repos")
+    owner, repos = anchor.get("owner"), anchor.get("repos")
+    if not isinstance(owner, str) or not _REPO_NAME_RE.match(owner):
+        raise StreamConfigError(f"REPO_ANCHOR: битый owner {owner!r}")
+    if not isinstance(repos, dict) or set(repos) != _REPO_ANCHOR_ROLES:
+        raise StreamConfigError(
+            f"REPO_ANCHOR: роли {sorted(repos or {})} != {sorted(_REPO_ANCHOR_ROLES)}"
+        )
+    for role, name in repos.items():
+        if not isinstance(name, str) or not _REPO_NAME_RE.match(name):
+            raise StreamConfigError(f"REPO_ANCHOR: битое имя роли {role}={name!r}")
+    if len(set(repos.values())) != len(repos):
+        raise StreamConfigError("REPO_ANCHOR: дубли канонических имён")
+    if _repo_map_digest(owner, repos) != REPO_MAP_SHA256:
+        raise StreamConfigError("REPO_ANCHOR: хеш карты не совпал с REPO_MAP_SHA256")
+    return anchor
+
+
+validate_repo_anchor(REPO_ANCHOR)
+
+
+def canonical_repo(role: str, config: Mapping[str, Any] | None = None) -> str:
+    """Канонический full_name по роли из fah.config.yml (fail-closed).
+
+    Конфиг без явной карты не подменяется якорем молча: отсутствие
+    owner/repos или расхождение с пином — StreamConfigError."""
+    cfg = load_config() if config is None else dict(config)
+    owner, repos = cfg.get("owner"), cfg.get("repos")
+    if not isinstance(owner, str) or not isinstance(repos, dict) or not repos:
+        raise StreamConfigError("fah.config.yml: нет owner/repos — canonical_repo недоступен")
+    if owner != REPO_ANCHOR["owner"] or dict(repos) != REPO_ANCHOR["repos"]:
+        raise StreamConfigError("fah.config.yml: карта owner/repos разошлась с REPO_ANCHOR-пином")
+    if role not in repos:
+        resolved = normalize_repo(role, cfg)
+        if resolved.casefold() != str(role).strip().casefold():
+            return resolved
+        raise StreamConfigError(f"неизвестная роль репо {role!r}; роли: {sorted(repos)}")
+    return f"{owner}/{repos[role]}"
+
+
+def normalize_repo(value: Any, config: Mapping[str, Any] | None = None) -> str:
+    """Переходная нормализация к каноническому full_name (A-39): канон или
+    алиас из ``repo_aliases`` конфига → канон; неизвестное внешнее — как есть.
+    Карта при этом сверяется с пином. Сравнения — через same_repo()."""
+    cfg = load_config() if config is None else dict(config)
+    owner, repos = cfg.get("owner"), cfg.get("repos")
+    if not isinstance(owner, str) or not isinstance(repos, dict) or not repos:
+        raise StreamConfigError("fah.config.yml: нет owner/repos — normalize_repo недоступен")
+    if owner != REPO_ANCHOR["owner"] or dict(repos) != REPO_ANCHOR["repos"]:
+        raise StreamConfigError("fah.config.yml: карта owner/repos разошлась с REPO_ANCHOR-пином")
+    text = str(value or "").strip()
+    if not text:
+        return text
+    by_full = {f"{owner}/{name}".casefold(): f"{owner}/{name}" for name in repos.values()}
+    by_bare = {name.casefold(): full for name, full in
+               ((name, f"{owner}/{name}") for name in repos.values())}
+    low = text.casefold()
+    if low in by_full:
+        return by_full[low]
+    if low in by_bare:
+        return by_bare[low]
+    aliases = cfg.get("repo_aliases") or {}
+    if isinstance(aliases, dict):
+        for alias_key, target in aliases.items():
+            if str(alias_key).strip().casefold() != low:
+                continue
+            tgt = str(target).strip()
+            if tgt in repos:
+                return f"{owner}/{repos[tgt]}"
+            if tgt.casefold() in by_full:
+                return by_full[tgt.casefold()]
+            if tgt.casefold() in by_bare:
+                return by_bare[tgt.casefold()]
+            raise StreamConfigError(f"repo_aliases: битый target {target!r} для {alias_key!r}")
+    return text
+
+
+def same_repo(left: Any, right: Any, config: Mapping[str, Any] | None = None) -> bool:
+    return normalize_repo(left, config).casefold() == normalize_repo(right, config).casefold()
+
+
+def canonical_owner(config: Mapping[str, Any] | None = None) -> str:
+    cfg = load_config() if config is None else dict(config)
+    canonical_repo("core", cfg)
+    return str(cfg["owner"])
+
+
+def repo_anchor_payload(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Сверенный снимок карты для кросс-репо сравнения (как stream_anchor_payload)."""
+    cfg = load_config() if config is None else dict(config)
+    canonical_repo("core", cfg)
+    return {"owner": cfg["owner"], "repos": dict(cfg["repos"])}
 
 # Точная форма заголовка lease: live API отдаёт ``stream=<N>`` в
 # ``output.title``; ``key_env`` (только ИМЯ ключа) — опциональный суффикс.

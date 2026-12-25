@@ -37,10 +37,10 @@ on:
   workflow_dispatch:
     inputs:
       repo:
-        description: "owner/name репозитория с PR (например free-autonomy-harness/fah-work)"
+        description: "owner/name репозитория с PR (например owner/fah-work; пусто = work владельца репо)"
         required: false
         type: string
-        default: "free-autonomy-harness/fah-work"
+        default: ""
       pr:
         description: "номер PR мета-редактора"
         required: true
@@ -174,7 +174,7 @@ jobs:
           DISPATCH_ISSUE_NUMBER: ${{ github.event.client_payload.issue_number }}
           DISPATCH_STREAM: ${{ github.event.client_payload.stream }}
           DISPATCH_FALLBACK_STREAMS: ${{ github.event.client_payload.fallback_streams }}
-          MANUAL_REPO: ${{ inputs.repo }}
+          MANUAL_REPO: ${{ inputs.repo || format('{0}/fah-work', github.repository_owner) }}
           MANUAL_PR: ${{ inputs.pr }}
           MANUAL_SHA: ${{ inputs.head_sha }}
           MANUAL_MODE: ${{ inputs.mode }}
@@ -221,7 +221,7 @@ jobs:
             force_stream="$MANUAL_STREAM"
           fi
           if [ -z "$repo" ]; then
-            repo="free-autonomy-harness/fah-work"
+            repo="${GITHUB_REPOSITORY_OWNER}/fah-work"
           fi
           # Строгая валидация ДО записи в $GITHUB_OUTPUT и до App-токена:
           # перевод строки в payload подделал бы соседние outputs
