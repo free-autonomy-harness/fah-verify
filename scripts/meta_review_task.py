@@ -181,6 +181,7 @@ _DIAGNOSTIC_PREFIXES = (
     "head sha:",
     "verdict:",
     "stream:",
+    "harness2:",
     "diff_truncated:",
     "prompt_chars:",
     "model_attempts:",
