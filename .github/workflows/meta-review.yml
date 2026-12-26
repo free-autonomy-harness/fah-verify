@@ -847,64 +847,14 @@ jobs:
           docker logs "$CONTAINER" 2>&1 | redact > out/freellmapi.log || true
           tail -c 204800 out/freellmapi.log > out/freellmapi.log.tmp || true
           mv out/freellmapi.log.tmp out/freellmapi.log || true
-          # N9: пост-скан артефакта после редакции. Ищем точные значения
-          # секретов (env/config/env-файл) и формат unified key: если что-то
-          # осталось, артефакт перезаписывается, а шаг падает. Значения не
-          # печатаются, только имена источников; отчёт — out/freellmapi-scan.json.
+          # N9: пост-скан артефакта после редакции. Единый источник
+          # логики -- scripts/freellmapi_redact.py --scan: ищем точные
+          # значения секретов (env/config/env-файл) и формат unified key
+          # во всех файлах каталога артефакта: если что-то осталось,
+          # файлы перезаписываются, а шаг падает. Значения не печатаются,
+          # только имена источников; отчёт -- out/freellmapi-scan.json.
           scan_status=0
-          python3 - "$DIR" "$ENV_FILE" out/freellmapi.log <<'PY' || scan_status=$?
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-
-
-          def read(path):
-              try:
-                  with open(path, encoding="utf-8", errors="replace") as fh:
-                      return fh.read()
-              except OSError:
-                  proc = subprocess.run(["sudo", "-n", "cat", path], capture_output=True, text=True)
-                  return proc.stdout if proc.returncode == 0 else ""
-
-
-          base, env_file, artifact = sys.argv[1:4]
-          try:
-              config = json.loads(read(os.path.join(base, "config.json")) or "{}")
-          except ValueError:
-              config = {}
-          named = {}
-          for name, value in os.environ.items():
-              if value and (re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name)
-                            or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD",
-                                        "FREELLMAPI_KEY", "UNIFIED_KEY")):
-                  named[name] = value
-          admin = (config.get("admin") or {}).get("password")
-          if admin:
-              named["admin_password"] = str(admin)
-          for i, item in enumerate(config.get("keys") or []):
-              if isinstance(item, dict) and item.get("key"):
-                  named["config_key_%d" % i] = str(item["key"])
-          for line in read(env_file).splitlines():
-              if line.startswith("ENCRYPTION_KEY="):
-                  named["env_encryption_key"] = line.split("=", 1)[1]
-          data = read(artifact)
-          hits = sorted(name for name, value in named.items() if value in data)
-          if re.search(r"freellmapi-[0-9a-f]{48}", data):
-              hits.append("unified_key_pattern")
-          for value in sorted(set(named.values()), key=len, reverse=True):
-              data = data.replace(value, "[REDACTED]")
-          data = re.sub(r"freellmapi-[0-9a-f]{48}", "[REDACTED]", data)
-          if hits:
-              with open(artifact, "w", encoding="utf-8") as fh:
-                  fh.write(data)
-              print("::error::FreeLLMAPI artifact leaked secrets (%s); re-redacted"
-                    % ", ".join(hits))
-          with open("out/freellmapi-scan.json", "w", encoding="utf-8") as fh:
-              json.dump({"hits": hits}, fh)
-          raise SystemExit(1 if hits else 0)
-          PY
+          python3 scripts/freellmapi_redact.py --scan out "$DIR" "$ENV_FILE" || scan_status=$?
           docker rm -f "$CONTAINER" || true
           docker volume rm -f "$VOLUME" || true
           # Секреты роутера (config.json с провайдерскими ключами и admin-паролем,
