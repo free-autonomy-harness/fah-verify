@@ -44,7 +44,8 @@ def post_failure(token: str, repo: str, sha: str, description: str, url: str) ->
 
 
 def read_head_sha(path: str) -> str:
-    text = open(path, encoding="utf-8").read().strip()
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read().strip()
     if not _EXACT_SHA_RE.fullmatch(text):
         raise RuntimeError(f"{path} does not contain an exact 40-hex head SHA")
     return text
