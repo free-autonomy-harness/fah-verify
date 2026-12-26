@@ -83,15 +83,17 @@ BOT_SCAN_SKIP_DIRS = SKIP_DIRS | {"tests", "test", "docs", "doc", "examples"}
 
 # Паттерны hardcoded-секретов для grep (single-quoted через shlex.quote, так
 # что кавычки внутри безопасны). Класс значения допускает спецсимволы реальных
-# токенов (точки, двоеточия, слэши), а не только [A-Za-z0-9_-].
+# токенов (точки, двоеточия, слэши), а не только [A-Za-z0-9_-]. Кавычка вокруг
+# значения ОПЦИОНАЛЬНА: некавыченное присваивание `NVIDIA_API_KEY=nvapi-...`
+# раньше ускользало от скана (false negative, аудит F6).
 SECRETS_ERE = (
     "(TELEGRAM|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)"
-    "[[:space:]]*[:=][[:space:]]*[\"'][-A-Za-z0-9_.:/+=]{16,}[\"']"
+    "[[:space:]]*[:=][[:space:]]*[\"']?[-A-Za-z0-9_.:/+=]{16,}[\"']?"
 )
 BOT_SECRETS_ERE = (
     "(TELEGRAM_BOT_TOKEN|BOT_TOKEN|DISCORD_TOKEN|NVIDIA|OPENAI|ANTHROPIC)"
     "_[A-Z_]*(KEY|TOKEN|SECRET)"
-    "[[:space:]]*[:=][[:space:]]*[\"'][-A-Za-z0-9_.:/+=]{16,}[\"']"
+    "[[:space:]]*[:=][[:space:]]*[\"']?[-A-Za-z0-9_.:/+=]{16,}[\"']?"
 )
 # tests/ исключены: dummy-токены в фикстурах — не утечка (FP).
 SECRETS_EXCLUDES = (

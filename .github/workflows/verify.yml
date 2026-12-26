@@ -202,6 +202,12 @@ jobs:
           if [ "$MODE" != "ref" ]; then
             [ -n "$WORK_REPO" ] || fail "work_repo is required when mode=patch"
             [ -n "$RUN_ID" ] || fail "run_id is required when mode=patch"
+            # F5: run_id становится run-id в кросс-репном download-artifact:
+            # непроверенный numeric допускал мусор ('1e5', '-1', 'abc') до
+            # самой попытки скачивания. Ref/bootstrap RUN_ID не используют.
+            case "$RUN_ID" in
+              *[!0-9]*) fail "run_id must be numeric" ;;
+            esac
             work_repo="$(normalize_repo "$WORK_REPO")" || fail "cannot normalize work_repo '$WORK_REPO': owner unknown"
             validate_repo "$work_repo" "work_repo"
             work_name="${work_repo##*/}"
