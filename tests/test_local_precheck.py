@@ -666,5 +666,111 @@ class SurrogateOutputTest(unittest.TestCase):
         self.assertIn("\\ud800", out.getvalue())
 
 
+class SuccessOutputRedactionTest(unittest.TestCase):
+    """Success-JSON проходит ту же _redact, что и error-путь.
+
+    result приходит из review_pull (например, error_detail в
+    model_attempts может содержать эхо upstream) - секреты не должны уйти
+    в stdout даже на success-пути. Для текста без секретов _redact -
+    no-op: вывод байт-в-байт прежний.
+    """
+
+    def test_secret_shapes_in_result_are_redacted_on_success_path(self) -> None:
+        result = {
+            "verdict": "reject",
+            "model_attempts": [
+                {
+                    "model": "m1",
+                    "error_detail": (
+                        "upstream echoed sk-XyZ98765abcd and "
+                        "ghp_AbCdEfGh12345678"
+                    ),
+                }
+            ],
+        }
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                local_precheck.mr, "review_pull", return_value=result
+            ),
+            mock.patch.dict(os.environ, {"GH_TOKEN": "dummy-token"}),
+            redirect_stdout(out),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertNotIn("sk-XyZ98765abcd", text)
+        self.assertNotIn("ghp_AbCdEfGh12345678", text)
+        self.assertIn("***", text)
+        # Отчёт остаётся валидным JSON с сохранённой структурой.
+        doc = json.loads(text)
+        self.assertEqual(
+            doc["result"]["model_attempts"][0]["error_detail"],
+            "upstream echoed *** and ***",
+        )
+
+    def test_env_secret_in_result_is_redacted_on_success_path(self) -> None:
+        result = {"verdict": "approve", "note": "leak nvidia-val-9-secret"}
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                local_precheck.mr, "review_pull", return_value=result
+            ),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GH_TOKEN": "dummy-token",
+                    "NVIDIA_API_KEY_2": "nvidia-val-9-secret",
+                },
+            ),
+            redirect_stdout(out),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertNotIn("nvidia-val-9-secret", text)
+        self.assertIn("***", text)
+
+    def test_clean_result_output_is_unchanged_byte_for_byte(self) -> None:
+        # Текст без секретов: _redact - no-op, вывод идентичен прежнему
+        # (включая кириллицу и порядок ключей result).
+        result = {
+            "verdict": "approve",
+            "stream": 2,
+            "reasons": ["обычный текст — кириллица"],
+        }
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                local_precheck.mr, "review_pull", return_value=result
+            ),
+            mock.patch.dict(os.environ, {"GH_TOKEN": "dummy-token"}),
+            redirect_stdout(out),
+        ):
+            rc = local_precheck.main(["free-autonomy-harness/fah-verify", "36"])
+
+        self.assertEqual(rc, 0)
+        expected = (
+            json.dumps(
+                {
+                    "result": {
+                        "verdict": "approve",
+                        "stream": 2,
+                        "reasons": ["обычный текст — кириллица"],
+                        "check_posted": False,
+                        "comment_posted": False,
+                    },
+                    "suppressed_publications": [],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
+        self.assertEqual(out.getvalue(), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

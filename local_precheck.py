@@ -250,12 +250,18 @@ def main(argv: list[str]) -> int:
     # ничего не отправлено. В локальном отчёте оба флага всегда false.
     result["check_posted"] = False
     result["comment_posted"] = False
+    # Финальный JSON проходит ту же редакцию секретов, что и error-путь
+    # (для текста без секретов _redact - no-op): secrets могут попасть в
+    # result (например, error_detail из model_attempts).
     print(
         _safe_text(
-            json.dumps(
-                {"result": result, "suppressed_publications": gh.suppressed},
-                ensure_ascii=False,
-                indent=2,
+            _redact(
+                json.dumps(
+                    {"result": result, "suppressed_publications": gh.suppressed},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                *secrets,
             )
         )
     )
