@@ -686,7 +686,8 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertIn('VOLUME="freellmapi-data-${RUN_ID}"', start_run)
         self.assertIn("umask 077", start_run)
         self.assertIn("::add-mask::", start_run)
-        self.assertIn("REDACTED", stop["run"])
+        # Редакция в Stop делегирована скрипту (N4), дубликата в workflow нет.
+        self.assertIn("scripts/freellmapi_redact.py", stop["run"])
 
     def test_freellmapi_endpoint_resolution_loopback_vs_external(self) -> None:
         # Исполняем реальный сниппет: инвертированный тернарник поймается.
@@ -761,6 +762,35 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("for secret in sorted(values", text)
         self.assertTrue((ROOT / "scripts" / "freellmapi_redact.py").is_file())
+
+    def test_freellmapi_post_scan_uses_redact_script(self) -> None:
+        # N9: пост-скан артефакта -- тоже единый источник: вызов
+        # freellmapi_redact.py --scan вместо inline-heredoc с копией
+        # логики (дрейф копии дал бы "редакт чист, скан слеп").
+        doc = _workflow()
+        stop = _step(doc, "Stop FreeLLMAPI router")
+        self.assertIn(
+            'python3 scripts/freellmapi_redact.py --scan out "$DIR" "$ENV_FILE"',
+            stop["run"],
+        )
+        text = WORKFLOW.read_text(encoding="utf-8")
+        # Inline-копия скана удалена: ни python-heredoc со сканом, ни
+        # дублированного regex/списка имён в workflow больше нет.
+        # (scan_status=0 -- легитимная shell-инициализация: при exit 0
+        # скрипта ||-ветка не выполняется.)
+        self.assertNotIn("unified_key_pattern", text)
+        self.assertNotIn("_API_KEY(_[0-9]+)", text)
+        self.assertNotIn("import subprocess", stop["run"])
+        self.assertNotIn("<<'PY'", stop["run"])
+        # Гейт не ослаблен: exit 1 скрипта роняет шаг через scan_status.
+        self.assertIn("|| scan_status=$?", stop["run"])
+        self.assertIn('exit "$scan_status"', stop["run"])
+        # Скан идёт после редакции и до upload'а лога.
+        names = [step.get("name") for step in _steps(doc)]
+        self.assertLess(
+            names.index("Stop FreeLLMAPI router"),
+            names.index("Upload FreeLLMAPI router log"),
+        )
 
     def test_default_repo_uses_fah_work_after_rename(self) -> None:
         # A-39: workflow-дефолт пуст; work собирается из owner репо
