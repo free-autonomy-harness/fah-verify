@@ -90,9 +90,14 @@ SECRETS_ERE = (
     "(TELEGRAM|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)"
     "[[:space:]]*[:=][[:space:]]*[\"']?[-A-Za-z0-9_.:/+=]{16,}[\"']?"
 )
+# Полные имена TELEGRAM_BOT_TOKEN/BOT_TOKEN/DISCORD_TOKEN матчатся сами по
+# себе (плюс опциональный суффикс _...KEY/TOKEN/SECRET); раньше обязательный
+# суффикс `_[A-Z_]*(KEY|TOKEN|SECRET)` съедал полное имя и пропускал
+# `TELEGRAM_BOT_TOKEN = '...'` (false negative). Для NVIDIA/OPENAI/ANTHROPIC
+# суффикс остаётся обязательным.
 BOT_SECRETS_ERE = (
-    "(TELEGRAM_BOT_TOKEN|BOT_TOKEN|DISCORD_TOKEN|NVIDIA|OPENAI|ANTHROPIC)"
-    "_[A-Z_]*(KEY|TOKEN|SECRET)"
+    "((TELEGRAM_BOT_TOKEN|BOT_TOKEN|DISCORD_TOKEN)(_[A-Z_]*(KEY|TOKEN|SECRET))?"
+    "|(NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET))"
     "[[:space:]]*[:=][[:space:]]*[\"']?[-A-Za-z0-9_.:/+=]{16,}[\"']?"
 )
 # tests/ исключены: dummy-токены в фикстурах — не утечка (FP).
