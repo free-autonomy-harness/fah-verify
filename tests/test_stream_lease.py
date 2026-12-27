@@ -1164,5 +1164,60 @@ class CliAcquireTest(unittest.TestCase):
         self.assertEqual(gh.created, [])
 
 
+class WriteOutputValidationTest(unittest.TestCase):
+    """F7: _write_output валидирует имя/значение GITHUB_OUTPUT.
+
+    Прежнее поведение без проверки: `name` с переводом строки или мусорным
+    символом дописывал бы в GITHUB_OUTPUT произвольные пары key=value
+    (подделка output'ов шага). Тот же контракт, что verify.py
+    (_OUTPUT_NAME_RE + отказ на \n/\r).
+    """
+
+    def write(self, name: str, value: str) -> tuple[str, str]:
+        import contextlib
+        import io
+        import os
+        import tempfile
+        from unittest import mock
+
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            output_path = os.path.join(tmp, "github_output")
+            Path(output_path).write_text("")
+            with mock.patch.dict(
+                os.environ, {"GITHUB_OUTPUT": output_path}, clear=False
+            ), contextlib.redirect_stderr(stderr):
+                stream_lease._write_output(name, value)
+            with open(output_path, encoding="utf-8") as fh:
+                return fh.read(), stderr.getvalue()
+
+    def test_valid_name_and_value_are_written(self) -> None:
+        output, err = self.write("waited_seconds", "13")
+        self.assertEqual(output, "waited_seconds=13\n")
+        self.assertEqual(err, "")
+
+    def test_name_with_newline_is_refused(self) -> None:
+        output, err = self.write("stream\ninjected=1", "x")
+        self.assertEqual(output, "")
+        self.assertIn("refusing unsafe GITHUB_OUTPUT", err)
+
+    def test_name_with_bad_character_is_refused(self) -> None:
+        # `-` разрешён (канон verify.py), остальные мусорные символы — нет.
+        output, err = self.write("stream-x", "x")
+        self.assertEqual(output, "stream-x=x\n")
+        for name in ("stream x", "1stream", "stream;id"):
+            with self.subTest(name=name):
+                output, err = self.write(name, "x")
+                self.assertEqual(output, "")
+                self.assertIn("refusing unsafe GITHUB_OUTPUT", err)
+
+    def test_value_with_newline_is_refused(self) -> None:
+        for value in ("13\ninjected=1", "13\r\ninjected=1"):
+            with self.subTest(value=value):
+                output, err = self.write("waited_seconds", value)
+                self.assertEqual(output, "")
+                self.assertIn("refusing unsafe GITHUB_OUTPUT", err)
+
+
 if __name__ == "__main__":
     unittest.main()

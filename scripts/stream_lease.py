@@ -44,6 +44,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -596,13 +597,25 @@ def acquire(
         return selection
 
 
+# Тот же контракт, что verify.py::_write_output (аудит F7): имя — по regex,
+# значение — без переводов строк, иначе длина/содержимое output'а подделывается.
+_OUTPUT_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+
+
 def _write_output(name: str, value: str) -> None:
     output_path = os.environ.get("GITHUB_OUTPUT")
     if not output_path:
         return
+    text = str(value)
+    if not _OUTPUT_NAME_RE.fullmatch(name) or "\n" in text or "\r" in text:
+        print(
+            f"stream_lease: refusing unsafe GITHUB_OUTPUT {name}={text!r}",
+            file=sys.stderr,
+        )
+        return
     try:
         with open(output_path, "a", encoding="utf-8") as fh:
-            fh.write(f"{name}={value}\n")
+            fh.write(f"{name}={text}\n")
     except OSError as exc:
         print(f"stream_lease: cannot write GITHUB_OUTPUT: {exc}", file=sys.stderr)
 
