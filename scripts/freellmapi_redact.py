@@ -14,6 +14,12 @@
 не значения), отчёт -- ``<dir>/freellmapi-scan.json``, exit 1
 (fail-closed); чисто -- exit 0. Вместо файла можно передать каталог:
 сканируются все файлы каталога (один уровень).
+
+Нечитаемый СУЩЕСТВУЮЩИЙ источник секретов (config.json/env-файл есть, но
+нет прав и ``sudo -n cat`` не сработал или завис) -- fail-closed: exit 2,
+в redact-режиме сырьё не выпускается на stdout, в --scan отчёт не
+пишется как «clean». Отсутствие файла (шаг без аренды роутера) --
+штатный пустой источник, как и раньше.
 """
 from __future__ import annotations
 
@@ -33,17 +39,44 @@ SECRET_NAMES = (
 
 UNIFIED_KEY_RE = re.compile(rb"freellmapi-[0-9a-f]{48}")
 
+SUDO_TIMEOUT = 10
+
+
+class SourceUnavailable(RuntimeError):
+    """Существующий источник секретов не читается: fail-closed."""
+
 
 def _read(path: str) -> str:
+    """Прочитать файл; отсутствие файла -- пустая строка.
+
+    Файл (или каталог) существует, но открыть его нельзя: пробуем
+    ``sudo -n cat`` с ограничением времени (каталог роутера принадлежит
+    uid 1000 и закрыт 700). Любой сбой sudo/таймаут -- SourceUnavailable,
+    чтобы вызывающий не продолжил с неполным набором секретов.
+    """
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
     except OSError:
-        # Каталог роутера принадлежит uid 1000 и закрыт 700: читаем sudo.
-        proc = subprocess.run(
-            ["sudo", "-n", "cat", path], capture_output=True, text=True
-        )
-        return proc.stdout if proc.returncode == 0 else ""
+        try:
+            proc = subprocess.run(
+                ["sudo", "-n", "cat", path],
+                capture_output=True,
+                text=True,
+                timeout=SUDO_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SourceUnavailable(
+                "cannot read %s (%s)" % (os.path.basename(path), type(exc).__name__)
+            ) from exc
+        if proc.returncode != 0:
+            raise SourceUnavailable(
+                "cannot read %s (sudo -n exit %d)"
+                % (os.path.basename(path), proc.returncode)
+            )
+        return proc.stdout
 
 
 def named_secrets(base: str, env_file: str) -> dict[str, str]:
@@ -61,9 +94,15 @@ def named_secrets(base: str, env_file: str) -> dict[str, str]:
             or name in SECRET_NAMES
         ):
             named[name] = value
-    try:
-        config = json.loads(_read(os.path.join(base, "config.json")) or "{}")
-    except ValueError:
+    raw_config = _read(os.path.join(base, "config.json"))
+    if raw_config:
+        try:
+            config = json.loads(raw_config)
+        except ValueError as exc:
+            raise SourceUnavailable("config.json is not valid JSON") from exc
+        if not isinstance(config, dict):
+            raise SourceUnavailable("config.json is not a JSON object")
+    else:
         config = {}
     admin = (config.get("admin") or {}).get("password")
     if admin:
@@ -151,19 +190,28 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if scan_mode:
-        artifact, base, env_file = args
-        hits = scan_path(Path(artifact), base, env_file)
-        if hits:
-            print(
-                "::error::FreeLLMAPI artifact leaked secrets (%s); re-redacted"
-                % ", ".join(sorted(set(hits)))
-            )
-            return 1
-        print("FreeLLMAPI artifact scan: clean")
-        return 0
-    base, env_file = args
-    values = secret_values(base, env_file)
+    try:
+        if scan_mode:
+            artifact, base, env_file = args
+            hits = scan_path(Path(artifact), base, env_file)
+            if hits:
+                print(
+                    "::error::FreeLLMAPI artifact leaked secrets (%s); re-redacted"
+                    % ", ".join(sorted(set(hits)))
+                )
+                return 1
+            print("FreeLLMAPI artifact scan: clean")
+            return 0
+        base, env_file = args
+        values = secret_values(base, env_file)
+    except SourceUnavailable as exc:
+        # Fail-closed: нечитаемый источник секретов -- не "clean" и не
+        # повод пропустить сырьё лога. Значения не печатаем.
+        print(
+            "::error::FreeLLMAPI secrets source unavailable: %s (fail-closed)" % exc,
+            file=sys.stderr,
+        )
+        return 2
     sys.stdout.buffer.write(redact(sys.stdin.buffer.read(), values))
     return 0
 

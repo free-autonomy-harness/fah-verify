@@ -678,6 +678,10 @@ jobs:
             # N4: единый источник редакции -- scripts/freellmapi_redact.py.
             python3 scripts/freellmapi_redact.py "$DIR" "$ENV_FILE"
           }
+          # Fail-closed источников редакции: config.json после chown 1000/600
+          # читается только через sudo -n (и env-файл). Проверяем до старта
+          # роутера, чтобы не выпустить сырой лог при недоступном источнике.
+          python3 scripts/freellmapi_redact.py "$DIR" "$ENV_FILE" </dev/null >/dev/null
           IMAGE="ghcr.io/tashfeenahmed/freellmapi:v0.16.72@sha256:98bfe870c08b266a4494206738f872ea2662b3efd5331a42c8ebf56835e27c1c"
           docker pull "$IMAGE"
           docker run -d --name "$CONTAINER" -p "${GW}:3001:3001" --env-file "$ENV_FILE" -v "$DIR/config.json:/run/freellmapi.config.json:ro" -v "$VOLUME:/app/server/data" "$IMAGE"
