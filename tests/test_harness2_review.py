@@ -606,6 +606,16 @@ class Harness2ModuleTest(unittest.TestCase):
         )
         self.assertIn("{{DIFF}}", prompt_injection)
 
+    def test_assembler_prompt_has_no_unresolved_placeholders(self) -> None:
+        # Регрессия: шаблон ассемблера нёс {{PR_TITLE}}/{{FILES}}/{{DIFF}},
+        # которые build_assembler_prompt не подставляет (базовый prompt уже
+        # содержит их отрендеренными) — плейсхолдеры утекали в LLM (verify#81
+        # meta-review reject).
+        prompt = harness2_review.build_assembler_prompt("БАЗОВЫЙ PROMPT", [])
+        self.assertNotIn("{{", prompt)
+        # Единственный плейсхолдер шаблона — CANDIDATES, он подставлен.
+        self.assertIn("(кандидатов нет)", prompt)
+
     def test_consensus_or_reject_unit(self) -> None:
         agree = [
             {"verdict": "approve", "reasons": ["а"]},
