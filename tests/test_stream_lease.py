@@ -10,6 +10,7 @@ import copy
 import re
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -895,7 +896,7 @@ class LeaseGitHubValidationTest(unittest.TestCase):
             def __exit__(self, *args: object) -> None:
                 return None
 
-            def read(self) -> bytes:
+            def read(self, size: int = -1) -> bytes:
                 return b'{"ok": true}'
 
         def fake_urlopen(req: object, timeout: int = 30) -> FakeResponse:
@@ -915,6 +916,126 @@ class LeaseGitHubValidationTest(unittest.TestCase):
                 "https://api.github.com/repos/o/r",
             ],
         )
+
+
+class BoundedReadTest(unittest.TestCase):
+    """P4: ответ/тело ошибки GitHub API читаются с лимитом (без unbounded)."""
+
+    class _Stream:
+        def __init__(self, data: bytes, content_length: str | None = None) -> None:
+            self._data = data
+            self._pos = 0
+            self.requested: list[int] = []
+            self.headers = (
+                {} if content_length is None else {"Content-Length": content_length}
+            )
+
+        def read(self, size: int = -1) -> bytes:
+            self.requested.append(size)
+            if size is None or size < 0:
+                chunk = self._data[self._pos :]
+            else:
+                chunk = self._data[self._pos : self._pos + size]
+            self._pos += len(chunk)
+            return chunk
+
+    def test_normal_response_is_byte_for_byte(self) -> None:
+        payload = b'{"ok": true, "n": 1}'
+        stream = self._Stream(payload, str(len(payload)))
+        self.assertEqual(
+            stream_lease._read_limited(stream, 1024, what="resp"), payload
+        )
+        # Чтение ограничено cap+1, а не безразмерным read().
+        self.assertEqual(stream.requested, [1025])
+
+    def test_oversized_content_length_response_is_refused(self) -> None:
+        stream = self._Stream(b"{}", str(stream_lease.MAX_RESPONSE_BYTES + 1))
+        with self.assertRaises(stream_lease.StreamConfigError) as ctx:
+            stream_lease._read_limited(
+                stream, stream_lease.MAX_RESPONSE_BYTES, what="resp"
+            )
+        self.assertIn("exceeds cap", str(ctx.exception))
+        # До чтения тела дело не дошло (Content-Length отсечён заранее).
+        self.assertEqual(stream.requested, [])
+
+    def test_oversized_body_without_content_length_is_refused(self) -> None:
+        # Chunked/без Content-Length: превышение ловится по факту чтения.
+        limit = 16
+        stream = self._Stream(b"x" * (limit + 5))
+        with self.assertRaises(stream_lease.StreamConfigError) as ctx:
+            stream_lease._read_limited(stream, limit, what="resp")
+        self.assertIn("exceeds cap", str(ctx.exception))
+        self.assertEqual(stream.requested, [limit + 1])
+
+    def test_request_oversized_response_fails_closed(self) -> None:
+        from unittest import mock
+
+        gh = LeaseGitHub("token")
+
+
+        class Oversized:
+            headers = {"Content-Length": str(stream_lease.MAX_RESPONSE_BYTES + 1)}
+
+            def __enter__(self) -> "Oversized":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self, size: int = -1) -> bytes:
+                raise AssertionError("read must not be called past Content-Length")
+
+        with mock.patch("urllib.request.urlopen", return_value=Oversized()):
+            with self.assertRaises(stream_lease.StreamConfigError):
+                gh._request("GET", "/repos/o/r")
+
+    def test_error_body_is_capped_and_truncated(self) -> None:
+        from unittest import mock
+
+        gh = LeaseGitHub("token")
+
+        class HugeError(urllib.error.HTTPError):
+            def __init__(self) -> None:
+                super().__init__(
+                    "https://api.github.com/repos/o/r", 500, "boom", {}, None
+                )
+                self.requested: list[int] = []
+
+            def read(self, size: int = -1) -> bytes:
+                self.requested.append(size)
+                return b"e" * (stream_lease.MAX_ERROR_BYTES + 1000)
+
+        err = HugeError()
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(stream_lease.StreamConfigError) as ctx:
+                gh._request("GET", "/repos/o/r")
+        msg = str(ctx.exception)
+        self.assertIn("GitHub API 500", msg)
+        self.assertIn("[truncated]", msg)
+        # Чтение ошибки ограничено cap+1, не безразмерное.
+        self.assertEqual(err.requested, [stream_lease.MAX_ERROR_BYTES + 1])
+
+    def test_normal_error_body_preserved_without_truncation_marker(self) -> None:
+        from unittest import mock
+
+        gh = LeaseGitHub("token")
+        body = b'{"message": "Bad credentials"}'
+
+        class SmallError(urllib.error.HTTPError):
+            def __init__(self) -> None:
+                super().__init__(
+                    "https://api.github.com/repos/o/r", 401, "unauth", {}, None
+                )
+
+            def read(self, size: int = -1) -> bytes:
+                return body
+
+        with mock.patch("urllib.request.urlopen", side_effect=SmallError()):
+            with self.assertRaises(stream_lease.StreamConfigError) as ctx:
+                gh._request("GET", "/repos/o/r")
+        msg = str(ctx.exception)
+        self.assertIn('GitHub API 401 for /repos/o/r: {"message": "Bad credentials"}', msg)
+        self.assertNotIn("[truncated]", msg)
 
 
 class ReleaseTest(unittest.TestCase):

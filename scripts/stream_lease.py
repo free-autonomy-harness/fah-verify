@@ -72,6 +72,9 @@ from review_streams import (  # noqa: E402
 
 USER_AGENT = "harness-stream-lease/1.0"
 API_TIMEOUT = 30
+# P4: bounded чтение ответа/ошибки GitHub API (без unbounded read()).
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB на успешный JSON-ответ
+MAX_ERROR_BYTES = 64 * 1024  # 64 KiB на тело HTTP-ошибки
 # Fail-closed граница пагинации: бесконечный листинг не маскируется
 # частичным списком (потерянная страница = ложный «свободный» поток).
 _LEASE_MAX_PAGES = 100
@@ -86,6 +89,57 @@ _LEASE_MAX_PAGES = 100
 WAIT_BUDGET_SECONDS = 0.0
 WAIT_INITIAL_SECONDS = 15.0
 WAIT_MAX_SECONDS = 120.0
+
+
+def _declared_content_length(stream: Any) -> int | None:
+    headers = getattr(stream, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Content-Length")
+    except AttributeError:
+        return None
+    if raw is None:
+        return None
+    try:
+        declared = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return declared if declared >= 0 else None
+
+
+def _read_limited(stream: Any, limit: int, *, what: str) -> bytes:
+    """Прочитать поток не более limit байт; превышение — fail-closed.
+
+    Content-Length проверяется до чтения, фактическое чтение ограничено
+    ``limit + 1`` байтом, чтобы обнаружить превышение без unbounded read().
+    Нормальный ответ возвращается байт-в-байт без изменений.
+    """
+    declared = _declared_content_length(stream)
+    if declared is not None and declared > limit:
+        raise StreamConfigError(
+            f"{what} exceeds cap: Content-Length {declared} > {limit} bytes"
+        )
+    data = stream.read(limit + 1)
+    if not data:
+        return b""
+    if len(data) > limit:
+        raise StreamConfigError(f"{what} exceeds cap: > {limit} bytes")
+    return data
+
+
+def _read_error_body(exc: Any, limit: int) -> tuple[str, bool]:
+    """Прочитать тело HTTP-ошибки не более limit байт; лишнее — обрезка."""
+    try:
+        data = exc.read(limit + 1)
+    except Exception:
+        return "", False
+    if not data:
+        return "", False
+    truncated = len(data) > limit
+    if truncated:
+        data = data[:limit]
+    return data.decode("utf-8", "replace"), truncated
 
 
 class LeaseGitHub:
@@ -125,11 +179,15 @@ class LeaseGitHub:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=API_TIMEOUT) as resp:
-                payload = resp.read()
+                payload = _read_limited(
+                    resp, MAX_RESPONSE_BYTES, what=f"GitHub API response for {path}"
+                )
         except urllib.error.HTTPError as exc:
+            error_body, error_truncated = _read_error_body(exc, MAX_ERROR_BYTES)
+            suffix = " [truncated]" if error_truncated else ""
             raise StreamConfigError(
                 f"GitHub API {exc.code} for {path}: "
-                f"{exc.read().decode('utf-8', 'replace')[:200]}"
+                f"{error_body[:200]}{suffix}"
             ) from exc
         except urllib.error.URLError as exc:
             raise StreamConfigError(
