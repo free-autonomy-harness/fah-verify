@@ -116,12 +116,17 @@ def load_checks(path: Path, target: str) -> list[dict[str, Any]]:
     import yaml
 
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    checks = (data.get("targets") or {}).get(target)
+    targets = data.get("targets") or {}
+    if not isinstance(targets, dict):
+        raise RuntimeError("checks.yml: targets must be a mapping of target -> list")
+    checks = targets.get(target)
     if checks is None:
-        # Новый target подключается без копирования policy: общий baseline,
-        # а профиль (static-site/node-app) обнаруживается позже по содержимому
-        # checkout.
-        return [{"name": "readme-exists", "run": "test -s README.md", "timeout_seconds": 60}]
+        # Неизвестный target — fail-closed: baseline readme-exists пропускал
+        # репозиторий без единой реальной проверки (ok=True). Новый target
+        # обязан быть объявлен в checks.yml явно.
+        raise RuntimeError(
+            f"unknown target {target!r}: no targets entry in {path}"
+        )
     if not isinstance(checks, list):
         raise RuntimeError(f"checks for target {target!r} must be a list")
     return checks
@@ -202,21 +207,109 @@ def git_auth_args(token: str) -> list[str]:
     ]
 
 
+# В git не передаём всё окружение (TARGET_TOKEN, GITHUB_TOKEN, HEAD_SHA,
+# GITHUB_OUTPUT и т.п.): только то, без чего не работают git/тесты и
+# git-конфиг origin'а в тестах.
+_GIT_ENV_ALLOW = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_SSH_COMMAND",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+)
+
+
 def _git_env() -> dict[str, str]:
-    env = dict(os.environ)
+    env = {
+        key: os.environ[key] for key in _GIT_ENV_ALLOW if key in os.environ
+    }
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
 
 
 # -------------------------------------------------------------------- prepare
-def _write_json_private(path: Path, payload: dict[str, Any]) -> None:
-    """JSON-файл с правами 0600 (координаты не читаются чужими процессами)."""
+def _write_json_private(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    contain_in: Path | None = None,
+) -> None:
+    """JSON-файл с правами 0600 (координаты не читаются чужими процессами).
+
+    Запись атомарная: уникальный tmp внутри каталога назначения создаётся
+    O_CREAT|O_EXCL|O_NOFOLLOW (0600) и подменяет цель через os.replace.
+    Симлинк ``verify-report.json -> victim`` не разыменовывается: victim не
+    перезаписывается и chmod не уходит по ссылке — подменяется сама ссылка.
+    ``contain_in`` (если задан) запрещает запись за пределы prepared-каталога.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if contain_in is not None:
+        root = Path(contain_in).resolve()
+        parent = path.parent.resolve()
+        try:
+            parent.relative_to(root)
+        except ValueError:
+            raise RuntimeError(
+                f"refusing to write {path} outside prepared dir {root}"
+            ) from None
+        if not path.name or path.name in (".", ".."):
+            raise RuntimeError(f"refusing unsafe output file name: {path}")
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    os.chmod(path, 0o600)
+    parent = path.parent
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd: int | None = None
+    tmp: Path | None = None
+    for _ in range(100):
+        candidate = parent / (
+            f".{path.name}.tmp-{os.getpid()}-{os.urandom(8).hex()}"
+        )
+        try:
+            fd = os.open(str(candidate), flags, 0o600)
+        except FileExistsError:
+            continue
+        tmp = candidate
+        break
+    if fd is None or tmp is None:
+        raise RuntimeError(f"cannot create temporary file next to {path}")
+    try:
+        # fchmod по открытому fd: не следует по симлинку (fd уже O_NOFOLLOW).
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp), str(path))
+        tmp = None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -362,7 +455,7 @@ def prepare_target(
         "live_url": str(live_url or ""),
         "work_dir": work.name,
     }
-    _write_json_private(prepared / METADATA_FILE, metadata)
+    _write_json_private(prepared / METADATA_FILE, metadata, contain_in=prepared)
     return metadata
 
 
@@ -475,7 +568,20 @@ def run_target_checks(
         raise RuntimeError("metadata has no exact head_sha")
     if not target or not target_repo:
         raise RuntimeError("metadata has no target/target_repo")
-    work = prepared / str(metadata.get("work_dir") or WORK_DIR)
+    work_name = str(metadata.get("work_dir") or WORK_DIR)
+    work_candidate = Path(work_name)
+    if (
+        not work_name
+        or work_candidate.is_absolute()
+        or work_candidate.name != work_name
+        or work_name in (".", "..")
+    ):
+        raise RuntimeError(f"invalid work_dir in metadata: {work_name!r}")
+    work = (prepared / work_name).resolve()
+    if work.parent != prepared:
+        raise RuntimeError(
+            f"work_dir escapes prepared dir: {work_name!r}"
+        )
     if not work.is_dir():
         raise RuntimeError(f"prepared workdir is missing: {work}")
 
@@ -543,8 +649,12 @@ def run_target_checks(
         "budget_seconds": budget,
         "checks": results,
     }
-    destination = Path(report_path) if report_path else prepared / REPORT_FILE
-    _write_json_private(destination, report)
+    if report_path:
+        _write_json_private(Path(report_path), report)
+    else:
+        _write_json_private(
+            prepared / REPORT_FILE, report, contain_in=prepared
+        )
     return report
 
 
