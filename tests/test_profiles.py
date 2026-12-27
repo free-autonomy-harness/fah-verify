@@ -330,7 +330,7 @@ class ModeContractTest(unittest.TestCase):
             self.assertIn("unittest discover -s tests", by_name["python-tests"]["run"])
             self.assertIn("find .", by_name["python-artefacts"]["run"])
             self.assertIn("__pycache__", by_name["python-artefacts"]["run"])
-            self.assertIn("grep -RInE", by_name["python-secrets"]["run"])
+            self.assertIn("grep -rInE", by_name["python-secrets"]["run"])
 
     def test_python_checks_fail_closed_without_sources_or_tests(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1119,6 +1119,173 @@ print(json.dumps({
             if core.get(key) != expected[key]
         }
         self.assertEqual(drift, {}, f"profile vocabulary drift core vs verify: {drift}")
+
+
+class ProfilesP3AuditTest(unittest.TestCase):
+    """P3-аудит fah-verify (main 24cc1eb): DISCORD/Telegram-секреты, workdir
+    под build/tests/docs, symlink-чтение вне репозитория."""
+
+    ENV = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "CI": "1",
+    }
+
+    def python_repo(self, root: Path) -> None:
+        (root / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+        (root / "app.py").write_text("VALUE = 1\n")
+        (root / "tests").mkdir()
+        (root / "tests" / "test_app.py").write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        self.assertEqual(1, 1)\n"
+        )
+
+    def bot_repo(self, root: Path) -> None:
+        (root / "bot.py").write_text("print('bot')\n")
+        (root / "tests").mkdir()
+        (root / "tests" / "test_bot.py").write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        self.assertEqual(1, 1)\n"
+        )
+
+    def run_check(self, root: Path, check: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", "-lc", str(check["run"])],
+            cwd=str(root), env=self.ENV, text=True, capture_output=True,
+        )
+
+    def run_secrets(self, root: Path, checks: list[dict], name: str) -> subprocess.CompletedProcess:
+        check = next(c for c in checks if c["name"] == name)
+        return self.run_check(root, check)
+
+    # --- P3-a: DISCORD/Telegram секреты и bot-маркер -----------------------
+
+    def test_discord_token_caught_in_python_mode(self) -> None:
+        for line in (
+            "DISCORD_TOKEN = 'MTIzNDU2Nzg5MDEyMzQ1Njc4OTA'",
+            'DISCORD_TOKEN="MTIzNDU2Nzg5MDEyMzQ1Njc4OTA"',
+            "DISCORD_BOT_TOKEN=MTIzNDU2Nzg5MDEyMzQ1Njc4OTA",
+        ):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.python_repo(root)
+                (root / "settings.py").write_text(f"{line}\n")
+                proc = self.run_secrets(root, python_checks(root), "python-secrets")
+                self.assertNotEqual(proc.returncode, 0, f"DISCORD secret must fail: {line}")
+                self.assertIn("hardcoded secret found", proc.stdout + proc.stderr)
+
+    def test_discord_token_is_bot_marker(self) -> None:
+        for line in (
+            # Одинокое упоминание DISCORD_TOKEN (без второго в os.environ):
+            # старый BOT_ENV_RE требовал `.*_` и такой маркер пропускал.
+            "DISCORD_TOKEN = load_secret()\n",
+            "TOKEN = os.getenv('DISCORD_TOKEN')\n",
+            "DISCORD_BOT_TOKEN = load_secret()\n",
+        ):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.python_repo(root)
+                (root / "settings.py").write_text(line)
+                self.assertEqual(detect_mode(root), BOT)
+
+    def test_telegram_api_key_caught_in_bot_mode(self) -> None:
+        for line in (
+            "TELEGRAM_API_KEY = '123456789:AAEdummy-token-0000'",
+            'TELEGRAM_API_KEY="123456789:AAEdummy-token-0000"',
+            "TELEGRAM_API_KEY=123456789:AAEdummy-token-0000",
+            "DISCORD_BOT_TOKEN = 'MTIzNDU2Nzg5MDEyMzQ1Njc4OTA'",
+            "TELEGRAM_BOT_TOKEN = '123456789:AAEdummy-token-0000'",
+        ):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.bot_repo(root)
+                (root / "config.py").write_text(f"{line}\n")
+                proc = self.run_secrets(root, bot_checks(root), "bot-secrets")
+                self.assertNotEqual(proc.returncode, 0, f"bot secret must fail: {line}")
+                self.assertIn("hardcoded secret found", proc.stdout + proc.stderr)
+
+    def test_telegram_api_key_env_lookup_not_flagged(self) -> None:
+        for line in (
+            "TELEGRAM_API_KEY = os.environ.get('TELEGRAM_API_KEY')",
+            "TELEGRAM_API_KEY = 'short'",
+            "DISCORD_TOKEN = os.environ.get('DISCORD_TOKEN')",
+            "VALUE = 1",
+        ):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.bot_repo(root)
+                (root / "config.py").write_text(f"{line}\n")
+                proc = self.run_secrets(root, bot_checks(root), "bot-secrets")
+                self.assertTrue(proc.returncode == 0, f"false positive: {line}: {proc.stdout}{proc.stderr}")
+
+    # --- P3-b: workdir под build/tests/docs --------------------------------
+
+    def test_bot_markers_relative_to_workdir_under_build(self) -> None:
+        for parent in ("build", "tests", "docs"):
+            with self.subTest(parent=parent), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / parent / "repo"
+                root.mkdir(parents=True)
+                (root / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+                (root / "settings.py").write_text(
+                    "TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')\n"
+                )
+                self.assertEqual(detect_mode(root), BOT)
+
+    def test_bot_markers_still_skip_docs_and_tests_inside_repo(self) -> None:
+        for sub in ("docs", "tests", "examples"):
+            with self.subTest(sub=sub), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "build" / "repo"
+                subdir = root / sub
+                subdir.mkdir(parents=True)
+                (root / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+                (root / "app.py").write_text("VALUE = 1\n")
+                (subdir / "note.py").write_text(
+                    "TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')\n"
+                )
+                self.assertEqual(detect_mode(root), PYTHON)
+
+    # --- P3-c: symlink-файлы не читаются --------------------------------
+
+    def test_py_sources_and_checks_skip_symlink_outside_repo(self) -> None:
+        from scripts.profiles import _py_sources
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self.python_repo(root)
+            outside = Path(tmp) / "outside_secret.txt"
+            outside.write_text(
+                "NVIDIA_API_KEY = 'sk-proj.outside1234567890abcd'\n"
+                "this is not valid python !!!\n"
+            )
+            (root / "linked.py").symlink_to(outside)
+            self.assertNotIn(root / "linked.py", _py_sources(root))
+            self.assertNotIn(outside, _py_sources(root))
+
+            checks = python_checks(root)
+            compile_proc = self.run_check(root, next(c for c in checks if c["name"] == "python-compile"))
+            self.assertEqual(compile_proc.returncode, 0, compile_proc.stderr)
+            secrets_proc = self.run_secrets(root, checks, "python-secrets")
+            self.assertEqual(secrets_proc.returncode, 0, secrets_proc.stdout + secrets_proc.stderr)
+            self.assertNotIn("outside_secret", compile_proc.stdout + compile_proc.stderr)
+            self.assertNotIn("SECRET OUTSIDE", secrets_proc.stdout + secrets_proc.stderr)
+
+    def test_symlink_to_external_secret_not_read_by_grep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self.python_repo(root)
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("NVIDIA_API_KEY = 'sk-proj.outside1234567890abcd'\n")
+            (root / "leak.py").symlink_to(outside)
+            proc = self.run_secrets(root, python_checks(root), "python-secrets")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotIn("outside.txt", proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

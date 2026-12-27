@@ -60,7 +60,7 @@ VITE_CONFIGS = (
 # Маркеры bot-репозитория (серверный бот, например Telegram-инфлюенсер).
 BOT_FILES = ("bot.py", "run_bot.py")
 BOT_DIRS = ("bot", "telegram", "discord")
-BOT_ENV_RE = re.compile(r"(TELEGRAM|BOT|DISCORD)_.*_(TOKEN|KEY|SECRET)")
+BOT_ENV_RE = re.compile(r"(TELEGRAM|BOT|DISCORD)_(.*_)?(TOKEN|KEY|SECRET)")
 
 # Мусор, который не должен попадать в проверку секретов/маркеров и компиляцию.
 SKIP_DIRS = {
@@ -87,16 +87,19 @@ BOT_SCAN_SKIP_DIRS = SKIP_DIRS | {"tests", "test", "docs", "doc", "examples"}
 # значения ОПЦИОНАЛЬНА: некавыченное присваивание `NVIDIA_API_KEY=nvapi-...`
 # раньше ускользало от скана (false negative, аудит F6).
 SECRETS_ERE = (
-    "(TELEGRAM|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)"
+    "(TELEGRAM|DISCORD|NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET)"
     "[[:space:]]*[:=][[:space:]]*[\"']?[-A-Za-z0-9_.:/+=]{16,}[\"']?"
 )
 # Полные имена TELEGRAM_BOT_TOKEN/BOT_TOKEN/DISCORD_TOKEN матчатся сами по
 # себе (плюс опциональный суффикс _...KEY/TOKEN/SECRET); раньше обязательный
 # суффикс `_[A-Z_]*(KEY|TOKEN|SECRET)` съедал полное имя и пропускал
 # `TELEGRAM_BOT_TOKEN = '...'` (false negative). Для NVIDIA/OPENAI/ANTHROPIC
-# суффикс остаётся обязательным.
+# суффикс остаётся обязательным. TELEGRAM/DISCORD + суффикс (например
+# `TELEGRAM_API_KEY`, `DISCORD_BOT_TOKEN`) ловятся отдельной альтернацией:
+# без неё TELEGRAM_API_KEY в bot-режиме ускользал (P3-a).
 BOT_SECRETS_ERE = (
     "((TELEGRAM_BOT_TOKEN|BOT_TOKEN|DISCORD_TOKEN)(_[A-Z_]*(KEY|TOKEN|SECRET))?"
+    "|(TELEGRAM|DISCORD)_[A-Z_]*(KEY|TOKEN|SECRET)"
     "|(NVIDIA|OPENAI|ANTHROPIC)_[A-Z_]*(KEY|TOKEN|SECRET))"
     "[[:space:]]*[:=][[:space:]]*[\"']?[-A-Za-z0-9_.:/+=]{16,}[\"']?"
 )
@@ -247,7 +250,14 @@ def _has_bot_markers(workdir: Path) -> bool:
                 continue
             if path.suffix.lower() not in BOT_SCAN_CODE_EXTS:
                 continue
-            if any(part in BOT_SCAN_SKIP_DIRS for part in path.parts):
+            # Сравниваем относительный путь: workdir может сам лежать под
+            # каталогом с именем build/tests/docs (<tmp>/build/repo), и
+            # абсолютные parts ложно отбрасывали весь репозиторий.
+            try:
+                relative = path.relative_to(workdir)
+            except ValueError:
+                continue
+            if any(part in BOT_SCAN_SKIP_DIRS for part in relative.parts[:-1]):
                 continue
             try:
                 text = path.read_text(encoding="utf-8", errors="ignore")
@@ -340,6 +350,10 @@ def _py_sources(workdir: Path) -> list[Path]:
     """Python-файлы для проверки компиляции (без артефактов и зависимостей)."""
     sources: list[Path] = []
     for path in Path(workdir).rglob("*.py"):
+        # Symlink может указывать на файл вне checkout'а: не компилируем и
+        # не тянем его содержимое в отчёт (как static_site.html_pages).
+        if path.is_symlink():
+            continue
         try:
             relative = path.relative_to(workdir)
         except ValueError:
@@ -358,13 +372,16 @@ _PYCACHE_PREFIX = "/tmp/fah-verify-pycache"
 def _secrets_run(ere: str) -> str:
     """grep-команда с безопасным кавычением паттерна (shlex.quote).
 
+    Строчная `-r` (не `-R`): symlink-файлы внутри checkout'а не
+    разыменовываются, иначе секрет из файла вне репозитория попадал в отчёт.
+
     Коды grep: 0 = найдено (нарушение), 1 = не найдено (ок), 2+ = ошибка
     сканирования. Ошибку нельзя выдавать за «нарушений нет» — fail-closed.
     """
     excludes = " ".join(SECRETS_EXCLUDES)
     return (
         "status=0; "
-        f"grep -RInE {shlex.quote(ere)} {excludes} . || status=$?; "
+        f"grep -rInE {shlex.quote(ere)} {excludes} . || status=$?; "
         'if [ "$status" -eq 0 ]; then echo "hardcoded secret found"; exit 1; fi; '
         'if [ "$status" -ne 1 ]; then '
         'echo "secret scan failed: grep exit $status" >&2; exit 1; fi'
