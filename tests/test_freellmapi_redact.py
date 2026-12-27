@@ -1,16 +1,49 @@
 """Редакция логов FreeLLMAPI: значения секретов не переживают редакцию."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "freellmapi_redact.py"
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location("freellmapi_redact_t", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _fake_sudo_dir(tmp: Path, exit_code: int = 1) -> Path:
+    """Каталог с подставным sudo: детерминированно rc!=0 без реального sudo."""
+    bin_dir = tmp / "fakebin"
+    bin_dir.mkdir()
+    sudo = bin_dir / "sudo"
+    sudo.write_text(
+        "#!/bin/sh\n"
+        "echo 'sudo: a password is required' >&2\n"
+        "exit %d\n" % exit_code,
+        encoding="utf-8",
+    )
+    sudo.chmod(0o755)
+    return bin_dir
+
+
+def _env_with_fake_sudo(tmp: Path, sudo_rc: int = 1) -> dict:
+    bin_dir = _fake_sudo_dir(tmp, sudo_rc)
+    env = {**os.environ}
+    env["PATH"] = "%s%s%s" % (bin_dir, os.pathsep, env.get("PATH", ""))
+    return env
 
 
 class FreeLLMAPIRedactTest(unittest.TestCase):
@@ -206,6 +239,209 @@ class FreeLLMAPIRedactScanTest(unittest.TestCase):
             base, env_file, env = self._fixture(Path(tmp))
             proc = self._scan(Path(tmp) / "absent", base, env_file, env)
         self.assertEqual(proc.returncode, 0)
+
+
+class FreeLLMAPIRedactFailClosedTest(unittest.TestCase):
+    """Нечитаемый существующий источник секретов -- fail-closed (exit 2).
+
+    Модель боевого сбоя: config.json существует, но chmod 0 (uid 1000/600
+    в workflow), а ``sudo -n cat`` не срабатывает (rc!=0 / нет пароля).
+    Тогда ровно как в аудите: admin-password и config_key_* не должны
+    молча выпасть из редакции, ни --scan, ни redact-режим не вправе
+    назвать артефакт чистым или пропустить сырьё.
+    """
+
+    SECRET_ADMIN = "ADMIN-SECRET-XYZ"
+    SECRET_PROVIDER = "PROVIDER-SECRET-123456"
+
+    def _fixture(
+        self, tmp: Path, config_mode: int = 0, sudo_rc: int = 1
+    ) -> tuple[Path, Path, dict]:
+        base = tmp / "router"
+        base.mkdir()
+        config = base / "config.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "admin": {"password": self.SECRET_ADMIN},
+                    "keys": [{"key": self.SECRET_PROVIDER}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        config.chmod(config_mode)
+        env_file = tmp / "router.env"
+        env_file.write_text(
+            "ENCRYPTION_KEY=encryption-key-value\n", encoding="utf-8"
+        )
+        env = _env_with_fake_sudo(tmp, sudo_rc)
+        return base, env_file, env
+
+    def _unreadable_for_current_user(self, path: Path) -> bool:
+        try:
+            path.read_bytes()
+        except OSError:
+            return True
+        return False
+
+    def test_scan_unreadable_config_fails_closed_not_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base, env_file, env = self._fixture(Path(tmp))
+            if not self._unreadable_for_current_user(base / "config.json"):
+                self.skipTest("running with privileges that ignore chmod 0")
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            log = out_dir / "freellmapi.log"
+            original = (
+                "leak: %s and %s keep-me"
+                % (self.SECRET_ADMIN, self.SECRET_PROVIDER)
+            )
+            log.write_text(original, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--scan",
+                    str(out_dir),
+                    str(base),
+                    str(env_file),
+                ],
+                env=env,
+                capture_output=True,
+            )
+
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            output = proc.stdout + proc.stderr
+            self.assertIn(b"fail-closed", output)
+            self.assertNotIn(b"clean", proc.stdout.lower())
+            # Значения секретов не печатаются.
+            self.assertNotIn(self.SECRET_ADMIN.encode(), output)
+            self.assertNotIn(self.SECRET_PROVIDER.encode(), output)
+            # Отчёт не должен лгать {"hits": []} / утверждать чистоту.
+            report = out_dir / "freellmapi-scan.json"
+            if report.exists():
+                self.assertNotEqual(
+                    json.loads(report.read_text(encoding="utf-8")).get("hits"),
+                    [],
+                )
+
+    def test_redact_unreadable_config_does_not_emit_raw(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base, env_file, env = self._fixture(Path(tmp))
+            if not self._unreadable_for_current_user(base / "config.json"):
+                self.skipTest("running with privileges that ignore chmod 0")
+            payload = (
+                b"admin=%s provider=%s keep-me"
+                % (self.SECRET_ADMIN.encode(), self.SECRET_PROVIDER.encode())
+            )
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), str(base), str(env_file)],
+                input=payload,
+                env=env,
+                capture_output=True,
+            )
+
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn(b"fail-closed", proc.stderr)
+            # Сырьё не выпущено на stdout.
+            self.assertEqual(proc.stdout, b"")
+            self.assertNotIn(self.SECRET_ADMIN.encode(), proc.stdout)
+            self.assertNotIn(self.SECRET_PROVIDER.encode(), proc.stdout)
+
+    def test_redact_readable_config_still_redacts_bytewise(self) -> None:
+        # Нормальный путь не сломан: читаемый config/env редактируются
+        # байт-в-байт по значениям, прочий поток сохраняется.
+        with tempfile.TemporaryDirectory() as tmp:
+            base, env_file, env = self._fixture(Path(tmp), config_mode=0o600)
+            payload = (
+                b"line1: %s\nline2: %s\nline3: encryption-key-value\nkeep"
+                % (self.SECRET_ADMIN.encode(), self.SECRET_PROVIDER.encode())
+            )
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), str(base), str(env_file)],
+                input=payload,
+                env=env,
+                capture_output=True,
+            )
+
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stderr, b"")
+            expected = (
+                b"line1: [REDACTED]\nline2: [REDACTED]\nline3: [REDACTED]\nkeep"
+            )
+            self.assertEqual(proc.stdout, expected)
+
+    def test_sudo_cat_has_timeout_and_timeout_is_fail_closed(self) -> None:
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            base, _env_file, _env = self._fixture(Path(tmp))
+            if not self._unreadable_for_current_user(base / "config.json"):
+                self.skipTest("running with privileges that ignore chmod 0")
+            seen = {}
+
+            def fake_run(argv, **kwargs):
+                seen["argv"] = argv
+                seen["timeout"] = kwargs.get("timeout")
+                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+            with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(mod.SourceUnavailable) as ctx:
+                    mod._read(str(base / "config.json"))
+            self.assertEqual(seen["timeout"], 10)
+            self.assertEqual(seen["argv"][0], "sudo")
+            self.assertIn("TimeoutExpired", str(ctx.exception))
+
+            # И rc!=0 от sudo тоже SourceUnavailable, а не "".
+            with mock.patch.object(
+                mod.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["sudo"], 1, "", "sudo: a password is required"
+                ),
+            ):
+                with self.assertRaises(mod.SourceUnavailable):
+                    mod._read(str(base / "config.json"))
+
+    def test_invalid_json_config_is_fail_closed(self) -> None:
+        # Существующий, но битый config -- тоже не «пустой источник».
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "router"
+            base.mkdir()
+            (base / "config.json").write_text("{not json", encoding="utf-8")
+            env_file = Path(tmp) / "router.env"
+            env_file.write_text("ENCRYPTION_KEY=k\n", encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), str(base), str(env_file)],
+                input=b"payload",
+                env={**os.environ},
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertEqual(proc.stdout, b"")
+            self.assertIn(b"fail-closed", proc.stderr)
+
+    def test_missing_sources_still_pass_through(self) -> None:
+        # Отсутствие файлов -- штатный пустой источник, не ошибка.
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "absent" / "config.json"
+            self.assertEqual(mod._read(str(missing)), "")
+            env_file = Path(tmp) / "absent.env"
+            with mock.patch.dict(os.environ, {}, clear=True):
+                named = mod.named_secrets(str(Path(tmp) / "absent"), str(env_file))
+            self.assertEqual(named, {})
+
+
+    def test_workflow_start_validates_sources_before_router(self) -> None:
+        # Статическая проверка: Start проверяет источники редакции
+        # fail-closed до docker run (иначе недоступный config.json
+        # пропустит сырой лог в out/freellmapi.log).
+        workflow = (ROOT / ".github" / "workflows" / "meta-review.yml").read_text(
+            encoding="utf-8"
+        )
+        check = 'python3 scripts/freellmapi_redact.py "$DIR" "$ENV_FILE" </dev/null >/dev/null'
+        self.assertIn(check, workflow)
+        self.assertLess(workflow.index(check), workflow.index("docker run -d --name"))
 
 
 if __name__ == "__main__":
