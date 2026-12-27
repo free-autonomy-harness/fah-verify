@@ -47,8 +47,15 @@ def _numbered(secrets: Mapping[str, object], queue: str) -> list[int]:
     result: list[int] = []
     for name, value in secrets.items():
         match = _KEY_RE.fullmatch(name)
-        if match and str(value or "").strip() and int(match.group(1)) % 2 == parity:
-            result.append(int(match.group(1)))
+        if not (match and str(value or "").strip()):
+            continue
+        try:
+            index = int(match.group(1))
+        except (ValueError, OverflowError):
+            # Мусорное имя с гигантским номером не должно ронять выбор ключа.
+            continue
+        if index % 2 == parity:
+            result.append(index)
     return sorted(result)
 
 
@@ -130,9 +137,18 @@ def _canonical_subq_index(raw: str, start: int) -> str | None:
     ``start..16``: ``_1`` не существует (base = ключ 1), ``_0``/``_02``/
     ``_17``/суффиксы не становятся кандидатами.
     """
-    if str(int(raw)) != raw:
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit():
         return None
-    index = int(raw)
+    # Ограничиваем длину до int(): гигантская строка цифр иначе падает
+    # ValueError (лимит int_max_str_digits) или ест память — это мусор.
+    if len(raw) > len(str(_KEY_INDEX_MAX)):
+        return None
+    try:
+        index = int(raw)
+    except (ValueError, OverflowError):
+        return None
+    if str(index) != raw:
+        return None
     if not (start <= index <= _KEY_INDEX_MAX):
         return None
     return raw

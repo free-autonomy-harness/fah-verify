@@ -147,6 +147,18 @@ class NvidiaKeyConfigTest(unittest.TestCase):
             "NVIDIA_API_KEY_4",
         )
 
+    def test_huge_numbered_secret_name_is_ignored_not_crash(self) -> None:
+        # P4 аудит: int('9'*10000) бросает ValueError (лимит int_max_str_digits);
+        # мусорное имя с гигантским номером не должно ронять выбор ключа.
+        huge = "9" * 10000
+        secrets = {
+            f"NVIDIA_API_KEY_{huge}": "evil-giant",
+            "NVIDIA_API_KEY_2": "two",
+        }
+        self.assertEqual(
+            select_secret_name({}, secrets, "service"), "NVIDIA_API_KEY_2"
+        )
+
     def test_bounded_secret_values_includes_config_provider_secrets_and_checks_queue(self) -> None:
         env = {
             "CUSTOM_NVIDIA_SECRET": "custom-nvidia",
@@ -406,6 +418,24 @@ class ReviewerKeyChainTest(unittest.TestCase):
             select_review_key_name(config, {"SUBQ_API_KEY_6": "subq-six"}),
             "SUBQ_API_KEY_6",
         )
+
+    def test_huge_subq_index_fails_closed_without_valueerror(self) -> None:
+        # P4 аудит: subq-<10000 цифр> не должен валить review_key_chain
+        # сырым ValueError из int(raw) — запись считается мусором и
+        # игнорируется, валидная после неё продолжает работать.
+        huge = "9" * 10000
+        config = {
+            "review": {"key_chain": [f"subq-{huge}", "subq-6", "nvidia"]}
+        }
+        self.assertEqual(review_key_chain(config), ["SUBQ_API_KEY_6", "nvidia"])
+        self.assertEqual(
+            select_review_key_name(config, {"SUBQ_API_KEY_6": "subq-six"}),
+            "SUBQ_API_KEY_6",
+        )
+        with self.assertRaises(ValueError) as caught:
+            review_key_chain({"review": {"key_chain": [f"subq-{huge}"]}})
+        self.assertIn("no valid entries", str(caught.exception))
+        self.assertNotIn(huge, str(caught.exception))
 
     def test_chain_with_only_garbage_fails_closed(self) -> None:
         config = {"review": {"key_chain": ["subq-1", "subq-17", "nope", ""]}}
