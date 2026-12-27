@@ -5498,13 +5498,13 @@ def review_pull(
                     result["stream_chain"] = []
                 else:
                     result["model_chain"] = [name for _sid, name in entries]
+                    result["budget_seconds"] = cfg.budget_seconds
                     result["stream"] = primary_stream
                     result["stream_chain"] = list(
                         dict.fromkeys(
                             sid for sid, _name in entries if sid is not None
                         )
                     )
-                result["budget_seconds"] = cfg.budget_seconds
                 if result.get("unavailable"):
                     # Harness²-конфиг сломан: ни одного LLM-вызова и без
                     # attempt-записей (префлайт/цикл не запускаются).
