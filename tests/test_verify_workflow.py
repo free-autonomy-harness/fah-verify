@@ -249,6 +249,11 @@ class VerifyWorkflowTest(unittest.TestCase):
         self.assertEqual(
             download["with"]["repository"], "${{ steps.coords.outputs.work_repo }}"
         )
+        # F4: провал download не глотается (continue-on-error убран): ref-режим
+        # скипается условием if, а в patch-режиме missing artifact честно валит
+        # prepare — статус external/verify всё равно ставит доверенный job.
+        self.assertNotIn("continue-on-error", download)
+        self.assertNotEqual(download.get("if"), "")
         prepare_step = _step(prepare, "Prepare target checkout")
         self.assertIn(
             '"$TARGET_REPO_FULL"', prepare_step["run"]

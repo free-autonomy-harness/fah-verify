@@ -94,7 +94,9 @@ function startPreview(workdir) {
       reject(new Error(`preview failed to start: ${error.message}`));
     });
     child.on("close", (code, signal) => {
-      const detail = stderr.trim() || `exit ${signal || code}`;
+      // stderr preview — свободный текст процесса target'а: чистим URL-токены,
+      // как в diagnostics-артефакте ниже.
+      const detail = sanitizeText(stderr.trim()) || `exit ${signal || code}`;
       reject(new Error(`preview exited: ${detail}`));
     });
   });
@@ -502,7 +504,9 @@ async function main() {
 
 if (require.main === module) {
   main().catch((error) => {
-    console.error(error.stack || String(error));
+    // Терминальный вывод уходит в лог CI: чистим URL-токены из стека,
+    // как это уже делает diagnostics-путь в main().
+    console.error(sanitizeText(error.stack || String(error)));
     process.exitCode = 1;
   });
 }

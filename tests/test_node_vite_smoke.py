@@ -253,6 +253,27 @@ class PreviewLaunchTest(unittest.TestCase):
             self.assertIn('Missing script: "preview"', proc.stderr)
             self.assertLess(elapsed, 10, "упавший preview не должен ждать HTTP-таймаут")
 
+    def test_crashed_preview_stderr_is_sanitized(self) -> None:
+        # stderr preview'а попадает в терминальный вывод только чистым:
+        # URL-токен из текста target-процесса не должен доехать до лога CI.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.workdir(root)
+            vite = root / "node_modules" / ".bin" / "vite"
+            vite.parent.mkdir(parents=True)
+            vite.write_text(
+                "#!/bin/sh\n"
+                "echo 'config loaded https://internal.example/cfg?token=SECRET' >&2\n"
+                "exit 1\n"
+            )
+            vite.chmod(0o755)
+            proc, elapsed = self.smoke(root)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("preview exited:", proc.stderr)
+            self.assertNotIn("SECRET", proc.stderr)
+            self.assertIn("https://internal.example/cfg", proc.stderr)
+            self.assertLess(elapsed, 10, "упавший preview не должен ждать HTTP-таймаут")
+
 
 class SanitizeTextTest(unittest.TestCase):
     """URL внутри свободного текста чистится, остальной текст не искажается."""
