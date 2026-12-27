@@ -668,6 +668,70 @@ def profiles_secrets_run(ere: str) -> str:
     return _secrets_run(ere)
 
 
+class SecretsIndexAndIdentityP1Test(unittest.TestCase):
+    """P1: секрет-скан по индексу git, а не по изменяемому worktree."""
+
+    def run_secrets(self, root: Path, mode_checks_list: list[dict]) -> dict:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(root / "home"),
+            "LANG": "C.UTF-8",
+            "CI": "1",
+        }
+        (root / "home").mkdir(exist_ok=True)
+        secrets = next(c for c in mode_checks_list if c["name"].endswith("-secrets"))
+        proc = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", str(secrets["run"])],
+            cwd=str(root), env=env, text=True, capture_output=True,
+        )
+        return {"ok": proc.returncode == 0, "out": proc.stdout + proc.stderr}
+
+    def make_git_repo(self, root: Path, line: str) -> None:
+        (root / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+        (root / "app.py").write_text(f"{line}\n")
+        (root / "tests").mkdir()
+        (root / "tests" / "test_app.py").write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        self.assertEqual(1, 1)\n"
+        )
+        git = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run([*git, "add", "-A"], cwd=root, check=True)
+        subprocess.run([*git, "commit", "-qm", "init"], cwd=root, check=True)
+
+    def test_secret_reenabled_in_worktree_still_caught_via_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_git_repo(root, 'VALUE = 1')
+            # Патч добавил секрет в индекс.
+            (root / "app.py").write_text('NVIDIA_API_KEY="nvapi-abcdef1234567890"\n')
+            subprocess.run(["git", "add", "app.py"], cwd=root, check=True)
+            checks = python_checks(root)
+            # Тест переписал app.py в worktree, но секрет остался в индексе.
+            (root / "app.py").write_text("VALUE = 1\n")
+            result = self.run_secrets(root, checks)
+            self.assertFalse(result["ok"], "скан worktree обманут переписанным app.py")
+            self.assertIn("hardcoded secret found", result["out"])
+
+    def test_secret_in_index_and_clean_worktree_caught(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_git_repo(root, 'NVIDIA_API_KEY="nvapi-abcdef1234567890"')
+            (root / "app.py").write_text("VALUE = 1\n")
+            result = self.run_secrets(root, python_checks(root))
+            self.assertFalse(result["ok"])
+            self.assertIn("hardcoded secret found", result["out"])
+
+    def test_clean_git_repo_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_git_repo(root, "VALUE = 1")
+            result = self.run_secrets(root, python_checks(root))
+            self.assertTrue(result["ok"], result["out"])
+
+
 class SecretsScanUnquotedAssignmentTest(unittest.TestCase):
     """F6: кавычка вокруг значения секрета опциональна.
 
