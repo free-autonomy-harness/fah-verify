@@ -189,6 +189,56 @@ class TargetRepoNormalizationTest(unittest.TestCase):
                     verify.normalize_target_repo(bad, default_owner=OWNER)
 
 
+class ArgvAuthRedactTest(unittest.TestCase):
+    """F1: RuntimeError от run() не печатает auth-argv (extraheader/AUTHORIZATION).
+
+    git-команды с auth строятся как ["git", *git_auth_args(token), ...]:
+    cmd[:3] целиком попадает в сообщение, base64 — это токен.
+    """
+
+    def test_auth_argv_failure_is_redacted(self) -> None:
+        token = "tok-" + "A" * 36
+        auth = verify.git_auth_args(token)
+        cmd = ["git", *auth, "-C", "x", "fetch", "--depth=1", "origin", "deadbeef"]
+        with self.assertRaises(RuntimeError) as ctx:
+            verify.run(cmd, check=True)
+        msg = str(ctx.exception)
+        self.assertIn("[REDACTED]", msg)
+        for secret in ("extraheader", "EXTRAHEADER", "AUTHORIZATION", "authorization"):
+            self.assertNotIn(secret, msg)
+        self.assertNotIn(token, msg)
+        # base64-блок не просочился даже частично
+        base64_block = auth[1].split("basic ", 1)[1]
+        self.assertNotIn(base64_block[:20], msg)
+
+    def test_case_variants_are_redacted(self) -> None:
+        for marker in (
+            "http.https://github.com/.extraheader=AUTHORIZATION: basic Zm9v",
+            "EXTRAHEADER=AUTHORIZATION: basic Zm9v",
+        ):
+            with self.subTest(marker=marker[:20]):
+                with self.assertRaises(RuntimeError) as ctx:
+                    verify.run(["git", "-c", marker, "fetch"], check=True)
+                msg = str(ctx.exception)
+                self.assertIn("[REDACTED]", msg)
+                self.assertNotIn("basic", msg)
+
+    def test_plain_failure_message_is_preserved(self) -> None:
+        # Не-auth команды печатаются как раньше: имя + первые элементы argv.
+        with self.assertRaises(RuntimeError) as ctx:
+            verify.run(["false", "arg1", "arg2", "arg3"], check=True)
+        msg = str(ctx.exception)
+        self.assertIn("command failed (1): false arg1 arg2", msg)
+        self.assertNotIn("[REDACTED]", msg)
+
+    def test_short_plain_command_failure_message(self) -> None:
+        with self.assertRaises(RuntimeError) as ctx:
+            verify.run(["sh", "-c", "exit 3"], check=True)
+        msg = str(ctx.exception)
+        self.assertIn("command failed (3): sh -c exit", msg)
+        self.assertNotIn("[REDACTED]", msg)
+
+
 class ProcessGroupTimeoutTest(unittest.TestCase):
     def test_timeout_kills_whole_process_group(self) -> None:
         # M6: timeout убивает не только bash, но и потомков (npm/node и т.п.).

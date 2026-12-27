@@ -65,6 +65,31 @@ DEFAULT_BUDGET_RESERVE_SECONDS = 0
 MAX_DETAIL_CHARS = 1000
 
 
+def redacted_cmd_prefix(cmd: list[str]) -> str:
+    """Префикс argv для сообщения об ошибке без секретов.
+
+    git-команды с auth несут в argv заголовок
+    ``http.https://github.com/.extraheader=AUTHORIZATION: basic <base64>``
+    (см. ``git_auth_args``): base64 тривиально декодируется в токен, поэтому
+    такие элементы в сообщение не печатаются никогда. Если срез задел
+    секретный элемент — показываем только исполняемый файл и ``[REDACTED]``.
+    """
+    parts: list[str] = []
+    redacted = False
+    for arg in cmd[:3]:
+        low = arg.lower()
+        if "extraheader" in low or "authorization" in low:
+            parts.append("[REDACTED]")
+            redacted = True
+        else:
+            parts.append(arg)
+    if not redacted:
+        return " ".join(parts)
+    if parts[0] == "[REDACTED]":
+        return "[REDACTED]"
+    return f"{parts[0]} [REDACTED]"
+
+
 def run(
     cmd: list[str],
     *,
@@ -81,7 +106,7 @@ def run(
     )
     if check and proc.returncode != 0:
         raise RuntimeError(
-            f"command failed ({proc.returncode}): {' '.join(cmd[:3])} ...: "
+            f"command failed ({proc.returncode}): {redacted_cmd_prefix(cmd)} ...: "
             f"{(proc.stderr or proc.stdout or '')[-MAX_DETAIL_CHARS:]}"
         )
     return proc
