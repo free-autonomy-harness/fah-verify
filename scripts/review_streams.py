@@ -1118,6 +1118,388 @@ def stream_anchor_payload(
     }
 
 
+# ------------------------------------------------- Harness² (review.harness2)
+# Декларативная схема Harness² для мета-ревью (спека fah-verify#77): N
+# ревью-кандидатов параллельно + assembler, который всегда пишет СВОЮ
+# улучшенную версию вердикта. Анти-хардкор (устав C0): констант схемы в
+# коде нет — значения живут в ``fah.config.yml`` (``review.harness2``),
+# env ``REVIEW_HARNESS2_*`` перекрывает файл (канон ``provider_limits``).
+# Секция целиком опциональна: нет секции — валидатор молчит (схема
+# выключена); есть секция — каждый ключ обязателен (отсутствующий ключ —
+# fail-closed, а не молчаливый default), мусор — ``StreamConfigError``.
+# Схема будет меняться: новые поля добавляются в явный список ниже и в
+# конфиг, а не выводятся из «удобных» дефолтов.
+_HARNESS2_ENV_PREFIX = "REVIEW_HARNESS2_"
+# Env-оверрайды: имя env → поле секции. Значение перекрывает файл; список
+# имён закрытый: неизвестный REVIEW_HARNESS2_* — fail-closed (опечатка не
+# игнорируется молча, как чужой HARNESS_KEY_LIMIT_* в provider_limits).
+_HARNESS2_ENV_FIELDS = {
+    "REVIEW_HARNESS2_ENABLED": "enabled",
+    "REVIEW_HARNESS2_CANDIDATES": "candidates",
+    "REVIEW_HARNESS2_MIN_CANDIDATES": "min_candidates",
+    "REVIEW_HARNESS2_CANDIDATE_STREAMS": "candidate_streams",
+    "REVIEW_HARNESS2_ASSEMBLER_STREAM": "assembler_stream",
+    "REVIEW_HARNESS2_MERGE_POLICY": "merge_policy",
+    "REVIEW_HARNESS2_FALLBACK_POLICY": "fallback_policy",
+}
+# Поля секции review.harness2: форма контракта, а не значения схемы.
+# Секция с лишним или недостающим ключом отклоняется: дрейф схемы (она
+# будет меняться) обязан быть явным, а не «совместимым по умолчанию».
+_HARNESS2_FIELDS = (
+    "enabled",
+    "candidates",
+    "min_candidates",
+    "candidate_streams",
+    "assembler_stream",
+    "strategies",
+    "memory_modes",
+    "assembler_reserve_seconds",
+    "merge_policy",
+    "fallback_policy",
+    "scope",
+)
+_HARNESS2_FIELD_SET = frozenset(_HARNESS2_FIELDS)
+# Enum'ы политики (канон fah-verify#77): merge_policy — synthesis
+# (assembler синтезирует свой вердикт) или blind (без кандидатов);
+# fallback_policy — консенсус кандидатов или REJECT. Расширение этих
+# наборов — явная правка кода, а не тихое расширение семантики.
+_HARNESS2_MERGE_POLICIES = ("synthesis", "blind")
+_HARNESS2_FALLBACK_POLICIES = ("consensus_or_reject",)
+
+
+def _harness2_env_bool(raw: str, *, name: str) -> bool:
+    """Строгое bool-env: только ``1``/``true``/``yes`` и ``0``/``false``/``no``.
+
+    Регистр значим («TRUE» — мусор, а не «нормализуем»): молчаливой
+    подмены нет. Само значение в ошибку не попадает (канон
+    ``provider_limits``: значения env не логируются).
+    """
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    raise StreamConfigError(
+        f"env {name} must be exactly '1'/'true'/'yes' (true) or "
+        "'0'/'false'/'no' (false)"
+    )
+
+
+def _harness2_env_int(raw: str, *, name: str) -> int:
+    """Строгое int-env: положительное число, без плюса/пробелов/мусора."""
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise StreamConfigError(f"env {name} must be a positive integer")
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        # int()-предел цифр (Python 3.11+): мусор, а не трейсбек.
+        raise StreamConfigError(
+            f"env {name}: integer has too many digits"
+        ) from exc
+    if value < 1:
+        raise StreamConfigError(f"env {name} must be a positive integer")
+    return value
+
+
+def _harness2_env_stream_ids(raw: str, *, name: str) -> tuple[int, ...]:
+    """CSV номеров потоков (``"2,3"``): мусор/дубли/пустые записи — ошибка.
+
+    Само значение env в сообщение ошибки не попадает (канон
+    ``provider_limits``: значения env не логируются).
+    """
+    parts = raw.split(",")
+    if any(not part.strip() for part in parts):
+        raise StreamConfigError(f"env {name}: empty entry in comma-list")
+    ids: list[int] = []
+    for part in parts:
+        token = part.strip()
+        if not re.fullmatch(r"[0-9]+", token):
+            raise StreamConfigError(
+                f"env {name}: entries must be positive stream numbers "
+                "separated by commas"
+            )
+        try:
+            value = int(token)
+        except ValueError as exc:
+            raise StreamConfigError(
+                f"env {name}: stream number has too many digits"
+            ) from exc
+        if value < 1:
+            raise StreamConfigError(f"env {name}: stream numbers are >= 1")
+        if value in ids:
+            raise StreamConfigError(f"env {name}: duplicate stream {value}")
+        ids.append(value)
+    return tuple(ids)
+
+
+def _harness2_env_choice(
+    raw: str, *, name: str, allowed: Sequence[str]
+) -> str:
+    """Строгое enum-env: значение обязано входить в канонический набор."""
+    if raw not in allowed:
+        raise StreamConfigError(
+            f"env {name} must be one of: {', '.join(allowed)}"
+        )
+    return raw
+
+
+def _harness2_env_overrides(source: Mapping[str, str]) -> dict[str, Any]:
+    """Env-оверрайды ``REVIEW_HARNESS2_*`` поверх секции review.harness2.
+
+    Канон ``provider_limits``: env перекрывает файл, пустое значение = env
+    не задан, неизвестное имя и мусорное значение — fail-closed
+    ``StreamConfigError`` (значения env в ошибку не попадают). Валидация
+    выполняется ДАЖЕ при отсутствии секции: мусорный override не
+    игнорируется молча.
+    """
+    overrides: dict[str, Any] = {}
+    for raw_name in source:
+        name = str(raw_name)
+        if not name.startswith(_HARNESS2_ENV_PREFIX):
+            continue
+        field = _HARNESS2_ENV_FIELDS.get(name)
+        if field is None:
+            raise StreamConfigError(
+                f"env {name} is not a known Harness2 override "
+                f"({', '.join(sorted(_HARNESS2_ENV_FIELDS))})"
+            )
+        raw = str(source.get(name) or "").strip()
+        if not raw:
+            continue
+        if field == "enabled":
+            overrides[field] = _harness2_env_bool(raw, name=name)
+        elif field in ("candidates", "min_candidates", "assembler_stream"):
+            overrides[field] = _harness2_env_int(raw, name=name)
+        elif field == "candidate_streams":
+            overrides[field] = _harness2_env_stream_ids(raw, name=name)
+        elif field == "merge_policy":
+            overrides[field] = _harness2_env_choice(
+                raw, name=name, allowed=_HARNESS2_MERGE_POLICIES
+            )
+        else:
+            overrides[field] = _harness2_env_choice(
+                raw, name=name, allowed=_HARNESS2_FALLBACK_POLICIES
+            )
+    return overrides
+
+
+def _harness2_positive_int(value: Any, *, field: str) -> int:
+    """Положительное int (bool не число): мусор — StreamConfigError."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise StreamConfigError(
+            f"review.harness2: {field} must be a positive integer, "
+            f"got {value!r}"
+        )
+    return value
+
+
+def _harness2_stream_id_list(value: Any, *, field: str) -> tuple[int, ...]:
+    """Непустой список номеров потоков: положительные int без дублей."""
+    if isinstance(value, (str, bytes)) or not isinstance(
+        value, (list, tuple)
+    ):
+        raise StreamConfigError(
+            f"review.harness2: {field} must be a non-empty array of "
+            f"stream numbers, got {value!r}"
+        )
+    if not value:
+        raise StreamConfigError(f"review.harness2: {field} must not be empty")
+    ids: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+            raise StreamConfigError(
+                f"review.harness2: {field} entries must be positive stream "
+                f"numbers, got {item!r}"
+            )
+        if item in ids:
+            raise StreamConfigError(
+                f"review.harness2: {field} has duplicate stream {item}"
+            )
+        ids.append(item)
+    return tuple(ids)
+
+
+def _harness2_string_list(value: Any, *, field: str) -> tuple[str, ...]:
+    """Непустой список непустых строк (стратегии/режимы памяти/контуры)."""
+    if isinstance(value, (str, bytes)) or not isinstance(
+        value, (list, tuple)
+    ):
+        raise StreamConfigError(
+            f"review.harness2: {field} must be a non-empty array of "
+            f"strings, got {value!r}"
+        )
+    if not value:
+        raise StreamConfigError(f"review.harness2: {field} must not be empty")
+    items: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise StreamConfigError(
+                f"review.harness2: {field} entries must be non-empty "
+                f"strings, got {item!r}"
+            )
+        items.append(item)
+    return tuple(items)
+
+
+def _harness2_section_values(
+    section: Any,
+    *,
+    config: Mapping[str, Any] | None,
+    overrides: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Ядро валидации секции: форма → типы → кросс-поля → потоки.
+
+    Env-оверрайды уже разобраны (``overrides``): env перекрывает файл и
+    может закрыть отсутствующий ключ (канон ``provider_limits``), но не
+    обходит тип/диапазон/enum. Возвращается нормализованный конфиг-объект.
+    """
+    if not isinstance(section, Mapping):
+        raise StreamConfigError(
+            f"invalid review.harness2 {section!r}: expected a mapping"
+        )
+    unknown = sorted(
+        str(key) for key in set(section) - _HARNESS2_FIELD_SET
+    )
+    if unknown:
+        raise StreamConfigError(
+            f"invalid review.harness2: unknown fields {unknown}; expected "
+            f"{sorted(_HARNESS2_FIELD_SET)}"
+        )
+    missing = [
+        field
+        for field in _HARNESS2_FIELDS
+        if field not in section and field not in overrides
+    ]
+    if missing:
+        raise StreamConfigError(
+            f"invalid review.harness2: missing fields {missing}; a missing "
+            "key is a fail-closed error, not a silent default"
+        )
+    values: dict[str, Any] = {
+        field: overrides[field] if field in overrides else section[field]
+        for field in _HARNESS2_FIELDS
+    }
+    if not isinstance(values["enabled"], bool):
+        raise StreamConfigError(
+            f"review.harness2: enabled must be a boolean, "
+            f"got {values['enabled']!r}"
+        )
+    for field in (
+        "candidates",
+        "min_candidates",
+        "assembler_stream",
+        "assembler_reserve_seconds",
+    ):
+        _harness2_positive_int(values[field], field=field)
+    values["candidate_streams"] = _harness2_stream_id_list(
+        values["candidate_streams"], field="candidate_streams"
+    )
+    values["strategies"] = _harness2_string_list(
+        values["strategies"], field="strategies"
+    )
+    values["memory_modes"] = _harness2_string_list(
+        values["memory_modes"], field="memory_modes"
+    )
+    values["scope"] = _harness2_string_list(values["scope"], field="scope")
+    if values["merge_policy"] not in _HARNESS2_MERGE_POLICIES:
+        raise StreamConfigError(
+            f"review.harness2: merge_policy must be one of "
+            f"{list(_HARNESS2_MERGE_POLICIES)}, got "
+            f"{values['merge_policy']!r}"
+        )
+    if values["fallback_policy"] not in _HARNESS2_FALLBACK_POLICIES:
+        raise StreamConfigError(
+            f"review.harness2: fallback_policy must be one of "
+            f"{list(_HARNESS2_FALLBACK_POLICIES)}, got "
+            f"{values['fallback_policy']!r}"
+        )
+    if values["min_candidates"] > values["candidates"]:
+        raise StreamConfigError(
+            f"review.harness2: min_candidates "
+            f"({values['min_candidates']}) must not exceed candidates "
+            f"({values['candidates']})"
+        )
+    if config is not None:
+        # Потоки-кандидаты и assembler обязаны существовать в
+        # review.streams; assembler — ОТДЕЛЬНЫЙ поток, не кандидат.
+        try:
+            known = {s.stream_id for s in config_streams(config)}
+        except StreamConfigError as exc:
+            raise StreamConfigError(
+                f"review.harness2: cannot verify streams against "
+                f"review.streams: {exc}"
+            ) from exc
+        unknown_candidates = [
+            sid for sid in values["candidate_streams"] if sid not in known
+        ]
+        if unknown_candidates:
+            raise StreamConfigError(
+                f"review.harness2: candidate_streams {unknown_candidates} "
+                f"do not exist in review.streams (known: {sorted(known)})"
+            )
+        if values["assembler_stream"] not in known:
+            raise StreamConfigError(
+                f"review.harness2: assembler_stream "
+                f"{values['assembler_stream']} does not exist in "
+                f"review.streams (known: {sorted(known)})"
+            )
+        if values["assembler_stream"] in values["candidate_streams"]:
+            raise StreamConfigError(
+                f"review.harness2: assembler_stream "
+                f"{values['assembler_stream']} must not be part of "
+                f"candidate_streams {list(values['candidate_streams'])}"
+            )
+    return values
+
+
+def validate_harness2(
+    section: Any,
+    *,
+    config: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Строгая валидация секции ``review.harness2`` — fail-closed.
+
+    Каждый ключ секции обязателен (отсутствующий ключ — ошибка, а не
+    молчаливый default); env ``REVIEW_HARNESS2_*`` перекрывает файл тем же
+    правилом мусора: невалидное значение — ошибка, не тихий дефолт. С
+    ``config`` дополнительно сверяется существование
+    ``candidate_streams``/``assembler_stream`` в ``review.streams``.
+    Возвращает нормализованный конфиг-объект; включение движка решает
+    поле ``enabled``, а не валидатор.
+    """
+    source = env if env is not None else os.environ
+    return _harness2_section_values(
+        section, config=config, overrides=_harness2_env_overrides(source)
+    )
+
+
+def harness2_config(
+    config: Mapping[str, Any], env: Mapping[str, str] | None = None
+) -> dict[str, Any] | None:
+    """Декларативная конфигурация Harness² или ``None`` (секции нет).
+
+    Секция ``review.harness2`` целиком опциональна: отсутствует (или явно
+    ``null``) — валидатор молчит, поведение по умолчанию — схема
+    выключена. Есть секция — строгая валидация (``validate_harness2``):
+    неполная секция, лишний ключ или мусор — fail-closed, а не молчаливый
+    default. Env-мусор ``REVIEW_HARNESS2_*`` — ошибка даже без секции.
+    Возвращает конфиг-объект; движок включается только по ``enabled``.
+    """
+    if not isinstance(config, Mapping):
+        raise StreamConfigError(
+            f"invalid config {config!r}: expected a mapping"
+        )
+    source = env if env is not None else os.environ
+    overrides = _harness2_env_overrides(source)
+    review = config.get("review")
+    section = review.get("harness2") if isinstance(review, Mapping) else None
+    if section is None:
+        return None
+    return _harness2_section_values(
+        section, config=config, overrides=overrides
+    )
+
+
 def validate_streams(
     streams: Sequence[ReviewStream],
     *,
