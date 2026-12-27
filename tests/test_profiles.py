@@ -737,6 +737,95 @@ class SecretsScanUnquotedAssignmentTest(unittest.TestCase):
                 self.assertTrue(result["ok"], f"false positive: {result['out']}")
 
 
+class BotSecretsEreTest(unittest.TestCase):
+    """BOT_SECRETS_ERE: полные имена бот-токенов ловятся сами по себе.
+
+    Прежний паттерн требовал обязательный суффикс `_[A-Z_]*(KEY|TOKEN|SECRET)`
+    после альтернации, поэтому `TELEGRAM_BOT_TOKEN = '...'` (BOT-режим)
+    ускользал от скана (false negative). Проверяем реальный `bot-secrets`
+    check, т.е. grep -E по фикстуре.
+    """
+
+    def make_bot_repo(self, root: Path, line: str) -> list[dict]:
+        (root / "bot.py").write_text("print('bot')\n")
+        (root / "config.py").write_text(f"{line}\n")
+        (root / "tests").mkdir()
+        (root / "tests" / "test_bot.py").write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        self.assertEqual(1, 1)\n"
+        )
+        return bot_checks(root)
+
+    def run_bot_secrets(self, line: str) -> dict:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "CI": "1",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checks = self.make_bot_repo(root, line)
+            secrets = next(c for c in checks if c["name"] == "bot-secrets")
+            proc = subprocess.run(
+                ["bash", "-lc", str(secrets["run"])],
+                cwd=str(root), env=env, text=True, capture_output=True,
+            )
+            return {"ok": proc.returncode == 0, "out": proc.stdout + proc.stderr}
+
+    def test_full_bot_names_are_caught(self) -> None:
+        for line in (
+            "TELEGRAM_BOT_TOKEN = '123456789:AAEdummy-token-0000'",
+            'TELEGRAM_BOT_TOKEN = "1234567890:AAEdummy-token-0000"',
+            "TELEGRAM_BOT_TOKEN=123456789:AAEdummy-token-0000",
+            "BOT_TOKEN = '123456789:AAEdummy-token-0000'",
+            "BOT_TOKEN=123456789:AAEdummy-token-0000",
+            "DISCORD_TOKEN = 'MTIzNDU2Nzg5MDEyMzQ1Njc4OTA'",
+        ):
+            with self.subTest(line=line):
+                result = self.run_bot_secrets(line)
+                self.assertFalse(result["ok"], "full bot secret must fail scan")
+
+    def test_bot_prefix_variants_are_caught(self) -> None:
+        for line in (
+            "TELEGRAM_BOT_TOKEN_KEY = '123456789:AAEdummy-token-0000'",
+            "BOT_TOKEN_SECRET=abcdefghijklmnop1234",
+            "DISCORD_TOKEN_KEY = abcd1234abcd1234abcd",
+            "TELEGRAM_BOT_TOKEN_KEY=nvapi-abcdefabcdef123456",
+        ):
+            with self.subTest(line=line):
+                result = self.run_bot_secrets(line)
+                self.assertFalse(result["ok"], "prefixed bot secret must fail scan")
+
+    def test_provider_names_still_need_suffix(self) -> None:
+        for line in (
+            "NVIDIA_API_KEY=nvapi-abcdefabcdef123456",
+            'OPENAI_API_KEY = "sk-proj.abcd1234abcd1234.abcd1234"',
+            "ANTHROPIC_API_KEY=sk-ant-abcdefabcdef123456",
+            "OPENAI_TOKEN=sk-unquoted-abcdef123456",
+        ):
+            with self.subTest(line=line):
+                result = self.run_bot_secrets(line)
+                self.assertFalse(result["ok"], "provider secret must fail scan")
+
+    def test_clean_bot_lines_are_not_flagged(self) -> None:
+        for line in (
+            "TELEGRAM_BOT_TOKEN = 'short'",
+            "BOT_TOKEN = 'short'",
+            "TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')",
+            "NVIDIA_API_KEY=os.environ.get('NVIDIA_API_KEY')",
+            "MY_BOT_TOKEN_FOO = 1234567890123456789",
+            "VALUE = 1",
+            "API_KEY_SIZE = 123456789012345678",
+            "OPENAI_API_KEY='sk-short'",
+        ):
+            with self.subTest(line=line):
+                result = self.run_bot_secrets(line)
+                self.assertTrue(result["ok"], f"false positive: {result['out']}")
+
+
 class ProfilesVocabularyParityTest(unittest.TestCase):
     """T90: словарь профилей `scripts/profiles.py` зафиксирован фикстурой.
 
