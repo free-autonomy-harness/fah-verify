@@ -119,14 +119,34 @@ def load_checks(path: Path, target: str) -> list[dict[str, Any]]:
     targets = data.get("targets") or {}
     if not isinstance(targets, dict):
         raise RuntimeError("checks.yml: targets must be a mapping of target -> list")
+    profiles = data.get("profiles") or {}
+    if not isinstance(profiles, dict):
+        raise RuntimeError(
+            "checks.yml: profiles must be a mapping of target -> profile"
+        )
+    modes = data.get("modes") or {}
+    if not isinstance(modes, dict):
+        raise RuntimeError("checks.yml: modes must be a mapping of target -> mode")
     checks = targets.get(target)
     if checks is None:
-        # Неизвестный target — fail-closed: baseline readme-exists пропускал
-        # репозиторий без единой реальной проверки (ok=True). Новый target
-        # обязан быть объявлен в checks.yml явно.
-        raise RuntimeError(
-            f"unknown target {target!r}: no targets entry in {path}"
-        )
+        # Target без собственных shell-проверок (например, fain/lab):
+        # объявлен в profiles:/modes: — получает baseline readme-exists, а
+        # реальные проверки добавляет режим (mode_checks). Целиком
+        # неизвестный target (ни в targets, ни в profiles, ни в modes) —
+        # fail-closed: раньше baseline пропускал репозиторий без единой
+        # проверки (ok=True).
+        if target not in profiles and target not in modes:
+            raise RuntimeError(
+                f"unknown target {target!r}: "
+                f"not declared in targets/profiles/modes of {path}"
+            )
+        return [
+            {
+                "name": "readme-exists",
+                "run": "test -s README.md",
+                "timeout_seconds": 60,
+            }
+        ]
     if not isinstance(checks, list):
         raise RuntimeError(f"checks for target {target!r} must be a list")
     return checks
@@ -209,7 +229,9 @@ def git_auth_args(token: str) -> list[str]:
 
 # В git не передаём всё окружение (TARGET_TOKEN, GITHUB_TOKEN, HEAD_SHA,
 # GITHUB_OUTPUT и т.п.): только то, без чего не работают git/тесты и
-# git-конфиг origin'а в тестах.
+# git-конфиг origin'а в тестах. GIT_CONFIG_COUNT/KEY/VALUE и CA-bundle
+# (CURL_CA_BUNDLE/REQUESTS_CA_BUNDLE) сознательно не в allowlist: для
+# стандартных раннеров они не нужны; при нестандартном CA добавить явно.
 _GIT_ENV_ALLOW = (
     "PATH",
     "HOME",
@@ -258,7 +280,6 @@ def _write_json_private(
     ``contain_in`` (если задан) запрещает запись за пределы prepared-каталога.
     """
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     if contain_in is not None:
         root = Path(contain_in).resolve()
         parent = path.parent.resolve()
@@ -270,6 +291,7 @@ def _write_json_private(
             ) from None
         if not path.name or path.name in (".", ".."):
             raise RuntimeError(f"refusing unsafe output file name: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     parent = path.parent
     flags = (
@@ -577,10 +599,15 @@ def run_target_checks(
         or work_name in (".", "..")
     ):
         raise RuntimeError(f"invalid work_dir in metadata: {work_name!r}")
-    work = (prepared / work_name).resolve()
+    work_raw = prepared / work_name
+    work = work_raw.resolve()
     if work.parent != prepared:
         raise RuntimeError(
             f"work_dir escapes prepared dir: {work_name!r}"
+        )
+    if work_raw.is_symlink():
+        raise RuntimeError(
+            f"work_dir must not be a symlink: {work_name!r}"
         )
     if not work.is_dir():
         raise RuntimeError(f"prepared workdir is missing: {work}")

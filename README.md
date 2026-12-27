@@ -23,15 +23,19 @@ fah-verify скачивает artifact агента, применяет патч
 
 Проверки `checks.yml` — свои, не копия `core/targets/*.yml`. Guard в `fah-core`
 дополнительно блокирует сгенерированные каталоги и клиентские секреты на
-уровне добавленных строк патча. Новый target без отдельной записи (например,
-`lab`) получает общий `readme-exists` baseline.
+уровне добавленных строк патча. Target, объявленный в `modes:` или `profiles:`
+без отдельного блока `targets:` (например, `fain`, `lab`), получает общий
+`readme-exists` baseline плюс проверки своего режима; target, не объявленный
+нигде (`targets:`/`modes:`/`profiles:`), — fail-closed (`unknown target`).
 
 ## `checks.yml`: контракт policy
 
 `checks.yml` лежит здесь и читается из base checkout'а (PR не может поменять
 политику собственной проверки). Секции:
 - `targets: <alias>: [{name, run, timeout_seconds}]` — shell-проверки target'а;
-  отсутствующий target получает baseline `readme-exists`;
+  target без своего блока (но объявленный в `modes:`/`profiles:`) получает
+  baseline `readme-exists`; target, не объявленный нигде, — fail-closed
+  (`unknown target`);
 - `modes: <alias>: site | app | python | bot` — явный режим, приоритетнее;
 - `profiles: <alias>: static-site | node-app | node-vite` — исторические
   алиасы режимов.

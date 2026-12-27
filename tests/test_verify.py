@@ -985,6 +985,13 @@ class WriteJsonPrivateSafetyTest(unittest.TestCase):
                     outside, {"ok": True}, contain_in=prepared
                 )
             self.assertFalse(outside.exists())
+            # Отказ не должен создавать каталог назначения вне prepared.
+            nested = root / "newdir" / "outside.json"
+            with self.assertRaisesRegex(RuntimeError, "outside prepared dir"):
+                verify._write_json_private(
+                    nested, {"ok": True}, contain_in=prepared
+                )
+            self.assertFalse((root / "newdir").exists())
             # Внутри prepared запись разрешена.
             inside = prepared / "metadata.json"
             verify._write_json_private(inside, {"ok": True}, contain_in=prepared)
@@ -1079,7 +1086,8 @@ class RunChecksHardeningTest(unittest.TestCase):
         self.assertTrue((self.prepared / verify.REPORT_FILE).is_file())
 
     def test_unknown_target_is_fail_closed(self) -> None:
-        # Раньше неизвестный target получал baseline readme-exists и ok=True.
+        # Целиком неизвестный target (ни targets, ни profiles, ни modes) —
+        # fail-closed; раньше получал baseline readme-exists и ok=True.
         with self.assertRaisesRegex(RuntimeError, "unknown target"):
             verify.load_checks(self.checks, "not-declared")
         # Известный target по-прежнему читается.
@@ -1090,6 +1098,57 @@ class RunChecksHardeningTest(unittest.TestCase):
     def test_unknown_target_run_checks_is_failure(self) -> None:
         self._write_meta(dict(self.metadata, target="not-declared"))
         with self.assertRaisesRegex(RuntimeError, "unknown target"):
+            verify.run_target_checks(
+                prepared_dir=self.prepared, checks_path=self.checks
+            )
+
+    def test_profile_or_mode_only_target_gets_baseline(self) -> None:
+        # fain/lab объявлены в profiles:/modes:, но не в targets: —
+        # не должны падать unknown target, получают baseline readme-exists.
+        checks_yml = self.root / "checks-modes.yml"
+        checks_yml.write_text(
+            "modes:\n"
+            "  lab: app\n"
+            "  fain: site\n"
+            "profiles:\n"
+            "  lab: node-app\n"
+            "  fain: static-site\n"
+            "targets:\n"
+            "  t:\n"
+            "    - name: first\n"
+            "      run: 'true'\n"
+            "      timeout_seconds: 30\n"
+        )
+        for target in ("fain", "lab"):
+            with self.subTest(target=target):
+                checks = verify.load_checks(checks_yml, target)
+                self.assertEqual(
+                    [c["name"] for c in checks], ["readme-exists"]
+                )
+        # Всё ещё неизвестный target — fail-closed.
+        with self.assertRaisesRegex(RuntimeError, "unknown target"):
+            verify.load_checks(checks_yml, "nope")
+
+    def test_repo_checks_yml_declares_fain_and_lab(self) -> None:
+        # Регрессия гейта: реальный checks.yml не должен ронять fain/lab.
+        for target in ("fain", "lab"):
+            with self.subTest(target=target):
+                checks = verify.load_checks(ROOT / "checks.yml", target)
+                self.assertEqual(
+                    [c["name"] for c in checks], ["readme-exists"]
+                )
+                self.assertEqual(
+                    verify.load_mode(ROOT / "checks.yml", target) != "", True
+                )
+        with self.assertRaisesRegex(RuntimeError, "unknown target"):
+            verify.load_checks(ROOT / "checks.yml", "not-declared")
+
+    def test_work_dir_symlink_to_sibling_inside_prepared_is_rejected(self) -> None:
+        sibling = self.prepared / "other"
+        sibling.mkdir()
+        (self.prepared / "link").symlink_to(sibling)
+        self._write_meta(dict(self.metadata, work_dir="link"))
+        with self.assertRaisesRegex(RuntimeError, "symlink"):
             verify.run_target_checks(
                 prepared_dir=self.prepared, checks_path=self.checks
             )
