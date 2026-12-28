@@ -182,6 +182,7 @@ _DIAGNOSTIC_PREFIXES = (
     "verdict:",
     "stream:",
     "harness2:",
+    "immune verdict:",
     "diff_truncated:",
     "prompt_chars:",
     "model_attempts:",

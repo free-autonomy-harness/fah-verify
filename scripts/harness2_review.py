@@ -89,6 +89,55 @@ def harness2_enabled(
     return enabled_config(config=config, env=env) is not None
 
 
+def immune_review_enabled(
+    config: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None,
+) -> bool:
+    """Включена ли секция ``immune_review`` (default true).
+
+    Мусор в секции/``REVIEW_IMMUNE_REVIEW_ENABLED`` — ``Harness2Error``
+    (fail-closed unavailable у meta_review, не тихий default).
+    """
+    source = env if env is not None else os.environ
+    try:
+        payload = review_streams.load_config() if config is None else config
+        return review_streams.immune_review_enabled(payload, env=source)
+    except StreamConfigError as exc:
+        raise Harness2Error(str(exc)) from exc
+
+
+def panel_config(
+    config: dict[str, Any] | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Секция ``review.harness2`` для ОБЯЗАТЕЛЬНОЙ панели immune-путей.
+
+    В отличие от ``enabled_config`` игнорирует ``enabled: false`` и env
+    ``REVIEW_HARNESS2_ENABLED=0``: панель обязательна для immune-touching PR,
+    даже когда глобально схема выключена. Секция обязана существовать и
+    проходить полную валидацию (включая ``merge_policy: synthesis``);
+    отсутствие/мусор — ``Harness2Error`` (fail-closed).
+    """
+    source = env if env is not None else os.environ
+    try:
+        payload = review_streams.load_config() if config is None else config
+        section = review_streams.harness2_config(payload, env=source)
+    except StreamConfigError as exc:
+        raise Harness2Error(str(exc)) from exc
+    if not section:
+        raise Harness2Error(
+            "harness2: review.harness2 section is required for the immune "
+            "review panel"
+        )
+    merge_policy = str(section.get("merge_policy") or "")
+    if merge_policy != "synthesis":
+        raise Harness2Error(
+            f"harness2: merge_policy {merge_policy!r} is not implemented; "
+            "only 'synthesis' is supported (blind is a stub, fah-verify#77)"
+        )
+    return section
+
+
 def load_strategy_suffix(strategy: str) -> str:
     """Текст strategy-суффикса из ``review/strategy_<name>.md`` (не из кода).
 
