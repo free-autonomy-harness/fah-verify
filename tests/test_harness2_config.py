@@ -2,8 +2,9 @@
 
 Покрываются:
 - секция отсутствует = ок (валидатор молчит, схема выключена);
-- валидная секция парсится в конфиг-объект (enabled=false — секция
-  валидируется, но движок не включается: включение решает владелец);
+- валидная секция парсится в конфиг-объект (enabled — выключатель схемы:
+  false валидирует секцию, но движок не включает; в реальном конфиге
+  схема включена владельцем);
 - каждое нарушение (тип, диапазон, enum, кросс-поля, неизвестный/лишний
   ключ, существование потоков в review.streams) — StreamConfigError
   с ясным сообщением: fail-closed, без молчаливых default'ов;
@@ -64,11 +65,12 @@ class Harness2SectionAbsentTest(unittest.TestCase):
             self.assertIsNone(harness2_config(config, env={}))
 
     def test_real_config_has_no_harness2_drift(self) -> None:
-        # Реальный fah.config.yml валиден и выключен (спека fah-verify#77:
-        # PR1 конфиг, движок приходит позже отдельным PR).
+        # Реальный fah.config.yml валиден и схема включена (PR3: движок PR2
+        # уже в стеке, включение — один флаг enabled; opt-out через
+        # enabled: false или env REVIEW_HARNESS2_ENABLED=0).
         parsed = harness2_config(load_config(), env={})
         self.assertIsNotNone(parsed)
-        self.assertFalse(parsed["enabled"])
+        self.assertTrue(parsed["enabled"])
         self.assertEqual(parsed["candidates"], 2)
         self.assertEqual(parsed["min_candidates"], 1)
         self.assertEqual(list(parsed["candidate_streams"]), [1, 2])
