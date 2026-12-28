@@ -8,7 +8,7 @@
       "discord",
       "telegram"
     ],
-    "bot_env_pattern": "(TELEGRAM|BOT|DISCORD)_.*_(TOKEN|KEY|SECRET)",
+    "bot_env_pattern": "(TELEGRAM|BOT|DISCORD)_(.*_)?(TOKEN|KEY|SECRET)",
     "bot_files": [
       "bot.py",
       "run_bot.py"
