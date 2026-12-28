@@ -1181,8 +1181,10 @@ def policy_audit_head_problems(
     audit only, повод не для reject, а для явной пометки ревьюеру (merger
     всё равно перепроверяет live exact head). Блок с теми же repository/pr,
     но чужим head_ref -- не self: расхождение audit head с exact head
-    остаётся blocking. Exact-head проверка PR (dispatched vs live) этим
-    механизмом не заменяется и не ослабляется.
+    остаётся blocking. Блок другого PR (repository/pr не совпадают с
+    ревьюируемым) пропускается: его audit head относится к тому PR (см.
+    правило 6 в review/manual_channel_review_prompt.md). Exact-head проверка
+    PR (dispatched vs live) этим механизмом не заменяется и не ослабляется.
     """
     blocking: list[str] = []
     notes: list[str] = []
