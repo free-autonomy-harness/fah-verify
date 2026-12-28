@@ -54,6 +54,44 @@ class NodeViteProfileTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "package-lock"):
                 discover_checks(root, "owner/app")
 
+    def test_blank_test_script_fails_closed(self) -> None:
+        # Строка из пробелов проходила truthy-проверку и давала `npm run test`
+        # → sh -c "   " с exit 0. Проверка как у typecheck/build: strip().
+        cases = (
+            # test:coverage из пробелов, test отсутствует.
+            {"test:coverage": "   "},
+            # test:coverage отсутствует, test из пробелов.
+            {"test:coverage": None, "test": "   "},
+            # оба из пробелов.
+            {"test:coverage": "  ", "test": "   "},
+        )
+        for scripts_patch in cases:
+            with self.subTest(patch=scripts_patch), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.package(root)
+                data = json.loads((root / "package.json").read_text())
+                for key, value in scripts_patch.items():
+                    if value is None:
+                        data["scripts"].pop(key, None)
+                    else:
+                        data["scripts"][key] = value
+                (root / "package.json").write_text(json.dumps(data))
+                with self.assertRaisesRegex(RuntimeError, "test:coverage or test"):
+                    discover_checks(root, "owner/app")
+
+    def test_non_blank_test_script_is_selected(self) -> None:
+        # test:coverage из пробелов не выбирается; берётся непустой test.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.package(root)
+            data = json.loads((root / "package.json").read_text())
+            data["scripts"]["test:coverage"] = "   "
+            data["scripts"]["test"] = "node --test"
+            (root / "package.json").write_text(json.dumps(data))
+            checks = discover_checks(root, "owner/app")
+            unit = next(c for c in checks if c["name"] == "node-unit-tests")
+            self.assertEqual(unit["run"], "npm run test")
+
     def test_playwright_is_required(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

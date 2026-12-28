@@ -325,14 +325,19 @@ class Completion(str):
 class NvidiaHTTPError(ReviewError):
     """HTTP-ошибка NVIDIA-маршрута с машиночитаемым status.
 
-    Тело upstream-ошибки остаётся только в сообщении исключения (для логов
-    вызывающего кода); в публикуемую диагностику (model_attempts/summary)
-    попадает лишь status/kind — без содержимого ответов и без секретов.
+    Как и ``GitHubError``: полное тело upstream-ошибки хранится в ``body``,
+    а в ``str(exc)`` попадает усечённый до 300 символов фрагмент (для логов
+    вызывающего кода). Редактирование секретов должно идти по ПОЛНОМУ
+    ``body`` до усечения (``local_precheck._error_message``): иначе префикс
+    ключа на границе 300 символов уцелел бы в сообщении. В публикуемую
+    диагностику (model_attempts/summary) попадает лишь status/kind — без
+    содержимого ответов и без секретов.
     """
 
     def __init__(self, status: int, body: str = "") -> None:
         self.status = int(status)
-        super().__init__(f"NVIDIA API {self.status}: {str(body)[:300]}")
+        self.body = str(body)
+        super().__init__(f"NVIDIA API {self.status}: {self.body[:300]}")
 
 
 class NvidiaNonStreamResponseError(ReviewError):

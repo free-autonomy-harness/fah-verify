@@ -16,7 +16,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from scripts.static_site import link_problems  # noqa: E402
+from scripts.static_site import (  # noqa: E402
+    html_pages,
+    link_problems,
+    structure_problems,
+)
 
 
 class RelativeRootLinkProblemsTest(unittest.TestCase):
@@ -89,6 +93,104 @@ class RelativeRootLinkProblemsTest(unittest.TestCase):
                 link_problems(root),
                 ["index.html: broken local link missing.html"],
             )
+
+    def test_percent_encoded_local_link_is_resolved_not_broken(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "my file.html").write_text(
+                "<html><body>ok</body></html>", encoding="utf-8"
+            )
+            (root / "index.html").write_text(
+                '<html><body><a href="my%20file.html">ok</a></body></html>',
+                encoding="utf-8",
+            )
+            self.assertEqual(link_problems(root), [])
+
+    def test_percent_encoded_missing_link_is_still_broken(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text(
+                '<html><body><a href="no%20such.html">broken</a></body></html>',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                link_problems(root),
+                ["index.html: broken local link no%20such.html"],
+            )
+
+    def test_percent_encoded_nul_and_escape_are_reported_not_crash(self) -> None:
+        # unquote мог бы превратить %00 в NUL (ValueError в lstat) или
+        # %2F.. в выход за репозиторий: обе ссылки — проблема, не трейсбек.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text(
+                '<html><body><a href="x%00y.html">nul</a>'
+                '<a href="..%2F..%2Fetc%2Fpasswd">up</a></body></html>',
+                encoding="utf-8",
+            )
+            problems = link_problems(root)
+            self.assertEqual(len(problems), 2, problems)
+            self.assertTrue(any("x%00y.html" in p for p in problems), problems)
+            self.assertTrue(
+                any("..%2F..%2Fetc%2Fpasswd" in p for p in problems), problems
+            )
+
+
+class StrictStructureProblemsTest(unittest.TestCase):
+    def test_strict_requires_html_entry_page_in_root(self) -> None:
+        # HTML только во вложенном каталоге: контракт strict — входной
+        # страницы в корне нет — ошибка (раньше возвращалось []).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "docs" / "index.html").write_text(
+                "<html><body>nested</body></html>", encoding="utf-8"
+            )
+            self.assertEqual(structure_problems(root), [])
+            problems = structure_problems(root, strict=True)
+            self.assertTrue(problems, "strict must flag missing root entry page")
+            self.assertTrue(
+                any("no HTML entry page" in problem for problem in problems),
+                problems,
+            )
+
+    def test_strict_accepts_root_entry_page_with_nested_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "docs" / "fragment.html").write_text(
+                "<div>fragment</div>", encoding="utf-8"
+            )
+            (root / "index.html").write_text(
+                "<html><body>home</body></html>", encoding="utf-8"
+            )
+            self.assertEqual(structure_problems(root, strict=True), [])
+
+
+class SymlinkDirectoryTest(unittest.TestCase):
+    def test_html_pages_skip_symlink_directory(self) -> None:
+        # Каталог-симлинк может вести вне checkout'а: его HTML не обходим.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "root"
+            root.mkdir()
+            (root / "index.html").write_text(
+                "<html><body>home</body></html>", encoding="utf-8"
+            )
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "secret.html").write_text(
+                "<html><body>outside</body></html>", encoding="utf-8"
+            )
+            link = root / "linked"
+            try:
+                link.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            pages = [p.relative_to(root).as_posix() for p in html_pages(root)]
+            self.assertEqual(pages, ["index.html"])
+            self.assertEqual(link_problems(root), [])
+            self.assertEqual(structure_problems(root, strict=True), [])
 
 
 if __name__ == "__main__":

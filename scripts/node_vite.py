@@ -58,8 +58,12 @@ def discover_checks(workdir: Path, target_repo: str) -> list[dict[str, Any]]:
     missing = [name for name in REQUIRED_SCRIPTS if not str(scripts.get(name) or "").strip()]
     if missing:
         raise RuntimeError("node-app profile requires npm scripts: " + ", ".join(missing))
-    test_script = "test:coverage" if scripts.get("test:coverage") else "test"
-    if not scripts.get(test_script):
+    test_script = (
+        "test:coverage"
+        if str(scripts.get("test:coverage") or "").strip()
+        else "test"
+    )
+    if not str(scripts.get(test_script) or "").strip():
         raise RuntimeError("node-app profile requires npm script test:coverage or test")
     dependencies = {
         **(package.get("dependencies") or {}),
