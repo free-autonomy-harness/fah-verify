@@ -4167,6 +4167,26 @@ class ManualChannelModeTest(unittest.TestCase):
         self.assertIn("{{head_sha}}", prompt)
         self.assertIn("{{files}}", prompt)
 
+    def test_manual_prompt_policy_block_of_another_pr_not_rejected_by_audit_head(
+        self,
+    ) -> None:
+        # Правило 6 различает self-блок, не-self блок того же PR и блок
+        # другого PR: Verified head последнего относится к тому PR и не
+        # сравнивается с exact head ревьюируемого policy-PR.
+        prompt = (
+            Path(__file__).resolve().parents[1]
+            / "review"
+            / "manual_channel_review_prompt.md"
+        ).read_text(encoding="utf-8").lower()
+        flat = " ".join(prompt.split())
+        self.assertIn("audit-комментарии policy-блока", flat)
+        self.assertIn("и номер pr блока", flat)
+        self.assertIn("не требуй его равенства exact head", flat)
+        self.assertIn("несовпадающий с exact head audit head — reject", flat)
+        self.assertIn("блок другого pr", flat)
+        self.assertIn("не отклоняй на этом основании", flat)
+        self.assertIn("exact head ревьюируемого pr проверяется отдельно по api", flat)
+
     def test_manual_channel_rejects_empty_files_or_diff(self) -> None:
         for files, diff in (([], "diff"), (["a.py"], "")):
             with self.subTest(files=files, diff=diff):
