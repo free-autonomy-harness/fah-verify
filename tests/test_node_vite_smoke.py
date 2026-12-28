@@ -301,8 +301,25 @@ class SanitizeTextTest(unittest.TestCase):
         text = "TypeError: cannot read properties of undefined (reading 'x')"
         self.assertEqual(self.sanitize(text), text)
 
-    def test_relative_path_is_untouched(self) -> None:
-        text = "GET /repo/app.js?token=secret failed"
+    def test_relative_path_query_token_is_stripped(self) -> None:
+        # P4 аудит: failed GET /repo/app.js?token=SECRET не должен сохранять
+        # токен в errors.console.text / pageerror тексте.
+        text = "failed GET /repo/app.js?token=SECRET"
+        self.assertEqual(self.sanitize(text), "failed GET /repo/app.js")
+        self.assertNotIn("SECRET", self.sanitize(text))
+
+    def test_relative_path_with_fragment_and_hash_is_stripped(self) -> None:
+        self.assertEqual(
+            self.sanitize("GET /repo/app.js?token=secret#frag failed"),
+            "GET /repo/app.js failed",
+        )
+        self.assertEqual(
+            self.sanitize("GET ./assets/app.js?token=secret and ../x.css?key=1"),
+            "GET ./assets/app.js and ../x.css",
+        )
+
+    def test_word_slash_is_untouched(self) -> None:
+        text = "config and/or? maybe not"
         self.assertEqual(self.sanitize(text), text)
 
     def test_multiple_urls_and_trailing_punctuation(self) -> None:
@@ -310,6 +327,84 @@ class SanitizeTextTest(unittest.TestCase):
             self.sanitize("(https://a.example/x?t=1) and https://b.example/y#z."),
             "(https://a.example/x) and https://b.example/y.",
         )
+
+
+class FetchTimeoutTest(unittest.TestCase):
+    """P4 аудит: HTTP-запросы smoke не должны висеть без таймаута/AbortSignal."""
+
+    def run_node(self, body: str, timeout: int = 20) -> dict:
+        code = (
+            f"const mod = require({json.dumps(str(SCRIPT))});\n"
+            "global.fetch = (url, init) => new Promise((resolve, reject) => {\n"
+            "  const signal = init && init.signal;\n"
+            "  if (!signal) return; // без AbortSignal мок висит вечно\n"
+            "  if (signal.aborted) reject(signal.reason || new Error('aborted'));\n"
+            "  signal.addEventListener('abort', () => "
+            "reject(signal.reason || new Error('aborted')), { once: true });\n"
+            "});\n"
+            f"{body}\n"
+        )
+        proc = subprocess.run(
+            ["node", "-e", code], text=True, capture_output=True, timeout=timeout
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_fetch_with_timeout_aborts_hanging_request(self) -> None:
+        result = self.run_node(
+            "(async () => {\n"
+            "  const started = Date.now();\n"
+            "  try {\n"
+            "    await mod.fetchWithTimeout('http://127.0.0.1:1/x', { timeoutMs: 100 });\n"
+            "    console.log(JSON.stringify({ ok: true }));\n"
+            "  } catch (e) {\n"
+            "    console.log(JSON.stringify({\n"
+            "      ok: false, msg: String(e), elapsed: Date.now() - started,\n"
+            "    }));\n"
+            "  }\n"
+            "})();"
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("timed out", result["msg"])
+        self.assertLess(result["elapsed"], 5000)
+
+    def test_wait_http_passes_timeout_and_abort_signal(self) -> None:
+        result = self.run_node(
+            "(async () => {\n"
+            "  const controller = new AbortController();\n"
+            "  setTimeout(() => controller.abort(new Error('preview stopped')), 100);\n"
+            "  const started = Date.now();\n"
+            "  try {\n"
+            "    await mod.waitHttp('http://127.0.0.1:1/x', 30000, controller.signal);\n"
+            "    console.log(JSON.stringify({ ok: true }));\n"
+            "  } catch (e) {\n"
+            "    console.log(JSON.stringify({\n"
+            "      ok: false, msg: String(e), elapsed: Date.now() - started,\n"
+            "    }));\n"
+            "  }\n"
+            "})();"
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("preview stopped before HTTP readiness", result["msg"])
+        self.assertLess(result["elapsed"], 5000)
+
+    def test_check_html_assets_times_out_on_hanging_fetch(self) -> None:
+        result = self.run_node(
+            "(async () => {\n"
+            "  const started = Date.now();\n"
+            "  try {\n"
+            "    await mod.checkHtmlAssets('http://127.0.0.1:1/repo/', { timeoutMs: 100 });\n"
+            "    console.log(JSON.stringify({ ok: true }));\n"
+            "  } catch (e) {\n"
+            "    console.log(JSON.stringify({\n"
+            "      ok: false, msg: String(e), elapsed: Date.now() - started,\n"
+            "    }));\n"
+            "  }\n"
+            "})();"
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("timed out", result["msg"])
+        self.assertLess(result["elapsed"], 5000)
 
 
 class DiagnosticsReportTest(unittest.TestCase):

@@ -104,18 +104,47 @@ function startPreview(workdir) {
   return { child, failure };
 }
 
+// Каждый HTTP-запрос ограничен по времени: зависший fetch не должен держать
+// smoke бесконечно (и не должен игнорировать общий сигнал отмены preview).
+const FETCH_TIMEOUT_MS = 10000;
+
+async function fetchWithTimeout(url, options = {}) {
+  const { timeoutMs = FETCH_TIMEOUT_MS, signal, ...init } = options;
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal.reason || new Error("request aborted"));
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason || new Error("request aborted"));
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function waitHttp(url, timeoutMs = 30000, signal) {
   const deadline = Date.now() + timeoutMs;
   let last = "not requested";
   while (Date.now() < deadline) {
     if (signal && signal.aborted) throw new Error("preview stopped before HTTP readiness");
     try {
-      const response = await fetch(url, { redirect: "follow" });
+      const remaining = Math.max(1, deadline - Date.now());
+      const response = await fetchWithTimeout(url, {
+        redirect: "follow",
+        timeoutMs: Math.min(FETCH_TIMEOUT_MS, remaining),
+        signal,
+      });
       if (response.status === 200) return response;
       last = `HTTP ${response.status}`;
     } catch (error) {
       last = String(error);
     }
+    if (signal && signal.aborted) throw new Error("preview stopped before HTTP readiness");
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   throw new Error(`production preview did not become ready: ${last}`);
@@ -132,15 +161,16 @@ function validateHtml(html) {
   return urls;
 }
 
-async function checkHtmlAssets(baseUrl) {
-  const response = await fetch(baseUrl, { redirect: "follow" });
+async function checkHtmlAssets(baseUrl, options = {}) {
+  const { timeoutMs = FETCH_TIMEOUT_MS } = options;
+  const response = await fetchWithTimeout(baseUrl, { redirect: "follow", timeoutMs });
   if (response.status !== 200) throw new Error(`production HTML HTTP ${response.status}`);
   const html = await response.text();
   const urls = validateHtml(html);
   for (const asset of urls) {
     const url = new URL(asset, baseUrl);
     if (url.origin !== new URL(baseUrl).origin) continue;
-    const assetResponse = await fetch(url);
+    const assetResponse = await fetchWithTimeout(url, { timeoutMs });
     if (assetResponse.status !== 200) throw new Error(`asset ${url} HTTP ${assetResponse.status}`);
     const contentType = String(assetResponse.headers.get("content-type") || "");
     if (asset.endsWith(".css") && !contentType.includes("text/css")) {
@@ -235,9 +265,11 @@ function sanitizeUrl(value) {
 }
 
 // Свободный текст (console message, pageerror) может содержать URL целиком,
-// вместе с query-токеном: чистим каждую http(s)-подстроку как URL, остальной
-// текст не трогаем. Относительные пути ("/app.js?token=...") не совпадают.
-const URL_IN_TEXT = /https?:\/\/[^\s<>"'`]+/gi;
+// вместе с query-токеном: чистим каждую http(s)-подстроку как URL, а также
+// относительные пути с query/fragment ("/app.js?token=..."), остальной текст
+// не трогаем. Слэш внутри слова ("and/or?x") не считается началом пути.
+const URL_IN_TEXT =
+  /(?:https?:\/\/[^\s<>"'`]+|(?<![A-Za-z0-9_~-])(?:\.{1,2}\/|\/|[A-Za-z0-9._~-]+\.[A-Za-z0-9]+)[^\s<>"'`]*[?#][^\s<>"'`]*)/gi;
 // Хвостовая пунктуация обычно относится к тексту, а не к URL: "(см. https://x/y).".
 const TRAILING_PUNCTUATION = /[)\]}>.,;:!?]+$/;
 
@@ -524,4 +556,7 @@ module.exports = {
   createDiagnostics,
   countBy,
   buildReport,
+  fetchWithTimeout,
+  waitHttp,
+  checkHtmlAssets,
 };
