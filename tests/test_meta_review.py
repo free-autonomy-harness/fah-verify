@@ -1598,7 +1598,29 @@ class GuardTest(unittest.TestCase):
         self.assertIsNone(meta_review.parse_lesson_id("ничего полезного"))
 
 
-class ReviewFlowTest(unittest.TestCase):
+class SingleCallReviewTestCase(unittest.TestCase):
+    """Изоляция легаси-тестов single-call пути от ambient-конфига схемы.
+
+    С fah-verify#77 в реальном fah.config.yml ``review.harness2.enabled=true``
+    (стек feat/harness2-engine → feat/harness2-enabled): без явного выбора
+    ``review_pull`` идёт по схеме Harness² (2 кандидата + assembler), а не по
+    одиночному вызову. Классы, проверяющие именно single-call/failover
+    механику, обязаны явно отключать схему — тот же opt-out, что задокументирован
+    в fah.config.yml (env REVIEW_HARNESS2_ENABLED=0 перекрывает файл).
+    Сами env-переменные REVIEW_HARNESS2_* проверяются в
+    test_harness2_config.py / test_harness2_review.py, не здесь.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(
+            os.environ, {"REVIEW_HARNESS2_ENABLED": "0"}, clear=False
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class ReviewFlowTest(SingleCallReviewTestCase):
     def _llm(self, verdict: str, reason: str = "ок"):
         calls: list[dict] = []
 
@@ -1866,7 +1888,7 @@ class FakeClock:
         self.now += float(seconds)
 
 
-class ReviewerFallbackTest(unittest.TestCase):
+class ReviewerFallbackTest(SingleCallReviewTestCase):
     """Модель-цепочка: primary → живой default (Nemotron), fail-closed."""
 
     PRIMARY = "thinkingmachines/inkling-2-small"
@@ -2882,7 +2904,7 @@ def make_kernel_pr(**overrides: object) -> dict:
     return pr
 
 
-class KernelModeTest(unittest.TestCase):
+class KernelModeTest(SingleCallReviewTestCase):
     """Kernel PR (fah-core, ветка harness/issue-*): multi-file, без урока."""
 
     def _llm(self, verdict: str, reason: str = "ок"):
@@ -3109,7 +3131,7 @@ class KernelModeTest(unittest.TestCase):
         self.assertEqual(result["mode"], "meta-edit")
 
 
-class DiffTruncationFlowTest(unittest.TestCase):
+class DiffTruncationFlowTest(SingleCallReviewTestCase):
     """diff_truncated в result/summary + fail-closed без patch при усечении."""
 
     BIG_DIFF = "+" * (meta_review.MAX_DIFF_CHARS + 5_000)
@@ -3280,7 +3302,7 @@ class DiffTruncationFlowTest(unittest.TestCase):
         self.assertIn("assets/logo.png", result["reasons"][0])
 
 
-class MetaReviewRetry5xxTest(unittest.TestCase):
+class MetaReviewRetry5xxTest(SingleCallReviewTestCase):
     """5xx/read timeout: один повтор ТОЙ ЖЕ модели в бюджете, fail-closed."""
 
     PRIMARY = "z-ai/glm-5.3-flash"
@@ -3819,7 +3841,7 @@ def make_policy_diff(text: str, path: str = "manual-dev-channels.yml") -> str:
     )
 
 
-class ManualChannelModeTest(unittest.TestCase):
+class ManualChannelModeTest(SingleCallReviewTestCase):
     """Manual-channel включается только явным mode и не угадывает задачу."""
 
     def _llm(self, verdict: str, reason: str = "scope и security соблюдены"):
@@ -4979,7 +5001,7 @@ class ManifestFilesOutsideSourceTest(unittest.TestCase):
         )
 
 
-class DiffChunkingFlowTest(unittest.TestCase):
+class DiffChunkingFlowTest(SingleCallReviewTestCase):
     """review_pull: чанкинг, агрегация, бюджет и один check-run."""
 
     FILES = ["publish/a.py", "publish/b.py", "publish/c.py", "publish/d.py"]
@@ -5331,7 +5353,7 @@ class DiffChunkingFlowTest(unittest.TestCase):
         self.assertNotIn("diff --git", summary)
         self.assertNotIn("secret", summary.lower())
 
-class HardeningRegressionTest(unittest.TestCase):
+class HardeningRegressionTest(SingleCallReviewTestCase):
     """M3/M4/M5/M9/M12/L7 + safe GITHUB_OUTPUT: fail-closed контракты."""
 
     def _llm(self, verdict: str = "approve"):
@@ -5693,7 +5715,7 @@ class HardeningRegressionTest(unittest.TestCase):
 
 
 
-class MetaReviewStreamsTest(unittest.TestCase):
+class MetaReviewStreamsTest(SingleCallReviewTestCase):
     """Параллельные потоки ревью (схема владельца 2026-12-22).
 
     NVIDIA-потоки 1–4 и 6: стабильная Nemotron
@@ -6153,7 +6175,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class ProviderPreflightTest(unittest.TestCase):
+class ProviderPreflightTest(SingleCallReviewTestCase):
     """Preflight доступности кандидатов до полного цикла попыток.
 
     Короткая проба каждой пары (модель, ключ): мёртвые отсеиваются и не
@@ -6524,7 +6546,10 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
             "stream": 1,
         }
         params.update(overrides)
-        with mock.patch.dict(os.environ, env, clear=True):
+        # Матрица проверяет single-call failover-механику: явный opt-out
+        # Harness² (env перекрывает enabled=true из fah.config.yml).
+        neutral_env = {"REVIEW_HARNESS2_ENABLED": "0", **env}
+        with mock.patch.dict(os.environ, neutral_env, clear=True):
             return meta_review.review_pull(gh, **params)
 
     def test_429_is_explicit_kind_and_fails_over(self) -> None:
@@ -7642,7 +7667,7 @@ class SynthesizeMissingPatchSectionsTest(unittest.TestCase):
         self.assertIn(second, str(ctx.exception))
 
 
-class BlobFallbackFlowTest(unittest.TestCase):
+class BlobFallbackFlowTest(SingleCallReviewTestCase):
     """Blob-fallback (fah-core#282): ревьюер видит содержимое без patch."""
 
     REMOVED_PATH = "docs/CAPABILITIES.md"
@@ -8750,7 +8775,7 @@ def symbol_diff_section(path: str, symbol: str = "contextlib") -> str:
     )
 
 
-class AbsenceClaimRetryFlowTest(unittest.TestCase):
+class AbsenceClaimRetryFlowTest(SingleCallReviewTestCase):
     """fah-shell#54: «нет импорта» по hunk-контексту не режет валидный PR.
 
     Импорт вне показанного hunk'а проверяется по полному файлу на exact head:
@@ -8894,9 +8919,10 @@ class Harness2IntegrationTest(unittest.TestCase):
     """
 
     def test_disabled_path_is_byte_identical_to_baseline(self) -> None:
-        # Схема выключена (значение владельца в fah.config.yml): result,
-        # check-run summary и число вызовов обязаны совпадать с прежним
-        # поведением байт-в-байт (run_unit тот же, движок не вызывается).
+        # Схема явно выключена opt-out'ом (env REVIEW_HARNESS2_ENABLED=0
+        # перекрывает enabled=true из fah.config.yml): result, check-run
+        # summary и число вызовов обязаны совпадать с прежним поведением
+        # байт-в-байт (run_unit тот же, движок не вызывается).
         captures: list[dict] = []
 
         def capture_llm(api_key: str, *, prompt: str, model: str = "", **kwargs):
@@ -8907,9 +8933,12 @@ class Harness2IntegrationTest(unittest.TestCase):
         with mock.patch.dict(
             os.environ,
             {
-                key: value
-                for key, value in os.environ.items()
-                if not key.startswith("REVIEW_HARNESS2_")
+                **{
+                    key: value
+                    for key, value in os.environ.items()
+                    if not key.startswith("REVIEW_HARNESS2_")
+                },
+                "REVIEW_HARNESS2_ENABLED": "0",
             },
             clear=True,
         ):
