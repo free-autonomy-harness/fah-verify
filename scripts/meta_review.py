@@ -300,6 +300,22 @@ class ReviewError(RuntimeError):
     """Ошибка ревьюера: вердикт fail-closed (failure)."""
 
 
+class _Harness2ConfigAbort(Exception):
+    """Внутренний сигнал: Harness²-конфиг сломан, LLM-цикл не запускать.
+
+    Не ReviewError: вердикт unavailable уже записан в result, исключение
+    нужно только чтобы покинуть try-блок без preflight/attempt-цикла.
+    Перехватывается строго в review_pull рядом с точкой Raise.
+    """
+
+
+# Движок Harness² (fah-verify#77): N кандидатов параллельно + assembler.
+# Импорт ПОСЛЕ определения ReviewError (Harness2Error его наследует);
+# модуль самодостаточен в этом репо, включение схемы решает только конфиг
+# review.harness2.
+import harness2_review  # noqa: E402
+
+
 class BlobContentError(ReviewError):
     """Blob есть, но его контент непригоден для ревью (невалидный UTF-8).
 
@@ -1927,6 +1943,59 @@ def _insert_prompt_note(prompt: str, note: str) -> str:
     if position >= 0:
         return prompt[:position] + note + "\n\n" + prompt[position:]
     return prompt.rstrip("\n") + "\n\n" + note + "\n"
+
+
+def _harness2_run_for(
+    *,
+    llm: Any,
+    review_api_key: str,
+    key_env: Mapping[str, str],
+    streams: Sequence[Any],
+    key_chain: Sequence[str],
+    cfg: ReviewLLMConfig,
+    review_started: float,
+    clock_fn: Callable[[], float],
+    sleep_fn: Callable[[float], None],
+    retry_backoff: Callable[[], float],
+    accepts_timeout: bool,
+) -> Callable[
+    [list[tuple[int | None, str]], list[dict[str, Any]], tuple[Any, ...]],
+    Callable[[str], dict[str, Any]],
+]:
+    """Фабрика Harness²-вызовов поверх существующего ``_run_review_unit``.
+
+    По (цепочка попыток, список attempt-записей, потоки) возвращает callable
+    ``_run_review_unit`` с ТЕМИ ЖЕ ключами/бюджетом/ретраями — логика
+    single-call не копируется; attempt-записи каждый кандидат/assembler
+    копит в свой список, порядок слияния задаёт ``run_harness2_review``
+    (кандидаты по индексу, потом assembler). Параллельные кандидаты не
+    ломают lease/streams: резолв ключей идёт через штатный
+    ``_resolve_attempt_key`` внутри ``_run_review_unit``.
+    """
+
+    def make(
+        entries: list[tuple[int | None, str]],
+        attempt_log: list[dict[str, Any]],
+        stream_list: tuple[Any, ...],
+    ) -> Callable[[str], dict[str, Any]]:
+        return lambda text: _run_review_unit(
+            text,
+            llm=llm,
+            review_api_key=review_api_key,
+            entries=list(entries),
+            key_env=key_env,
+            streams=stream_list if stream_list is not None else streams,
+            key_chain=key_chain,
+            cfg=cfg,
+            review_started=review_started,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+            retry_backoff=retry_backoff,
+            accepts_timeout=accepts_timeout,
+            attempts=attempt_log,
+        )
+
+    return make
 
 
 def _chunk_prompt(
@@ -4647,6 +4716,43 @@ def _publish(
         stream_line = (
             f"stream: {result['stream']} (failover chain {chain_text})\n\n"
         )
+    # Harness² (fah-verify#77): служебные строки схемы ПОСЛЕ stream_line и
+    # ДО diff_truncated (метаданные, не причины; парсер причин meta_review_
+    # task их отфильтрует по префиксам, контракт merger-а не ломается).
+    harness2_line = ""
+    harness2_block = result.get("harness2")
+    if isinstance(harness2_block, dict):
+        candidates = harness2_block.get("candidates")
+        parts: list[str] = []
+        if isinstance(candidates, list):
+            labels = [
+                "s{}:{}={}".format(
+                    item.get("stream"),
+                    re.sub(r"\s+", "_", str(item.get("strategy") or "?"))[:32],
+                    item.get("verdict"),
+                )
+                for item in candidates
+                if isinstance(item, dict)
+            ]
+            parts.append("candidates [" + ", ".join(labels) + "]")
+        assembler = harness2_block.get("assembler")
+        if isinstance(assembler, dict):
+            parts.append(
+                "assembler s{}={}".format(
+                    assembler.get("stream"), assembler.get("verdict") or "-"
+                )
+            )
+        parts.append(f"agreement={harness2_block.get('agreement')}")
+        parts.append(
+            "degraded="
+            + ("true" if harness2_block.get("degraded") else "false")
+        )
+        changed = harness2_block.get("assembler_changed_majority")
+        parts.append(
+            "assembler_changed_majority="
+            + ("true" if changed else "false")
+        )
+        harness2_line = "harness2: " + "; ".join(parts) + "\n\n"
     # Диагностика blob-fallback (kernel-PR#282): какие файлы без patch были
     # покрыты синтезированными секциями (только имена, без содержимого), и
     # какие остались непокрытыми info-секцией (approve при них запрещён).
@@ -4682,6 +4788,7 @@ def _publish(
             f"Verdict: `{verdict}`\n\n"
             f"{base_line}"
             f"{stream_line}"
+            f"{harness2_line}"
             f"diff_truncated: {str(bool(result.get('diff_truncated'))).lower()}\n\n"
             f"{fallback_line}"
             f"prompt_chars: {result.get('prompt_chars') if isinstance(result.get('prompt_chars'), int) else 0}\n\n"
@@ -4822,6 +4929,10 @@ def review_pull(
         "budget_seconds": None,
         "model_attempts": [],
         "prompt_chars": 0,
+        # Harness² (fah-verify#77): по умолчанию схема выключена; блок
+        # появляется в result только на harness2-пути.
+        "harness2": None,
+        "degraded": False,
     }
 
     # Единственный шаг, который может поднять наружу: PR недоступен целиком.
@@ -5356,14 +5467,48 @@ def review_pull(
                 result["budget_seconds"] = None
                 result["model_attempts"] = []
             else:
-                result["model_chain"] = [name for _sid, name in entries]
-                result["stream"] = primary_stream
-                result["stream_chain"] = list(
-                    dict.fromkeys(
-                        sid for sid, _name in entries if sid is not None
+                # Harness² (fah-verify#77): конфиг схемы читается/валидируется
+                # здесь, ДО LLM-вызовов, внутри того же fail-closed try:
+                # мусор в секции/REVIEW_HARNESS2_* или в плане (неизвестный
+                # поток, нет файла стратегии) — unavailable «invalid review
+                # configuration», а не тихий спуск к single-call и не reject.
+                # None = схема выключена, single-call путь байт-в-байт прежний.
+                try:
+                    harness2_plan = harness2_review.enabled_config()
+                    if harness2_plan is not None:
+                        known_ids = [
+                            item.stream_id
+                            for item in review_streams.load_streams()
+                        ]
+                        harness2_plan = harness2_review.validate_plan(
+                            harness2_plan, stream_ids=known_ids
+                        )
+                except harness2_review.Harness2Error as exc:
+                    result["verdict"] = "unavailable"
+                    result["conclusion"] = "failure"
+                    result["reasons"] = [
+                        "reviewer unavailable: invalid review configuration: "
+                        f"{exc}"
+                    ]
+                    result["unavailable"] = True
+                    result["model_chain"] = []
+                    result["budget_seconds"] = None
+                    result["model_attempts"] = []
+                    result["stream"] = None
+                    result["stream_chain"] = []
+                else:
+                    result["model_chain"] = [name for _sid, name in entries]
+                    result["budget_seconds"] = cfg.budget_seconds
+                    result["stream"] = primary_stream
+                    result["stream_chain"] = list(
+                        dict.fromkeys(
+                            sid for sid, _name in entries if sid is not None
+                        )
                     )
-                )
-                result["budget_seconds"] = cfg.budget_seconds
+                if result.get("unavailable"):
+                    # Harness²-конфиг сломан: ни одного LLM-вызова и без
+                    # attempt-записей (префлайт/цикл не запускаются).
+                    raise _Harness2ConfigAbort()
                 attempts: list[dict[str, Any]] = []
                 accepts_timeout = _llm_accepts_timeout(llm)
                 # #58: полный текст файла на exact head тянется только при
@@ -5552,16 +5697,44 @@ def review_pull(
                 else:
                     # #58: тот же один retry для single-call пути; кандидаты --
                     # файлы показанного (prepared) diff'а.
-                    unit = _review_with_absence_retry(
-                        prompt,
-                        run=run_unit,
-                        files=file_names,
-                        diff_text=prepared_diff,
-                        gh=gh,
-                        repo=repo,
-                        ref=publication_sha,
-                        cache=file_text_cache,
-                    )
+                    if harness2_plan is not None:
+                        # Harness² (fah-verify#77): N кандидатов параллельно +
+                        # assembler поверх ТОГО ЖЕ single-call механизма.
+                        # Деградация/assembler-мёртв/все-мертвы решает
+                        # движок; покрывающие финализаторы применяются ниже
+                        # как к обычному вердикту.
+                        unit = harness2_review.run_harness2_review(
+                            harness2=harness2_plan,
+                            base_prompt=prompt,
+                            run_for=_harness2_run_for(
+                                llm=llm,
+                                review_api_key=review_api_key,
+                                key_env=key_plan.env,
+                                streams=key_plan.streams,
+                                key_chain=key_plan.chain,
+                                cfg=cfg,
+                                review_started=review_started,
+                                clock_fn=clock_fn,
+                                sleep_fn=sleep_fn,
+                                retry_backoff=_retry_backoff,
+                                accepts_timeout=accepts_timeout,
+                            ),
+                            cfg=cfg,
+                            review_started=review_started,
+                            clock_fn=clock_fn,
+                            attempts=attempts,
+                        )
+                    else:
+                        unit = _review_with_absence_retry(
+                            prompt,
+                            run=run_unit,
+                            files=file_names,
+                            diff_text=prepared_diff,
+                            gh=gh,
+                            repo=repo,
+                            ref=publication_sha,
+                            cache=file_text_cache,
+                        )
                     if unit["verdict"] == "unavailable":
                         # Ни одна модель не дала вердикта — fail-closed.
                         result["verdict"] = "unavailable"
@@ -5615,7 +5788,15 @@ def review_pull(
                             result["conclusion"] = (
                                 "success" if verdict == "approve" else "failure"
                             )
+                    if unit.get("harness2") is not None:
+                        # Audit-блок Harness² (fah-verify#77): кандидаты,
+                        # assembler, согласие и флаг деградации — в result JSON.
+                        result["harness2"] = unit["harness2"]
+                        result["degraded"] = bool(unit.get("degraded"))
                 result["model_attempts"] = attempts
+    except _Harness2ConfigAbort:
+        # Вердикт unavailable уже записан: публикация идёт как есть.
+        pass
     except ReviewError as exc:
         result["verdict"] = "reject"
         result["conclusion"] = "failure"

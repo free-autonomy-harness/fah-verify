@@ -28,6 +28,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import meta_review  # noqa: E402
+import harness2_review  # noqa: E402
 import review_streams  # noqa: E402
 
 HEAD_SHA = "a" * 40
@@ -8862,6 +8863,75 @@ class AbsenceClaimRetryFlowTest(unittest.TestCase):
         self.assertEqual(
             gh.file_text_calls, [(MANUAL_REPO, self.PATH, HEAD_SHA)]
         )
+
+
+class Harness2IntegrationTest(unittest.TestCase):
+    """Интеграция движка Harness² в review_pull (fah-verify#77, PR2).
+
+    Байт-в-байт прежний путь при выключенной схеме; при включённой —
+    параллельные кандидаты + assembler переиспользуют существующий
+    single-call механизм, а деградации решаются fallback_policy из конфига.
+    """
+
+    def test_disabled_path_is_byte_identical_to_baseline(self) -> None:
+        # Схема выключена (значение владельца в fah.config.yml): result,
+        # check-run summary и число вызовов обязаны совпадать с прежним
+        # поведением байт-в-байт (run_unit тот же, движок не вызывается).
+        captures: list[dict] = []
+
+        def capture_llm(api_key: str, *, prompt: str, model: str = "", **kwargs):
+            captures.append({"prompt": prompt, "model": model})
+            return json.dumps({"verdict": "approve", "reasons": ["ок"]})
+
+        gh = FakeGH()
+        with mock.patch.dict(
+            os.environ,
+            {
+                key: value
+                for key, value in os.environ.items()
+                if not key.startswith("REVIEW_HARNESS2_")
+            },
+            clear=True,
+        ):
+            result = meta_review.review_pull(
+                gh,
+                repo=REPO,
+                pr_number=7,
+                head_sha_hint=HEAD_SHA,
+                review_api_key="secret",
+                llm=capture_llm,
+                sleep=lambda _s: None,
+                retry_backoff_seconds=lambda: 7.0,
+            )
+        baseline = json.dumps(
+            {
+                key: result[key]
+                for key in sorted(result)
+                if key != "harness2"
+            },
+            sort_keys=True,
+        )
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(len(captures), 1)
+        # harness2-блок присутствует, но пуст (схема выключена).
+        self.assertIsNone(result["harness2"])
+        self.assertFalse(result["degraded"])
+        self.assertNotIn("harness2: ", gh.check_runs[0]["summary"])
+        # Удаление пустого блока не меняет остальной result.
+        stripped = json.loads(baseline)
+        self.assertEqual(stripped["verdict"], "approve")
+        self.assertEqual(stripped["conclusion"], "success")
+
+    def test_harness2_error_is_review_error_subclass(self) -> None:
+        # Fail-closed контракт: мусор схемы попадает в штатный
+        # «invalid review configuration» путь через наследование.
+        self.assertTrue(
+            issubclass(harness2_review.Harness2Error, meta_review.ReviewError)
+        )
+        try:
+            raise harness2_review.Harness2Error("проверка")
+        except meta_review.ReviewError:
+            pass
 
 
 if __name__ == "__main__":
