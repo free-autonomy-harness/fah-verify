@@ -523,6 +523,40 @@ class GitHubApiErrorTest(unittest.TestCase):
             self.assertNotIn(token[:i], err, f"leaked token prefix {token[:i]!r}")
         self.assertIn("***", err)
 
+    def test_nvidia_token_at_truncation_boundary_is_fully_redacted(self) -> None:
+        # NvidiaHTTPError хранит полное тело в .body (как GitHubError), а в
+        # str(exc) усекает до 300 символов. Токен на границе 300 раньше
+        # редактировался лишь частично (виден префикс). Теперь _error_message
+        # редактирует ПОЛНОЕ тело и только потом усекает до 300.
+        token = "Q7zXk2Lm9Np4Rt8Vw3Yb6"
+        body = "x" * (300 - 10) + token + " tail"
+        exc = local_precheck.mr.NvidiaHTTPError(500, body)
+        self.assertEqual(exc.body, body)
+        # Санити: в str(exc) префикс токена действительно есть.
+        self.assertIn(token[:10], str(exc))
+
+        message = local_precheck._error_message(exc, token)
+        self.assertNotIn("Traceback", message)
+        for i in range(1, len(token)):
+            self.assertNotIn(token[:i], message, f"leaked token prefix {token[:i]!r}")
+        self.assertIn("***", message)
+        self.assertTrue(message.startswith("NVIDIA API 500: "), message)
+
+        rc, _, err, gh = self._run_with_read_error(exc, token=token)
+        self.assertEqual(rc, 2)
+        self.assertEqual(gh.suppressed, [])
+        self.assertNotIn("Traceback", err)
+        for i in range(1, len(token)):
+            self.assertNotIn(token[:i], err, f"leaked token prefix {token[:i]!r}")
+        self.assertIn("***", err)
+
+    def test_nvidia_error_message_keeps_max_length_after_redaction(self) -> None:
+        # Редакция до среза не снимает ограничение длины: без секретов тело
+        # по-прежнему усекается до 300 символов.
+        exc = local_precheck.mr.NvidiaHTTPError(502, "y" * 500)
+        message = local_precheck._error_message(exc)
+        self.assertEqual(message, "NVIDIA API 502: " + "y" * 300)
+
     def test_multiline_error_is_collapsed_to_one_line(self) -> None:
         # GitHubError.body - сырое тело ответа с переводами строк: сообщение
         # должно остаться одной строкой (формат + защита от инъекции в лог).

@@ -12,6 +12,7 @@ import argparse
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -41,23 +42,34 @@ _OUTSIDE_REPOSITORY = Path("/\0outside-repository")
 
 
 def html_pages(root: Path) -> list[Path]:
-    """Все HTML-страницы checkout'а (рекурсивно, без служебных каталогов)."""
+    """Все HTML-страницы checkout'а (рекурсивно, без служебных каталогов).
+
+    Файлы-симлинки и каталоги-симлинки пропускаются: цель симлинка может
+    лежать вне checkout'а, и её содержимое не должно попадать в отчёт/ссылки.
+    Обход явный (не ``rglob``): в Python 3.12 ``rglob`` ещё заходит в
+    symlink-каталоги, а поведение должно быть одинаковым на 3.12 и новее.
+    """
     root = Path(root)
     if not root.is_dir():
         return []
     pages: list[Path] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        if path.suffix.lower() not in HTML_SUFFIXES:
-            continue
+
+    def walk(directory: Path) -> None:
         try:
-            relative = path.relative_to(root)
-        except ValueError:
-            continue
-        if any(part in SKIP_DIRS for part in relative.parts):
-            continue
-        pages.append(path)
+            entries = sorted(directory.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if entry.name in SKIP_DIRS:
+                    continue
+                walk(entry)
+            elif entry.is_file() and entry.suffix.lower() in HTML_SUFFIXES:
+                pages.append(entry)
+
+    walk(root)
     return pages
 
 
@@ -85,16 +97,20 @@ def structure_problems(root: Path, *, strict: bool = False) -> list[str]:
     везде. Теги ``<html>``/``<body>`` обязательны только для входных страниц
     корня: вложенные файлы часто фрагменты/шаблоны.
 
-    ``strict`` — профиль объявлен явно: тогда полное отсутствие HTML ошибка.
-    В авто-режиме репозиторий без HTML просто не сайт (проверки не добавляются).
+    ``strict`` — профиль объявлен явно: тогда полное отсутствие HTML ошибка,
+    как и отсутствие входной страницы в корне (HTML только во вложенных
+    каталогах). В авто-режиме репозиторий без HTML просто не сайт, а
+    вложенные фрагменты/шаблоны без корневой страницы допустимы.
     """
     pages = html_pages(root)
+    entries = set(entry_pages(root))
     if not pages:
         if strict:
             return ["no HTML entry page in repo root (expected index.html)"]
         return []
+    if strict and not entries:
+        return ["no HTML entry page in repo root (expected index.html)"]
     problems: list[str] = []
-    entries = set(entry_pages(root))
     for page in pages:
         name = str(page.relative_to(root))
         text = _read(page)
@@ -115,13 +131,25 @@ def _local_target(page: Path, ref: str, root: Path) -> Path | None:
     target = ref.split("#", 1)[0].split("?", 1)[0].strip()
     if not target or target.startswith("#"):
         return None
+    # Процент-кодирование (my%20file.html) — законная локальная ссылка:
+    # путь на диске декодированный, иначе был бы ложный broken link.
+    target = urllib.parse.unquote(target)
+    if not target or target.startswith("#"):
+        return None
     if _EXTERNAL_RE.match(target):
         return None
     if target.startswith("/"):
         # Абсолютный путь зависит от base path Pages (/<repo>/) — в репозитории
         # такого файла может не быть, проверять нечего.
         return None
-    candidate = (page.parent / target).resolve()
+    if "\0" in target:
+        # Файла с NUL в имени не бывает, а lstat на таком пути бросает
+        # ValueError: враждебная ссылка не должна ронять проверку.
+        return _OUTSIDE_REPOSITORY
+    try:
+        candidate = (page.parent / target).resolve()
+    except (OSError, ValueError):
+        return _OUTSIDE_REPOSITORY
     try:
         candidate.relative_to(root.resolve())
     except ValueError:
