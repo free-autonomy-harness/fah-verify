@@ -369,22 +369,49 @@ def _py_sources(workdir: Path) -> list[Path]:
 _PYCACHE_PREFIX = "/tmp/fah-verify-pycache"
 
 
+# Секреты ловим в ИНДЕКСЕ git (как артефакты выше): тесты в том же workdir
+# могли переписать app.py и спрятать секрет из рабочего дерева, а в индексе
+# (`git show :app.py`) он остаётся. Патч применяется через `git apply
+# --index`, так что изменения патча видны. Для не-git workdir (юнит-
+# фикстуры) — fallback на grep по дереву.
+_SECRETS_GIT_EXCLUDES = (
+    ":(exclude,glob)**/.git/**",
+    ":(exclude,glob)**/__pycache__/**",
+    ":(exclude,glob)**/.pytest_cache/**",
+    ":(exclude,glob)**/node_modules/**",
+    ":(exclude,glob)**/dist/**",
+    ":(exclude,glob)**/build/**",
+    ":(exclude,glob)**/tests/**",
+)
+
+
 def _secrets_run(ere: str) -> str:
-    """grep-команда с безопасным кавычением паттерна (shlex.quote).
+    """Скан hardcoded-секретов с безопасным кавычением паттерна (shlex.quote).
 
     Строчная `-r` (не `-R`): symlink-файлы внутри checkout'а не
     разыменовываются, иначе секрет из файла вне репозитория попадал в отчёт.
 
-    Коды grep: 0 = найдено (нарушение), 1 = не найдено (ок), 2+ = ошибка
-    сканирования. Ошибку нельзя выдавать за «нарушений нет» — fail-closed.
+    Коды grep/git grep: 0 = найдено (нарушение), 1 = не найдено (ок), 2+ =
+    ошибка сканирования. Ошибку нельзя выдавать за «нарушений нет» —
+    fail-closed. В git-репозитории сканируется индекс, а не рабочее дерево.
     """
     excludes = " ".join(SECRETS_EXCLUDES)
+    git_excludes = " ".join(shlex.quote(item) for item in _SECRETS_GIT_EXCLUDES)
     return (
+        "if [ -e .git ]; then "
+        "status=0; "
+        f"git grep --cached --text -n -E -e {shlex.quote(ere)} -- . {git_excludes} "
+        "|| status=$?; "
+        'if [ "$status" -eq 0 ]; then echo "hardcoded secret found"; exit 1; fi; '
+        'if [ "$status" -ne 1 ]; then '
+        'echo "secret scan failed: git grep exit $status" >&2; exit 1; fi; '
+        "else "
         "status=0; "
         f"grep -rInE {shlex.quote(ere)} {excludes} . || status=$?; "
         'if [ "$status" -eq 0 ]; then echo "hardcoded secret found"; exit 1; fi; '
         'if [ "$status" -ne 1 ]; then '
-        'echo "secret scan failed: grep exit $status" >&2; exit 1; fi'
+        'echo "secret scan failed: grep exit $status" >&2; exit 1; fi; '
+        "fi"
     )
 
 

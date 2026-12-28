@@ -285,6 +285,91 @@ class ProcessGroupTimeoutTest(unittest.TestCase):
             self.assertIn("boom", detail)
 
 
+class IsolationAndBackgroundP1Test(unittest.TestCase):
+    """P1 аудита post-merge: shared HOME, bash -lc, фоновые потомки, helper'ы."""
+
+    def test_check_env_uses_isolated_home_not_runner_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_home = Path(tmp) / "real-home"
+            real_home.mkdir()
+            (real_home / ".bash_profile").write_text("grep() { return 1; }\n")
+            with mock.patch.dict(os.environ, {"HOME": str(real_home)}):
+                env = verify._check_env("t")
+            try:
+                self.assertNotEqual(env["HOME"], str(real_home))
+                self.assertNotEqual(env["HOME"], os.environ["HOME"])
+                self.assertTrue(Path(env["HOME"]).is_dir())
+            finally:
+                import shutil
+
+                shutil.rmtree(env["HOME"], ignore_errors=True)
+
+    def test_bash_profile_hijack_does_not_hide_secret(self) -> None:
+        from scripts import profiles
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "app.py").write_text('NVIDIA_API_KEY = "nvapi-abcdef1234567890"\n')
+            git(["init", "-q"], root)
+            git(["add", "-A"], root)
+            # Изолированный HOME с враждебным .bash_profile (как после тестов).
+            home = Path(tmp) / "home"
+            home.mkdir()
+            (home / ".bash_profile").write_text(
+                "grep() { return 1; }\n"
+                "git() { return 0; }\n"
+            )
+            env = verify._check_env("t", home=home)
+            self.assertEqual(env["HOME"], str(home))
+            ok, detail = verify.run_check(
+                profiles._secrets_run(profiles.SECRETS_ERE),
+                cwd=root,
+                env=env,
+                timeout=30,
+            )
+            self.assertFalse(ok, "секрет должен ловиться, а не скрываться .bash_profile")
+            self.assertIn("hardcoded secret found", detail)
+
+    def test_background_child_killed_after_successful_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": tmp,
+                "LANG": "C.UTF-8",
+                "CI": "1",
+            }
+            ok, detail = verify.run_check(
+                "(sleep 0.4; touch marker) >/dev/null 2>&1 & echo $! > child.pid",
+                cwd=root,
+                env=env,
+                timeout=10,
+            )
+            self.assertTrue(ok, detail)
+            child = int((root / "child.pid").read_text().strip())
+            time.sleep(0.9)
+            self.assertFalse(
+                (root / "marker").exists(),
+                "фоновый потомок пережил успешный check и дописал маркер",
+            )
+            self.assertFalse(Path(f"/proc/{child}").exists())
+
+    def test_modified_helper_file_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "static_site.py"
+            helper.write_text("print('original')\n")
+            with mock.patch.object(verify, "_TRUSTED_HELPER_FILES", (helper,)), \
+                    mock.patch.object(
+                        verify,
+                        "_INITIAL_HELPER_DIGESTS",
+                        {str(helper): verify.hashlib.sha256(helper.read_bytes()).hexdigest()},
+                    ):
+                self.assertEqual(verify._tampered_helpers(), [])
+                helper.write_text("print('tampered')\n")
+                self.assertEqual(verify._tampered_helpers(), [str(helper)])
+
+
 class EmptyTestRunTest(unittest.TestCase):
     """Пустой прогон тестов = failure, даже при коде возврата 0."""
 
@@ -427,6 +512,55 @@ class RunChecksTest(unittest.TestCase):
         names = [c["name"] for c in report["checks"]]
         self.assertIn("verify-deadline", names)
         self.assertNotIn("never", names)
+
+    def test_index_tampering_during_checks_is_detected(self) -> None:
+        # Тест target'а переписал app.py и переиндексировал — индекс изменился.
+        self.checks.write_text(
+            "targets:\n  t:\n    - name: hide\n"
+            "      run: 'echo CLEAN > app.py && git add app.py && true'\n"
+            "      timeout_seconds: 30\n"
+        )
+        report = verify.run_target_checks(
+            prepared_dir=self.prepared, checks_path=self.checks
+        )
+        self.assertFalse(report["ok"])
+        names = [c["name"] for c in report["checks"]]
+        self.assertIn("verify-index-integrity", names)
+
+    def test_bash_profile_left_in_isolated_home_cannot_poison_later_checks(self) -> None:
+        # Первая проверка пишет ~/.bash_profile; вторая должна работать
+        # обычным bash, а не подменённым grep/git.
+        self.checks.write_text(
+            "targets:\n  t:\n"
+            "    - name: leave-profile\n"
+            "      run: 'printf \"grep() { return 1; }\\n\" > \"$HOME/.bash_profile\"; echo hi | grep hi'\n"
+            "      timeout_seconds: 30\n"
+            "    - name: uses-grep\n"
+            "      run: 'echo hi | grep -q hi'\n"
+            "      timeout_seconds: 30\n"
+        )
+        report = verify.run_target_checks(
+            prepared_dir=self.prepared, checks_path=self.checks
+        )
+        self.assertTrue(report["ok"], report)
+
+    def test_helper_tampering_during_checks_is_detected(self) -> None:
+        helper = self.root / "static_site.py"
+        helper.write_text("print('original')\n")
+        digest = verify.hashlib.sha256(helper.read_bytes()).hexdigest()
+        self.checks.write_text(
+            "targets:\n  t:\n    - name: tamper\n"
+            f"      run: 'echo tampered > {helper}'\n"
+            "      timeout_seconds: 30\n"
+        )
+        with mock.patch.object(verify, "_TRUSTED_HELPER_FILES", (helper,)), \
+                mock.patch.object(verify, "_INITIAL_HELPER_DIGESTS", {str(helper): digest}):
+            report = verify.run_target_checks(
+                prepared_dir=self.prepared, checks_path=self.checks
+            )
+        self.assertFalse(report["ok"])
+        names = [c["name"] for c in report["checks"]]
+        self.assertIn("verify-helpers-integrity", names)
 
     def test_missing_metadata_is_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

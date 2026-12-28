@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -63,6 +64,37 @@ DEFAULT_CHECK_TIMEOUT = 600
 DEFAULT_BUDGET_SECONDS = 0  # 0 = без общего deadline (только per-check timeout)
 DEFAULT_BUDGET_RESERVE_SECONDS = 0
 MAX_DETAIL_CHARS = 1000
+
+# Helper-скрипты, которые verifier исполняет в workdir target'а: тесты
+# target'а работают под тем же uid и могли бы их перезаписать. Снимок их
+# sha256 берётся при импорте (до исполнения кода target'а) и сверяется после
+# всех проверок; подмена — fail-closed.
+_TRUSTED_HELPER_FILES = (
+    ROOT / "scripts" / "static_site.py",
+    ROOT / "scripts" / "node_vite_smoke.cjs",
+)
+
+
+def _helper_digests() -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for path in _TRUSTED_HELPER_FILES:
+        try:
+            digests[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            digests[str(path)] = f"error:{exc}"
+    return digests
+
+
+_INITIAL_HELPER_DIGESTS = _helper_digests()
+
+
+def _tampered_helpers() -> list[str]:
+    current = _helper_digests()
+    keys = set(_INITIAL_HELPER_DIGESTS) | set(current)
+    return sorted(
+        key for key in keys
+        if current.get(key) != _INITIAL_HELPER_DIGESTS.get(key)
+    )
 
 
 def redacted_cmd_prefix(cmd: list[str]) -> str:
@@ -509,6 +541,45 @@ def empty_test_run(output: str) -> str:
     return match.group(0).strip() if match else ""
 
 
+def _git_index_tree(work: Path) -> str:
+    """SHA дерева индекса workdir'а ('' если не git/ошибка).
+
+    Снимок до исполнения проверок: недоверенные тесты под тем же uid не
+    должны незаметно переписать индекс (`git add` чистого app.py), спрятав
+    секрет из git-скана.
+    """
+    if not (work / ".git").exists():
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(work), "write-tree"],
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """SIGKILL всей группе процессов проверки.
+
+    ``start_new_session=True`` делает pgid равным pid, поэтому группа
+    убивается и после того, как лидер уже перевен (``getpgid`` на мёртвом
+    pid падает, а ``killpg(pid)`` находит оставшихся потомков).
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def run_check(
     command: str,
     *,
@@ -520,14 +591,19 @@ def run_check(
 
     ``subprocess.run(timeout=)`` убивает только bash, оставляя npm/node/
     playwright-потомков жить (M6). Отдельная сессия + killpg гарантирует, что
-    по таймауту умирает вся группа.
+    умирает вся группа — и по таймауту, и после обычного завершения проверки
+    (фоновый потомок не должен пережить возврат и дописать маркер/файл).
+
+    Shell непрофильный: ``--noprofile --norc`` не читает ``~/.bash_profile``
+    и ``~/.bashrc`` из (изолированного) HOME, которые могли быть записаны
+    недоверенными тестами target'а.
 
     Код возврата 0 недостаточен: если тестовый раннер сообщает, что исполнил
     ноль тестов (``Ran 0 tests`` и аналоги), проверка считается failed с
     явной причиной.
     """
     proc = subprocess.Popen(
-        ["bash", "-lc", command],
+        ["bash", "--noprofile", "--norc", "-c", command],
         cwd=str(cwd),
         env=env,
         text=True,
@@ -536,17 +612,17 @@ def run_check(
         start_new_session=True,
     )
     try:
-        stdout, stderr = proc.communicate(timeout=max(1, int(timeout)))
-    except subprocess.TimeoutExpired:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        try:
-            stdout, stderr = proc.communicate(timeout=10)
+            stdout, stderr = proc.communicate(timeout=max(1, int(timeout)))
         except subprocess.TimeoutExpired:
-            stdout, stderr = "", ""
-        return False, f"timeout after {timeout}s (process group killed)"
+            _kill_process_group(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
+            return False, f"timeout after {timeout}s (process group killed)"
+    finally:
+        _kill_process_group(proc)
     if proc.returncode == 0:
         empty = empty_test_run(f"{stdout or ''}\n{stderr or ''}")
         if empty:
@@ -559,11 +635,20 @@ def run_check(
     return False, detail[-MAX_DETAIL_CHARS:]
 
 
-def _check_env(target: str) -> dict[str, str]:
-    """Минимальное окружение проверок: без токенов, head SHA и output-файлов."""
+def _check_env(target: str, *, home: Path | str | None = None) -> dict[str, str]:
+    """Минимальное окружение проверок: без токенов, head SHA и output-файлов.
+
+    HOME изолирован (временный каталог, а не реальный HOME раннера): иначе
+    недоверенные тесты target'а могли бы оставить ``~/.bash_profile``
+    (например, ``grep() { return 1; }``) и обмануть последующие проверки.
+    """
+    if home is None:
+        home = Path(tempfile.mkdtemp(prefix="fah-verify-home-"))
+    home_path = Path(home)
+    home_path.mkdir(parents=True, exist_ok=True)
     return {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", "/tmp"),
+        "HOME": str(home_path),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "CI": "1",
         "HARNESS_TARGET": target,
@@ -638,29 +723,60 @@ def run_target_checks(
     budget = _budget_seconds(budget_seconds)
     reserve = DEFAULT_BUDGET_RESERVE_SECONDS
     deadline = time.monotonic() + budget if budget > 0 else None
-    env = _check_env(target)
+    home = Path(tempfile.mkdtemp(prefix="fah-verify-home-", dir=prepared))
+    env = _check_env(target, home=home)
+    index_tree = _git_index_tree(work)
     results: list[dict[str, Any]] = []
-    for check in checks:
-        name = str(check["name"])
-        timeout = int(check.get("timeout_seconds") or DEFAULT_CHECK_TIMEOUT)
-        if deadline is not None:
-            remaining = int(deadline - time.monotonic() - reserve)
-            if remaining <= 0:
-                # Общий deadline: не начинаем новые проверки, фиксируем отказ.
-                results.append(
-                    {
-                        "name": "verify-deadline",
-                        "ok": False,
-                        "error": f"verification deadline exceeded ({budget}s)",
-                    }
-                )
-                break
-            timeout = min(timeout, remaining)
-        passed, detail = run_check(
-            str(check["run"]), cwd=work, env=env, timeout=timeout
-        )
+    try:
+        for check in checks:
+            name = str(check["name"])
+            timeout = int(check.get("timeout_seconds") or DEFAULT_CHECK_TIMEOUT)
+            if deadline is not None:
+                remaining = int(deadline - time.monotonic() - reserve)
+                if remaining <= 0:
+                    # Общий deadline: не начинаем новые проверки, фиксируем отказ.
+                    results.append(
+                        {
+                            "name": "verify-deadline",
+                            "ok": False,
+                            "error": f"verification deadline exceeded ({budget}s)",
+                        }
+                    )
+                    break
+                timeout = min(timeout, remaining)
+            passed, detail = run_check(
+                str(check["run"]), cwd=work, env=env, timeout=timeout
+            )
+            results.append(
+                {"name": name, "ok": passed, "error": None if passed else detail}
+            )
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+    after_tree = _git_index_tree(work)
+    if after_tree != index_tree:
         results.append(
-            {"name": name, "ok": passed, "error": None if passed else detail}
+            {
+                "name": "verify-index-integrity",
+                "ok": False,
+                "error": (
+                    "prepared git index changed during checks "
+                    f"(before={index_tree or '<missing>'} after={after_tree or '<missing>'})"
+                ),
+            }
+        )
+
+    tampered = _tampered_helpers()
+    if tampered:
+        results.append(
+            {
+                "name": "verify-helpers-integrity",
+                "ok": False,
+                "error": (
+                    "verifier helper files were modified during checks: "
+                    + ", ".join(tampered)
+                ),
+            }
         )
 
     ok = bool(results) and all(item["ok"] for item in results)
