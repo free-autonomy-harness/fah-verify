@@ -1469,6 +1469,74 @@ class LoadStreamsEnvTest(unittest.TestCase):
         with self.assertRaises(StreamConfigError):
             review_streams.load_streams({"REVIEW_STREAMS": "garbage"})
 
+    def test_cross_provider_key_env_rejected_via_env_without_config(self) -> None:
+        # Аудит verify-audit6 P3: load_streams/parse_streams без явного
+        # config не обходили validate_stream_key_provider для
+        # декларативных семейств (NVIDIA_API_KEY_2 у subq/*): NVIDIA-ключ
+        # мог уйти на api.subq.ai. Теперь дефолтный fah.config.yml
+        # резолвится и чужая пара отклоняется fail-closed.
+        import json
+
+        bad = json.dumps(
+            [
+                {
+                    "stream_id": 1,
+                    "models": ["subq/subq-savant-1.4"],
+                    "key_env": "NVIDIA_API_KEY_2",
+                }
+            ]
+        )
+        with self.assertRaises(StreamConfigError) as ctx:
+            review_streams.load_streams({"REVIEW_STREAMS": bad})
+        self.assertIn("another provider's key", str(ctx.exception))
+        with self.assertRaises(StreamConfigError):
+            parse_streams(bad)
+        # Валидные пары (свой провайдер или маршрутный default) проходят.
+        for models, key_env in (
+            (["subq/subq-savant-1.4"], "SUBQ_API_KEY"),
+            (["subq/subq-savant-1.4"], "SUBQ_API_KEY_2"),
+            (["nvidia/nemotron-3.5-super-vl-120b-a12b"], "NVIDIA_API_KEY_2"),
+            (["nvidia/nemotron-3.5-super-vl-120b-a12b"], "REVIEW_API_KEY"),
+            (["freellmapi/auto"], "FREELLMAPI_KEY"),
+            (["subq/subq-savant-1.4"], None),
+        ):
+            item = {"stream_id": 1, "models": models}
+            if key_env is not None:
+                item["key_env"] = key_env
+            raw = json.dumps([item])
+            with self.subTest(key_env=key_env):
+                self.assertEqual(
+                    review_streams.load_streams({"REVIEW_STREAMS": raw})[0]
+                    .key_env,
+                    key_env,
+                )
+                self.assertEqual(parse_streams(raw)[0].key_env, key_env)
+
+    def test_invalid_review_streams_error_does_not_leak_env_value(self) -> None:
+        # Аудит verify-audit6: сырое значение REVIEW_STREAMS печаталось в
+        # stderr (первые 200 символов), вопреки докстрингу «значения env не
+        # логируются». В исключении — только позиция ошибки.
+        secret = "sentinel-super-secret-value-987"
+        for raw in (
+            '{"api_key": "' + secret + '",',
+            '{"api_key": "' + secret + '"',
+            "[" + secret,
+            '[{"x": ' + secret + "}]",
+        ):
+            with self.subTest(raw=raw[:20]):
+                with self.assertRaises(StreamConfigError) as ctx:
+                    parse_streams(raw)
+                message = str(ctx.exception)
+                self.assertNotIn(secret, message)
+                self.assertIn("invalid REVIEW_STREAMS", message)
+        # Огромное число: ошибка invalid number/nesting без текста env.
+        huge = (
+            '{"api_key": "' + secret + '", "n": ' + "9" * 4301 + "}"
+        )
+        with self.assertRaises(StreamConfigError) as ctx:
+            parse_streams(huge)
+        self.assertNotIn(secret, str(ctx.exception))
+
     def test_load_config_missing_file_fails_closed(self) -> None:
         with self.assertRaises(StreamConfigError) as ctx:
             load_config("/nonexistent/fah.config.yml")
