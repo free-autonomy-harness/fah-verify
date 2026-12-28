@@ -986,6 +986,67 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      # Harness² meta-review report (fah-verify#77, PR3): чистый reader
+      # scripts/meta_review_report.py живёт в fah-shell. Источник явный —
+      # owner из github.repository_owner, закреплённый SHA fah-shell main;
+      # публичный checkout без токена (persist-credentials: false), права
+      # reviewer App не расширяются. Шаги отчёта никогда не роняют job и не
+      # маскируют вердикт: continue-on-error + ::warning:: при сбое.
+      # Результата нет (reuse-skip / падение до Review PR) — шаги тихо
+      # пропускаются, summary/upload фиксируют отсутствие отчёта.
+      - name: Checkout fah-shell meta-review report
+        if: always() && hashFiles('meta-review-result.json') != ''
+        continue-on-error: true
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ format('{0}/fah-shell', github.repository_owner) }}
+          # Закреплённый SHA fah-shell main: scripts/meta_review_report.py
+          # и его зависимость scripts/ab_support.py. Отслеживает контракт
+          # отчёта Harness² meta-review (candidate/meta-review report);
+          # обновлять вместе с fah-shell.
+          ref: c46220ee1a94cb3619acda31d0e5c3885c96545d
+          path: fah-shell-report
+          persist-credentials: false
+
+      - name: Build meta-review report
+        if: always() && hashFiles('meta-review-result.json') != ''
+        continue-on-error: true
+        run: |
+          if [ ! -f fah-shell-report/scripts/meta_review_report.py ]; then
+            echo "::warning::fah-shell checkout has no scripts/meta_review_report.py; meta-review report skipped"
+            exit 0
+          fi
+          # continue-on-error: true — ненулевой exit лишь помечает шаг
+          # (outcome=failure), job и вердикт не затрагиваются; в лог идёт
+          # только предупреждение-аннотация.
+          rc=0
+          python3 fah-shell-report/scripts/meta_review_report.py \
+            --result meta-review-result.json \
+            --out out/meta-review-report || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::meta-review report failed (exit $rc); verdict unaffected"
+            exit "$rc"
+          fi
+
+      - name: Append meta-review report to summary
+        if: always()
+        run: |
+          report="out/meta-review-report/meta_review_report.md"
+          if [ -f "$report" ]; then
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- harness2 meta-review report: not built (no result or reader unavailable)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Harness2 meta-review report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: meta-review-report
+          path: out/meta-review-report/
+          if-no-files-found: ignore
+          retention-days: 30
+
       # T130-wiring: reject meta-review порождает fix-задачу kind=meta-review
       # (task-spec, fah-work#81) -- artifact'ом, БЕЗ создания issue/лейблов:
       # спеку потребляет task-runner. approve/unavailable задачи не дают.

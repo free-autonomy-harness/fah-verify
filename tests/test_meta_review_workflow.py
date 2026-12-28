@@ -160,6 +160,115 @@ class MetaReviewWorkflowTest(unittest.TestCase):
                 f"{step.get('name')}: action must be pinned to a commit SHA",
             )
 
+    def test_harness2_report_wiring_contract(self) -> None:
+        """Harness² meta-review report: fah-shell reader после upload результата.
+
+        Шаги отчёта идут строго после «Upload meta-review report»:
+        checkout fah-shell по закреплённому SHA (owner из
+        github.repository_owner, без токена), запуск чистого reader'а с
+        continue-on-error, добавление markdown в summary и upload
+        артефакта meta-review-report. Сбой отчёта не роняет job и не
+        маскирует вердикт.
+        """
+        doc = _workflow()
+        steps = _steps(doc)
+        names = [step.get("name") for step in steps]
+        upload_result = names.index("Upload meta-review report")
+        checkout_name = "Checkout fah-shell meta-review report"
+        build_name = "Build meta-review report"
+        summary_name = "Append meta-review report to summary"
+        upload_name = "Upload Harness2 meta-review report"
+        for name in (checkout_name, build_name, summary_name, upload_name):
+            self.assertIn(name, names)
+        order = [
+            upload_result,
+            names.index(checkout_name),
+            names.index(build_name),
+            names.index(summary_name),
+            names.index(upload_name),
+        ]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(len(order), len(set(order)))
+
+        checkout = _step(doc, checkout_name)
+        with_values = checkout["with"]
+        self.assertEqual(
+            with_values["repository"],
+            "${{ format('{0}/fah-shell', github.repository_owner) }}",
+        )
+        # Пин fah-shell main (контракт candidate/meta-review report):
+        # exact 40-hex SHA, а не ветка/тег.
+        self.assertRegex(with_values["ref"], r"^[0-9a-f]{40}$")
+        self.assertEqual(
+            with_values["ref"], "c46220ee1a94cb3619acda31d0e5c3885c96545d"
+        )
+        self.assertEqual(with_values["path"], "fah-shell-report")
+        self.assertIs(with_values["persist-credentials"], False)
+        self.assertNotIn("token", with_values)
+        self.assertTrue(checkout["continue-on-error"])
+        self.assertIn("always()", checkout["if"])
+        self.assertIn("hashFiles('meta-review-result.json')", checkout["if"])
+        self.assertNotIn("secrets.", json.dumps(checkout))
+
+        build = _step(doc, build_name)
+        self.assertIs(build["continue-on-error"], True)
+        self.assertIn("always()", build["if"])
+        self.assertIn("hashFiles('meta-review-result.json')", build["if"])
+        run = build["run"]
+        self.assertIn(
+            "python3 fah-shell-report/scripts/meta_review_report.py", run
+        )
+        self.assertIn("--result meta-review-result.json", run)
+        self.assertIn("--out out/meta-review-report", run)
+        self.assertIn("::warning::", run)
+        self.assertIn("fah-shell-report/scripts/meta_review_report.py", run)
+        self.assertNotIn("secrets.", json.dumps(build))
+        self.assertNotIn("${{", run)
+
+        summary = _step(doc, summary_name)
+        self.assertIn("always()", summary["if"])
+        self.assertIn("out/meta-review-report/meta_review_report.md", summary["run"])
+        self.assertIn("GITHUB_STEP_SUMMARY", summary["run"])
+        self.assertIn("[ -f ", summary["run"])
+        self.assertNotIn("secrets.", json.dumps(summary))
+
+        upload = _step(doc, upload_name)
+        self.assertIn("always()", upload["if"])
+        # Тот же закреплённый upload-artifact, что у остальных артефактов.
+        self.assertEqual(
+            upload["uses"], _step(doc, "Upload meta-review report")["uses"]
+        )
+        upload_with = upload["with"]
+        self.assertEqual(upload_with["name"], "meta-review-report")
+        self.assertIn("out/meta-review-report/", upload_with["path"])
+        self.assertEqual(upload_with["if-no-files-found"], "ignore")
+
+        # Корневой checkout (default branch) остаётся первым и единственным
+        # checkout'ом fah-verify; вложенный fah-shell не перекрывает его.
+        root_checkout = next(
+            step
+            for step in steps
+            if str(step.get("uses") or "").startswith("actions/checkout@")
+        )
+        self.assertEqual(
+            root_checkout["with"]["ref"],
+            "${{ github.event.repository.default_branch }}",
+        )
+        checkouts = [
+            step
+            for step in steps
+            if str(step.get("uses") or "").startswith("actions/checkout@")
+        ]
+        self.assertEqual(len(checkouts), 2)
+        self.assertEqual(checkouts[1]["with"]["path"], "fah-shell-report")
+
+        # Шаги отчёта не трогают вердикт: verdict/task-шаги не изменены
+        # порядком и остаются после отчёта.
+        self.assertLess(
+            names.index(upload_name), names.index("Read meta-review verdict")
+        )
+        self.assertEqual(names[-1], "Release review stream lease")
+
     def test_summary_parsing_cannot_fail_job(self) -> None:
         # Второй M11: парсинг отчёта в summary обёрнут в try/except.
         summary = _step(_workflow(), "Job summary")
