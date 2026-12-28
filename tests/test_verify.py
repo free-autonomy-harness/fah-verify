@@ -935,5 +935,252 @@ class HeadShaCliTest(unittest.TestCase):
         )
 
 
+class WriteJsonPrivateSafetyTest(unittest.TestCase):
+    """P3: _write_json_private не следует по симлинку и не пишет вне prepared."""
+
+    def test_symlink_target_is_replaced_not_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            victim = root / "victim.txt"
+            victim.write_text("SECRET-CONTENT\n", encoding="utf-8")
+            os.chmod(victim, 0o644)
+            report = root / verify.REPORT_FILE
+            report.symlink_to(victim)
+            verify._write_json_private(report, {"ok": True})
+            # victim не перезаписан и его права не тронуты chmod'ом по ссылке.
+            self.assertEqual(victim.read_text(encoding="utf-8"), "SECRET-CONTENT\n")
+            self.assertEqual(victim.stat().st_mode & 0o777, 0o644)
+            # На месте ссылки — обычный private-файл с JSON.
+            self.assertFalse(report.is_symlink())
+            self.assertEqual(report.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(report.read_text(encoding="utf-8")), {"ok": True})
+
+    def test_normal_write_creates_private_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "nested" / verify.REPORT_FILE
+            verify._write_json_private(path, {"ok": True, "n": 1})
+            self.assertTrue(path.is_file())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")),
+                {"ok": True, "n": 1},
+            )
+            # Повторная запись перезаписывает атомарно, без tmp-мусора.
+            verify._write_json_private(path, {"ok": False})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"ok": False})
+            self.assertEqual(
+                sorted(p.name for p in path.parent.iterdir()),
+                [verify.REPORT_FILE],
+            )
+
+    def test_containment_refuses_path_outside_prepared(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepared = root / "prepared"
+            prepared.mkdir()
+            outside = root / "outside.json"
+            with self.assertRaisesRegex(RuntimeError, "outside prepared dir"):
+                verify._write_json_private(
+                    outside, {"ok": True}, contain_in=prepared
+                )
+            self.assertFalse(outside.exists())
+            # Отказ не должен создавать каталог назначения вне prepared.
+            nested = root / "newdir" / "outside.json"
+            with self.assertRaisesRegex(RuntimeError, "outside prepared dir"):
+                verify._write_json_private(
+                    nested, {"ok": True}, contain_in=prepared
+                )
+            self.assertFalse((root / "newdir").exists())
+            # Внутри prepared запись разрешена.
+            inside = prepared / "metadata.json"
+            verify._write_json_private(inside, {"ok": True}, contain_in=prepared)
+            self.assertTrue(inside.is_file())
+
+    def test_containment_rejects_symlinked_parent_outside(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepared = root / "prepared"
+            prepared.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            (prepared / "link").symlink_to(outside)
+            with self.assertRaisesRegex(RuntimeError, "outside prepared dir"):
+                verify._write_json_private(
+                    prepared / "link" / "report.json",
+                    {"ok": True},
+                    contain_in=prepared,
+                )
+            self.assertFalse((outside / "report.json").exists())
+
+
+class RunChecksHardeningTest(unittest.TestCase):
+    """P3: work_dir из metadata не выходит за prepared; неизвестный target fail-closed."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.prepared = self.root / "prepared"
+        self.work = self.prepared / "work"
+        self.work.mkdir(parents=True)
+        self.checks = self.root / "checks.yml"
+        self.checks.write_text(
+            "targets:\n"
+            "  t:\n"
+            "    - name: first\n"
+            "      run: 'true'\n"
+            "      timeout_seconds: 30\n"
+        )
+        self.metadata = {
+            "version": 1,
+            "target": "t",
+            "target_repo": REPO,
+            "head_sha": HEAD_SHA,
+            "base_sha": "b" * 40,
+            "run_mode": "patch",
+            "skip_patch": False,
+            "profile": "",
+            "mode": "",
+            "live_url": "",
+            "work_dir": "work",
+        }
+        self.meta_path = self.prepared / verify.METADATA_FILE
+        self._write_meta(self.metadata)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write_meta(self, metadata: dict) -> None:
+        self.meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    def test_work_dir_parent_traversal_is_rejected(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "app.py").write_text("x")
+        for bad in ("../outside", str(outside), "..", "."):
+            with self.subTest(work_dir=bad):
+                meta = dict(self.metadata, work_dir=bad)
+                self._write_meta(meta)
+                with self.assertRaisesRegex(RuntimeError, "work_dir|prepared workdir"):
+                    verify.run_target_checks(
+                        prepared_dir=self.prepared, checks_path=self.checks
+                    )
+
+    def test_work_dir_symlink_escaping_prepared_is_rejected(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "app.py").write_text("x")
+        (self.prepared / "link").symlink_to(outside)
+        self._write_meta(dict(self.metadata, work_dir="link"))
+        with self.assertRaisesRegex(RuntimeError, "escapes prepared dir"):
+            verify.run_target_checks(
+                prepared_dir=self.prepared, checks_path=self.checks
+            )
+
+    def test_valid_work_dir_still_runs(self) -> None:
+        report = verify.run_target_checks(
+            prepared_dir=self.prepared, checks_path=self.checks
+        )
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["target"], "t")
+        self.assertTrue((self.prepared / verify.REPORT_FILE).is_file())
+
+    def test_unknown_target_is_fail_closed(self) -> None:
+        # Целиком неизвестный target (ни targets, ни profiles, ни modes) —
+        # fail-closed; раньше получал baseline readme-exists и ok=True.
+        with self.assertRaisesRegex(RuntimeError, "unknown target"):
+            verify.load_checks(self.checks, "not-declared")
+        # Известный target по-прежнему читается.
+        self.assertEqual(
+            [c["name"] for c in verify.load_checks(self.checks, "t")], ["first"]
+        )
+
+    def test_unknown_target_run_checks_is_failure(self) -> None:
+        self._write_meta(dict(self.metadata, target="not-declared"))
+        with self.assertRaisesRegex(RuntimeError, "unknown target"):
+            verify.run_target_checks(
+                prepared_dir=self.prepared, checks_path=self.checks
+            )
+
+    def test_profile_or_mode_only_target_gets_baseline(self) -> None:
+        # fain/lab объявлены в profiles:/modes:, но не в targets: —
+        # не должны падать unknown target, получают baseline readme-exists.
+        checks_yml = self.root / "checks-modes.yml"
+        checks_yml.write_text(
+            "modes:\n"
+            "  lab: app\n"
+            "  fain: site\n"
+            "profiles:\n"
+            "  lab: node-app\n"
+            "  fain: static-site\n"
+            "targets:\n"
+            "  t:\n"
+            "    - name: first\n"
+            "      run: 'true'\n"
+            "      timeout_seconds: 30\n"
+        )
+        for target in ("fain", "lab"):
+            with self.subTest(target=target):
+                checks = verify.load_checks(checks_yml, target)
+                self.assertEqual(
+                    [c["name"] for c in checks], ["readme-exists"]
+                )
+        # Всё ещё неизвестный target — fail-closed.
+        with self.assertRaisesRegex(RuntimeError, "unknown target"):
+            verify.load_checks(checks_yml, "nope")
+
+    def test_repo_checks_yml_declares_fain_and_lab(self) -> None:
+        # Регрессия гейта: реальный checks.yml не должен ронять fain/lab.
+        for target in ("fain", "lab"):
+            with self.subTest(target=target):
+                checks = verify.load_checks(ROOT / "checks.yml", target)
+                self.assertEqual(
+                    [c["name"] for c in checks], ["readme-exists"]
+                )
+                self.assertEqual(
+                    verify.load_mode(ROOT / "checks.yml", target) != "", True
+                )
+        with self.assertRaisesRegex(RuntimeError, "unknown target"):
+            verify.load_checks(ROOT / "checks.yml", "not-declared")
+
+    def test_work_dir_symlink_to_sibling_inside_prepared_is_rejected(self) -> None:
+        sibling = self.prepared / "other"
+        sibling.mkdir()
+        (self.prepared / "link").symlink_to(sibling)
+        self._write_meta(dict(self.metadata, work_dir="link"))
+        with self.assertRaisesRegex(RuntimeError, "symlink"):
+            verify.run_target_checks(
+                prepared_dir=self.prepared, checks_path=self.checks
+            )
+
+
+class GitEnvIsolationTest(unittest.TestCase):
+    """P3: _git_env не тащит всё окружение (TARGET_TOKEN/HEAD_SHA) в git."""
+
+    def test_secret_env_vars_are_not_passed_to_git(self) -> None:
+        secrets = {
+            "TARGET_TOKEN": "tok-secret",
+            "GITHUB_TOKEN": "ghp_secret",
+            "HEAD_SHA": HEAD_SHA,
+            "GITHUB_OUTPUT": "/tmp/out",
+            "GH_TOKEN": "gh-secret",
+            "PATH": "/usr/bin:/bin",
+            "GIT_CONFIG_GLOBAL": "/tmp/gitconfig",
+        }
+        with mock.patch.dict(os.environ, secrets, clear=False):
+            env = verify._git_env()
+        for forbidden in (
+            "TARGET_TOKEN",
+            "GITHUB_TOKEN",
+            "HEAD_SHA",
+            "GITHUB_OUTPUT",
+            "GH_TOKEN",
+        ):
+            self.assertNotIn(forbidden, env)
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(env["PATH"], "/usr/bin:/bin")
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/tmp/gitconfig")
+
+
 if __name__ == "__main__":
     unittest.main()
