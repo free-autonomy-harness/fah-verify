@@ -532,6 +532,71 @@ class RedactionTest(unittest.TestCase):
     def test_mask_leaves_already_masked_text_alone(self) -> None:
         self.assertEqual(mask_text("value is *** already"), "value is *** already")
 
+    def test_quoted_and_json_secret_assignments_are_masked(self) -> None:
+        # Значение секрета в кавычках с пробелами и JSON-ключ
+        # ("password": "...") не должны проходить ни в mask_text, ни в
+        # task-spec, ни в find_forbidden_forms.
+        secret = "correct horse battery staple"
+        samples = [
+            f'PASSWORD="{secret}"',
+            f"PASSWORD='{secret}'",
+            f'{{"password": "{secret}"}}',
+            f'"api_key": "{secret}"',
+            f'TOKEN = "{secret}"',
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample):
+                masked = mask_text(sample)
+                self.assertNotIn(secret, masked)
+                self.assertIn("***", masked)
+                self.assertEqual(find_forbidden_forms(sample), [
+                    "secret-assignment:" + (
+                        "PASSWORD" if "PASSWORD" in sample.upper()
+                        else ("TOKEN" if "TOKEN" in sample.upper() else "API_KEY")
+                    )
+                ])
+                self.assertEqual(find_forbidden_forms(masked), [])
+        payload = result_payload(
+            reasons=[
+                f'leak PASSWORD="{secret}"',
+                f'json {{"api_key": "{secret}"}}',
+            ]
+        )
+        spec, _ = build_task_spec(payload)
+        assert spec is not None
+        rendered = json.dumps(spec, ensure_ascii=False)
+        self.assertNotIn(secret, rendered)
+        self.assertIn("***", rendered)
+
+    def test_short_and_already_masked_assignments_stay_intact(self) -> None:
+        for sample in (
+            "TOKEN=abc1234",
+            "PASSWORD=***",
+            'TOKEN="$MY_SECRET"',
+            '{"password": "***"}',
+        ):
+            with self.subTest(sample=sample):
+                self.assertEqual(mask_text(sample), sample)
+                self.assertEqual(find_forbidden_forms(sample), [])
+
+    def test_pem_private_key_body_is_masked(self) -> None:
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCsecret"
+        pem = (
+            "-----BEGIN PRIVATE KEY-----\n"
+            f"{body}\n"
+            "-----END PRIVATE KEY-----"
+        )
+        masked = mask_text(pem)
+        self.assertNotIn(body, masked)
+        self.assertNotIn("PRIVATE KEY", masked)
+        self.assertIn("***", masked)
+        self.assertEqual(find_forbidden_forms(masked), [])
+        spec, _ = build_task_spec(result_payload(reasons=[f"diff has {pem}"]))
+        if spec is not None:
+            rendered = json.dumps(spec, ensure_ascii=False)
+            self.assertNotIn(body, rendered)
+            self.assertNotIn("PRIVATE KEY", rendered)
+
     def test_error_messages_never_repeat_values(self) -> None:
         with self.assertRaises(TaskSpecError) as ctx:
             build_task_spec(result_payload(), cap=0)

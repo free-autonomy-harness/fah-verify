@@ -146,6 +146,11 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 # Маскирование: те же формы плюс значение секрет-подобного присваивания.
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----.*?"
+    r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
+    re.DOTALL,
+)
 _MASK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), MASK),
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), MASK),
@@ -161,11 +166,13 @@ _MASK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         MASK,
     ),
+    (_PEM_BLOCK_RE, MASK),
     (re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----"), MASK),
 )
 SECRET_ASSIGN_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]*(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*)"
-    r"\s*[:=]\s*(\S{8,})"
+    r"""(?ix)\b(?P<name>[A-Z0-9_]*(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*)
+    (?P<keyquote>["']?)\s*(?P<sep>[:=])\s*
+    (?P<value>"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;]+)"""
 )
 # Имена env-переменных, значения которых маскируются целиком.
 _SECRET_ENV_RE = re.compile(
@@ -290,6 +297,17 @@ def _is_mask_value(value: str) -> bool:
     return text.startswith("$") or text.startswith("{{")
 
 
+def _assignment_value_is_secret(value: str) -> bool:
+    """Значение присваивания -- не маска и достаточно длинное, чтобы быть секретом."""
+    if _is_mask_value(value):
+        return False
+    quoted = value[:1] in ("'", '"') and value[-1:] == value[:1]
+    inner = value[1:-1] if quoted else value
+    if not quoted and value[:1] in ("{", "["):
+        return False
+    return len(inner) >= 8
+
+
 def find_forbidden_forms(text: str) -> list[str]:
     """Метки запрещённых форм в тексте; сами значения не возвращаются."""
     found: list[str] = []
@@ -297,15 +315,20 @@ def find_forbidden_forms(text: str) -> list[str]:
         if pattern.search(text):
             found.append(label)
     for match in SECRET_ASSIGN_RE.finditer(text):
-        if not _is_mask_value(match.group(2)):
-            found.append(f"secret-assignment:{match.group(1).upper()}")
+        if _assignment_value_is_secret(match.group("value")):
+            found.append(f"secret-assignment:{match.group('name').upper()}")
     return found
 
 
 def _mask_assignment(match: re.Match[str]) -> str:
-    if _is_mask_value(match.group(2)):
+    if not _assignment_value_is_secret(match.group("value")):
         return match.group(0)
-    return f"{match.group(1)}={MASK}"
+    quote = match.group("value")[:1] if match.group("value")[:1] in ("'", '"') else ""
+    closing = quote if quote else ""
+    return (
+        f"{match.group('name')}{match.group('keyquote')}"
+        f"{match.group('sep')}{quote}{MASK}{closing}"
+    )
 
 
 def mask_text(text: object, secrets: Iterable[str] = ()) -> str:
