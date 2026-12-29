@@ -309,6 +309,81 @@ class ImmunePanelReviewTest(unittest.TestCase):
         self.assertNotIn("Immune verdict:", gh.check_runs[0]["summary"])
         self.assertIsNone(result["harness2"])
 
+    def test_unsafe_path_still_rejected_with_panel_enabled(self) -> None:
+        # Находка B 02:25Z: при enabled=true immune_path_offenders пропускал
+        # unsafe путь (ReviewError от normalize_repo_path глотался), и до
+        # панели/вердикта путь не валидировался. Fail-closed: unsafe путь
+        # обязан отклоняться ДО LLM, как было при прежнем hard ban.
+        for bad in (
+            "verify/../verify/scripts/meta_review.py",
+            "scripts/../publish/run.py",
+            "./publish/run.py",
+            "publish//run.py",
+            "publish\\run.py",
+            "/publish/run.py",
+            " publish/run.py",
+        ):
+            with self.subTest(path=bad):
+                calls: list[tuple[str, str]] = []
+                result, gh = self._review(
+                    files=["publish/run.py", bad],
+                    llm=model_llm(calls),
+                    env={},
+                )
+                self.assertEqual(result["conclusion"], "failure")
+                self.assertEqual(calls, [])
+                self.assertTrue(
+                    any("unsafe" in r.lower() for r in result["reasons"]),
+                    result["reasons"],
+                )
+                self.assertNotIn("Immune verdict:", gh.check_runs[0]["summary"])
+
+    def test_unsafe_previous_filename_rejected(self) -> None:
+        # Rename с unsafe previous_filename тоже fail-closed до LLM.
+        calls: list[tuple[str, str]] = []
+        gh = FakeGH(pr=make_kernel_pr(), files=["publish/run.py", "publish/other.py"], diff="")
+        gh_files = [
+            {"filename": "publish/run.py", "patch": "@@ -1 +1 @@\n+patch"},
+            {
+                "filename": "publish/other.py",
+                "previous_filename": "verify/../verify/x.py",
+                "patch": "@@ -1 +1 @@\n+patch",
+            },
+        ]
+        gh.get_pull_files = lambda repo, number: gh_files  # type: ignore[method-assign]
+        with mock.patch.dict(
+            os.environ,
+            {"REVIEW_STREAMS": STREAMS_ENV, "REVIEW_API_KEY": "secret"},
+            clear=True,
+        ):
+            result = meta_review.review_pull(
+                gh,
+                repo=KERNEL_REPO,
+                pr_number=41,
+                head_sha_hint=HEAD_SHA,
+                review_api_key="secret",
+                llm=model_llm(calls),
+                sleep=lambda _s: None,
+                retry_backoff_seconds=lambda: 7.0,
+            )
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(calls, [])
+        self.assertTrue(any("unsafe" in r.lower() for r in result["reasons"]))
+
+    def test_check_kernel_files_validates_paths_when_enabled(self) -> None:
+        # Прямой юнит: check_kernel_files (аналог merge-пути) при
+        # immune_review=True не пропускает unsafe путь.
+        with self.assertRaises(meta_review.ReviewError) as ctx:
+            meta_review.check_kernel_files(
+                ["publish/run.py", "verify/../verify/x.py"], immune_review=True
+            )
+        self.assertIn("unsafe", str(ctx.exception).lower())
+        # Валидный immune путь при immune_review=True возвращается списком.
+        offenders = meta_review.check_kernel_files(
+            ["publish/run.py", "verify/scripts/meta_review.py"], immune_review=True
+        )
+        self.assertEqual(offenders, ["verify/scripts/meta_review.py"])
+
     def test_immune_panel_ignores_single_call_opt_out(self) -> None:
         # Даже при REVIEW_HARNESS2_ENABLED=0 и отключённом чанкинге панель
         # запускается с тем же prompt'ом обычного meta-review (2 кандидата +

@@ -1275,6 +1275,12 @@ def immune_path_offenders(
 
     Проверяются И текущие имена, И ``previous_filename`` переименований:
     иначе rename из immune-пути в безопасный проходил бы guard.
+
+    Небезопасный путь (``normalize_repo_path`` -> ``ReviewError``) НЕ
+    пропускается молча: он не immune и не должен читаться как «чисто».
+    Пути валидирует ``validate_repo_paths`` (fail-closed) до любых
+    вердиктов — unsafe путь отклоняется и при ``enabled=true`` (находка B
+    02:25Z: до панели hard-ban валидация шла на каждом файле).
     """
     offenders: list[str] = []
     for raw in [*files, *(previous_filenames or [])]:
@@ -1283,8 +1289,8 @@ def immune_path_offenders(
         try:
             name = normalize_repo_path(raw)
         except ReviewError:
-            # Небезопасный путь отклонит штатный guard режима (allow-list /
-            # check_kernel_files при enabled=false); здесь он не immune.
+            # Путь невалиден — он не immune, но его отклонит
+            # validate_repo_paths (fail-closed) до вердикта.
             continue
         lowered = name.lower()
         if lowered in _IMMUNE_PATH_EXACT or any(
@@ -1292,6 +1298,24 @@ def immune_path_offenders(
         ):
             offenders.append(name)
     return sorted(set(offenders))
+
+
+def validate_repo_paths(
+    files: Iterable[str], previous_filenames: Iterable[str] | None = None
+) -> None:
+    """Fail-closed валидация КАЖДОГО пути PR (до immune-панели и вердикта).
+
+    ``normalize_repo_path`` отклоняет backslash, whitespace, ``./``,
+    ``//``, абсолютные и ``..``-пути. До immune-панели это делал
+    ``check_kernel_files`` на каждом файле; после снятия hard ban unsafe
+    путь не должен проходить мимо guard'а (``immune_path_offenders`` его
+    пропускает как не-immune). Вызывается для всех режимов kernel /
+    manual-channel / target-register.
+    """
+    for raw in [*files, *(previous_filenames or [])]:
+        if not str(raw or ""):
+            continue
+        normalize_repo_path(raw)
 
 
 def check_kernel_files(
@@ -1311,6 +1335,11 @@ def check_kernel_files(
     """
     if not files:
         raise ReviewError("PR has no changed files")
+    # Fail-closed: unsafe путь (backslash/whitespace/./..//absolute) не
+    # должен проходить мимо guard'а при enabled=true (immune_path_offenders
+    # его пропускает как не-immune). Валидация ДО immune-проверки, как было
+    # до панели: normalize_repo_path на КАЖДОМ файле (и previous).
+    validate_repo_paths(files, previous_filenames)
     offenders = immune_path_offenders(files, previous_filenames)
     if offenders and not immune_review:
         raise ReviewError(
