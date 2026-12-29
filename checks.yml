@@ -36,7 +36,7 @@ targets:
         # grep: 0 = найдено (нарушение), 1 = чисто, 2+ = ошибка сканирования.
         # Ошибку нельзя выдавать за «нарушений нет» (fail-closed).
         status=0
-        grep -RInE '(import\.meta\.env|process\.env)\.[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)|(NVIDIA|OPENAI|ANTHROPIC)_API_KEY' \
+        grep -RInE '(import\.meta\.env|process\.env)(\?\.\s*\[|\?\.|\.|\[)\s*[^A-Za-z0-9_]{0,2}\s*[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)|(NVIDIA|OPENAI|ANTHROPIC)_API_KEY' \
           --include='*.js' --include='*.jsx' --include='*.ts' --include='*.tsx' --include='*.html' \
           --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist \
           --exclude-dir=build --exclude-dir=coverage --exclude-dir=.next --exclude-dir=.turbo . || status=$?
@@ -59,7 +59,7 @@ targets:
         # grep: 0 = найдено (нарушение), 1 = чисто, 2+ = ошибка сканирования.
         # Ошибку нельзя выдавать за «нарушений нет» (fail-closed).
         status=0
-        grep -RInE '(import\.meta\.env|process\.env)\.[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)|(NVIDIA|OPENAI|ANTHROPIC)_API_KEY' \
+        grep -RInE '(import\.meta\.env|process\.env)(\?\.\s*\[|\?\.|\.|\[)\s*[^A-Za-z0-9_]{0,2}\s*[A-Z_]*(KEY|TOKEN|SECRET)|VITE_[A-Z_]*(KEY|TOKEN|SECRET)|(NVIDIA|OPENAI|ANTHROPIC)_API_KEY' \
           --include='*.js' --include='*.jsx' --include='*.ts' --include='*.tsx' --include='*.html' \
           --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist \
           --exclude-dir=build --exclude-dir=coverage --exclude-dir=.next --exclude-dir=.turbo . || status=$?

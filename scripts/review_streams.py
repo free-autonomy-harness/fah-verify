@@ -507,6 +507,12 @@ def validate_stream_key_provider(
     if stream.key_env is None:
         return provider
     key_provider = _key_provider(stream.key_env, config)
+    if key_provider is None and config is None:
+        # Без явного config резолвится дефолтный fah.config.yml: иначе
+        # декларативные семейства (NVIDIA_API_KEY_*) не распознавались бы
+        # и чужой key_env проходил бы через load_streams/parse_streams
+        # (fail-open). Маршрутные default'ы распознаются кодом и без файла.
+        key_provider = _key_provider(stream.key_env, load_config())
     if key_provider is not None and key_provider != provider:
         raise StreamConfigError(
             f"stream {stream.stream_id}: key env {stream.key_env} belongs "
@@ -1588,14 +1594,16 @@ def parse_streams(
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as exc:
+        # Сырое значение env не выводится: в нём может оказаться секрет
+        # (докстринг: значения не логируются). Только позиция ошибки.
         raise StreamConfigError(
-            f"invalid {_STREAMS_ENV} {text[:200]!r}: not valid JSON: {exc}"
+            f"invalid {_STREAMS_ENV}: not valid JSON: {exc}"
         ) from exc
     except (ValueError, RecursionError) as exc:
         # int()-предел на огромном числе и глубокая вложенность: мусор,
         # не трейсбек (JSONDecodeError уже пойман выше).
         raise StreamConfigError(
-            f"invalid {_STREAMS_ENV} {text[:200]!r}: invalid number or "
+            f"invalid {_STREAMS_ENV}: invalid number or "
             f"nesting: {exc}"
         ) from exc
     return _streams_from_payload(

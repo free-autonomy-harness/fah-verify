@@ -165,19 +165,33 @@ def _render_placeholders(template: str, values: dict[str, str]) -> str:
     return re.sub(r"\{\{([A-Z_]+)\}\}", replace, template)
 
 
+def _neutralize_data(text: object) -> str:
+    """Однострочная нейтрализация недоверенных данных кандидата.
+
+    Переводы строк и серии ``=====`` в причине/вердикте не должны создавать
+    фальшивый блок ``===== Кандидат N ... =====`` в assembler-prompt'е:
+    все пробельные серии схлопываются в один пробел, длинные серии ``=``
+    укорачиваются до двух.
+    """
+    collapsed = re.sub(r"\s+", " ", str(text)).strip()
+    return re.sub(r"={3,}", "==", collapsed)
+
+
 def format_candidates_block(candidates: list[dict[str, Any]]) -> str:
     """Блок {{CANDIDATES}} assembler-prompt'а (кандидаты — UNTRUSTED DATA).
 
     Формат фиксированный, без секретов: поток/модель/стратегия, вердикт и
     причины. Разделители ``=====` ` вокруг каждого кандидата: текст вердикта
-    кандидата не должен смешиваться с инструкциями assembler'а.
+    кандидата не должен смешиваться с инструкциями assembler'а. Причины и
+    вердикт — недоверенные данные: переводы строк и ``=====`` в них
+    нейтрализуются, чтобы подделать заголовок/блок кандидата было нельзя.
     """
     lines: list[str] = []
     for index, item in enumerate(candidates, start=1):
         raw_reasons = item.get("reasons")
         reasons = raw_reasons if isinstance(raw_reasons, list) else []
         clipped = [
-            str(reason)[: meta_review.MAX_REASON_CHARS]
+            _neutralize_data(reason)[: meta_review.MAX_REASON_CHARS]
             for reason in reasons
             if str(reason).strip()
         ][: meta_review.MAX_REASONS]
@@ -189,7 +203,7 @@ def format_candidates_block(candidates: list[dict[str, Any]]) -> str:
                 f"===== Кандидат {index} "
                 f"(stream {item.get('stream')}, стратегия "
                 f"{item.get('strategy')}, модель {item.get('model')}) =====",
-                f"Вердикт: {item.get('verdict')}",
+                f"Вердикт: {_neutralize_data(item.get('verdict'))}",
                 "Причины:",
                 reasons_text,
             ]
