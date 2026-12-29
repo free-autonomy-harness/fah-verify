@@ -49,13 +49,20 @@ def _numbered(secrets: Mapping[str, object], queue: str) -> list[int]:
         match = _KEY_RE.fullmatch(name)
         if not (match and str(value or "").strip()):
             continue
+        raw = match.group(1)
+        # Канонический allowlist NVIDIA_API_KEY_1..16: _0, ведущие нули
+        # (_02 давал бы несуществующее имя NVIDIA_API_KEY_2) и номера
+        # > _KEY_INDEX_MAX (_18) — мусор, а не кандидаты.
+        if len(raw) > len(str(_KEY_INDEX_MAX)) or raw.startswith("0"):
+            continue
         try:
-            index = int(match.group(1))
+            index = int(raw)
         except (ValueError, OverflowError):
             # Мусорное имя с гигантским номером не должно ронять выбор ключа.
             continue
-        if index % 2 == parity:
-            result.append(index)
+        if not 1 <= index <= _KEY_INDEX_MAX or index % 2 != parity:
+            continue
+        result.append(index)
     return sorted(result)
 
 
