@@ -58,6 +58,52 @@ class CanonicalNumberedNamesTest(unittest.TestCase):
             select_secret_name({}, secrets, "service", 1), "NVIDIA_API_KEY_16"
         )
 
+    def test_upper_bound_17_is_not_selected(self) -> None:
+        # Граница allowlist: _17 (нечётный) — вне 1..16, issue его не берёт.
+        with self.assertRaises(ValueError):
+            select_secret_name({}, {"NVIDIA_API_KEY_17": "x"}, "issue")
+        with self.assertRaises(ValueError):
+            select_secret_name({}, {"NVIDIA_API_KEY_17": "x"}, "service")
+
+    def test_upper_bound_16_selected_in_service_and_15_in_issue(self) -> None:
+        self.assertEqual(
+            select_secret_name(
+                {}, {"NVIDIA_API_KEY_16": "sixteen"}, "service"
+            ),
+            "NVIDIA_API_KEY_16",
+        )
+        self.assertEqual(
+            select_secret_name(
+                {}, {"NVIDIA_API_KEY_15": "fifteen"}, "issue"
+            ),
+            "NVIDIA_API_KEY_15",
+        )
+
+    def test_17_does_not_shadow_canonical_key(self) -> None:
+        self.assertEqual(
+            select_secret_name(
+                {},
+                {
+                    "NVIDIA_API_KEY_17": "outside",
+                    "NVIDIA_API_KEY_16": "sixteen",
+                    "NVIDIA_API_KEY_15": "fifteen",
+                },
+                "service",
+            ),
+            "NVIDIA_API_KEY_16",
+        )
+        self.assertEqual(
+            select_secret_name(
+                {},
+                {
+                    "NVIDIA_API_KEY_17": "outside",
+                    "NVIDIA_API_KEY_15": "fifteen",
+                },
+                "issue",
+            ),
+            "NVIDIA_API_KEY_15",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
