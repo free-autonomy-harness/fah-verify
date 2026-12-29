@@ -12,6 +12,14 @@ repos:
   connection: fah-connection
   console: fah-console
 
+# T33: allowlist операторов ручных workflow_dispatch (scripts/actor_gate.py).
+# Только логины GitHub (публичные идентификаторы, НЕ секреты/токены/ключи).
+# Гейт пускает harness-бота, vars.HARNESS_OPERATOR или логин из этого списка
+# (сравнение через normalize: strip + casefold). Нет файла/битый YAML/не
+# список/пустой элемент - список не даёт доступа (vars-only, fail-closed).
+operators:
+  - beassaf01
+
 # Декларативный конфиг репозитория (секретных значений здесь нет).
 # Только имена секретов, очереди и лимиты — значения живут в GitHub
 # secrets/vars и в этот файл не попадают.
