@@ -32,6 +32,7 @@ class RepoAnchorPinTest(unittest.TestCase):
                     "docs": "fah-docs",
                     "connection": "fah-connection",
                     "console": "fah-console",
+                    "proxy": "fah-proxy",
                 },
             },
         )
@@ -58,6 +59,21 @@ class RepoAnchorPinTest(unittest.TestCase):
         )
         self.assertEqual(
             review_streams.repo_anchor_payload()["repos"]["verify"], "fah-verify"
+        )
+        self.assertEqual(
+            review_streams.canonical_repo("proxy"),
+            "free-autonomy-harness/fah-proxy",
+        )
+        self.assertEqual(
+            review_streams.canonical_repo("fah-proxy"),
+            "free-autonomy-harness/fah-proxy",
+        )
+        self.assertEqual(
+            review_streams.normalize_repo("free-autonomy-harness/fah-proxy"),
+            "free-autonomy-harness/fah-proxy",
+        )
+        self.assertTrue(
+            review_streams.same_repo("fah-proxy", "free-autonomy-harness/fah-proxy")
         )
 
     def test_drift_and_unknown_role_raise(self) -> None:

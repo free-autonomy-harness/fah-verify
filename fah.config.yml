@@ -11,6 +11,7 @@ repos:
   docs: fah-docs
   connection: fah-connection
   console: fah-console
+  proxy: fah-proxy
 
 # Декларативный конфиг репозитория (секретных значений здесь нет).
 # Только имена секретов, очереди и лимиты — значения живут в GitHub
