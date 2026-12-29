@@ -551,8 +551,17 @@ def _git_index_tree(work: Path) -> str:
     if not (work / ".git").exists():
         return ""
     try:
+        # .git/config недоверенного workdir'а может задать core.fsmonitor
+        # hook: git исполняет его и для write-tree, а hook способен подменить
+        # index так, что снимок индекса до/после проверок совпадёт.
         proc = subprocess.run(
-            ["git", "-C", str(work), "write-tree"],
+            [
+                "git",
+                "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null",
+                "-C", str(work),
+                "write-tree",
+            ],
             text=True,
             capture_output=True,
             timeout=30,

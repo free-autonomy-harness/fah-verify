@@ -385,6 +385,14 @@ _SECRETS_GIT_EXCLUDES = (
 )
 
 
+# .git/config готового checkout'а принадлежит недоверенному target'у: тесты
+# в том же workdir могут прописать core.fsmonitor=<hook>. Git исполняет hook
+# даже для `grep --cached`/`ls-files`/`write-tree`, и он может подменить
+# .git/index на «чистый» прямо во время проверки (fail-open секрет-скана и
+# verify-index-integrity). CLI -c перекрывает repo-local config.
+_GIT_NO_REPO_HOOKS = "-c core.fsmonitor=false -c core.hooksPath=/dev/null"
+
+
 def _secrets_run(ere: str) -> str:
     """Скан hardcoded-секретов с безопасным кавычением паттерна (shlex.quote).
 
@@ -400,7 +408,7 @@ def _secrets_run(ere: str) -> str:
     return (
         "if [ -e .git ]; then "
         "status=0; "
-        f"git grep --cached --text -n -E -e {shlex.quote(ere)} -- . {git_excludes} "
+        f"git {_GIT_NO_REPO_HOOKS} grep --cached --text -n -E -e {shlex.quote(ere)} -- . {git_excludes} "
         "|| status=$?; "
         'if [ "$status" -eq 0 ]; then echo "hardcoded secret found"; exit 1; fi; '
         'if [ "$status" -ne 1 ]; then '
@@ -434,7 +442,7 @@ _ARTEFACTS_GREP = (
 )
 _ARTEFACTS_RUN = (
     "if [ -d .git ]; then "
-    "tracked=$(git ls-files) || { echo \"git ls-files failed\" >&2; exit 1; }; "
+    f"tracked=$(git {_GIT_NO_REPO_HOOKS} ls-files) || {{ echo \"git ls-files failed\" >&2; exit 1; }}; "
     f"if printf '%s\\n' \"$tracked\" | grep -qE {shlex.quote(_ARTEFACTS_GREP)}; then "
     'echo "generated artefacts are committed (dist/build/node_modules/'
     '__pycache__/.pytest_cache/*.pyc)"; exit 1; fi; '
