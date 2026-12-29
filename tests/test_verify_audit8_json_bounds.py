@@ -63,6 +63,61 @@ class FreellmapiSourceShapeTest(unittest.TestCase):
                     str(Path(tmp) / "router"), str(Path(tmp) / "absent.env")
                 )
 
+    def test_falsy_wrong_typed_admin_is_fail_closed(self) -> None:
+        # [] и "" — falsy, но не объект admin: раньше `or {}` пропускал их молча.
+        for bad in ([], "", 0, False):
+            with self.subTest(admin=bad), tempfile.TemporaryDirectory() as tmp:
+                self._write_config(Path(tmp), json.dumps({"admin": bad}))
+                with self.assertRaises(freellmapi_redact.SourceUnavailable):
+                    freellmapi_redact.named_secrets(
+                        str(Path(tmp) / "router"), str(Path(tmp) / "absent.env")
+                    )
+
+    def test_falsy_wrong_typed_keys_is_fail_closed(self) -> None:
+        # {} и "" — falsy, но не список keys: раньше `or []` пропускал их молча.
+        for bad in ({}, "", 0, False):
+            with self.subTest(keys=bad), tempfile.TemporaryDirectory() as tmp:
+                self._write_config(Path(tmp), json.dumps({"keys": bad}))
+                with self.assertRaises(freellmapi_redact.SourceUnavailable):
+                    freellmapi_redact.named_secrets(
+                        str(Path(tmp) / "router"), str(Path(tmp) / "absent.env")
+                    )
+
+    def test_null_admin_and_keys_are_empty_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_config(
+                Path(tmp), json.dumps({"admin": None, "keys": None})
+            )
+            self.assertEqual(
+                {
+                    k: v
+                    for k, v in freellmapi_redact.named_secrets(
+                        str(Path(tmp) / "router"), str(Path(tmp) / "absent.env")
+                    ).items()
+                    if k in ("admin_password",) or k.startswith("config_key_")
+                },
+                {},
+            )
+
+    def test_cli_falsy_wrong_typed_keys_fails_closed_exit_2(self) -> None:
+        for bad in ({}, ""):
+            with self.subTest(keys=bad), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self._write_config(root, json.dumps({"keys": bad}))
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT),
+                        str(root / "router"),
+                        str(root / "absent.env"),
+                    ],
+                    input=b"payload",
+                    capture_output=True,
+                )
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertEqual(proc.stdout, b"")
+                self.assertIn(b"fail-closed", proc.stderr)
+
     def test_huge_int_and_deep_nesting_are_source_unavailable(self) -> None:
         for raw in (
             '{"n": ' + "9" * 5000 + "}",
