@@ -30,9 +30,15 @@ _spec.loader.exec_module(identity)
 class _FakeResponse:
     def __init__(self, body: bytes) -> None:
         self._body = body
+        self.bytes_read = 0
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunk = self._body
+        else:
+            chunk = self._body[:size]
+        self.bytes_read += len(chunk)
+        return chunk
 
     def __enter__(self) -> "_FakeResponse":
         return self
@@ -154,6 +160,59 @@ class VerifyAppIdTest(unittest.TestCase):
             return _FakeResponse(b"<html>404</html>")
 
         self.assertFalse(identity.verify_app_id("1", "t", urlopen_fn=bad_json))
+
+    def test_oversized_body_fails_without_reading_past_limit_plus_one(self) -> None:
+        limit = identity.MAX_APP_RESPONSE_BYTES
+        valid = json.dumps({"id": 424242}).encode("utf-8")
+        # Хвостовые пробелы — валидный JSON: без границы ответ дал бы True.
+        body = valid + b" " * (limit + 100)
+        response = _FakeResponse(body)
+
+        def oversized(request, timeout=None):
+            return response
+
+        self.assertFalse(
+            identity.verify_app_id("424242", "t", urlopen_fn=oversized)
+        )
+        self.assertEqual(response.bytes_read, limit + 1)
+        self.assertLess(response.bytes_read, len(body))
+
+    def test_body_exactly_at_limit_with_valid_id_matches(self) -> None:
+        limit = identity.MAX_APP_RESPONSE_BYTES
+        valid = json.dumps({"id": 424242}).encode("utf-8")
+        body = b" " * (limit - len(valid)) + valid
+        self.assertEqual(len(body), limit)
+        response = _FakeResponse(body)
+
+        def at_limit(request, timeout=None):
+            return response
+
+        self.assertTrue(
+            identity.verify_app_id("424242", "t", urlopen_fn=at_limit)
+        )
+        self.assertEqual(response.bytes_read, limit)
+
+    def test_invalid_utf8_body_fails(self) -> None:
+        self.assertFalse(
+            identity.verify_app_id(
+                "1",
+                "t",
+                urlopen_fn=lambda request, timeout=None: _FakeResponse(
+                    b'{"id": 1, "slug": "\xff\xfe"}'
+                ),
+            )
+        )
+
+    def test_deeply_nested_json_fails_without_traceback(self) -> None:
+        depth = 100_000
+        body = b"[" * depth + b"]" * depth
+        self.assertFalse(
+            identity.verify_app_id(
+                "1",
+                "t",
+                urlopen_fn=lambda request, timeout=None: _FakeResponse(body),
+            )
+        )
 
 
 class MainTest(unittest.TestCase):
