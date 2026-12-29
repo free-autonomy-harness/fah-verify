@@ -910,7 +910,7 @@ class FallbackStatusScriptTest(unittest.TestCase):
             def __exit__(self, *args):
                 return None
 
-            def read(self) -> bytes:
+            def read(self, size: int = -1) -> bytes:
                 return b"{}"
 
         def fake_urlopen(req, timeout=0):
@@ -946,7 +946,7 @@ class FallbackStatusScriptTest(unittest.TestCase):
             def __exit__(self, *args):
                 return None
 
-            def read(self) -> bytes:
+            def read(self, size: int = -1) -> bytes:
                 return b"{}"
 
         def fake_urlopen(req, timeout=0):
@@ -1047,7 +1047,7 @@ class HeadShaCliTest(unittest.TestCase):
             def __exit__(self, *args):
                 return None
 
-            def read(self) -> bytes:
+            def read(self, size: int = -1) -> bytes:
                 return b"{}"
 
         def fake_urlopen(req, timeout=0):

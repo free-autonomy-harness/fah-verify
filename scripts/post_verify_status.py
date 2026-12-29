@@ -21,6 +21,12 @@ import urllib.request
 
 _EXACT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_FULL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# Граница чтения ответа GitHub API и файла head SHA (защита от unbounded
+# read() на недоверенном/сломанном входе). Модуль самодостаточен (stdlib-only
+# даже при сломанном verify.py), лимит выровнен с MAX_RESPONSE_BYTES из
+# scripts/stream_lease.py (4 MiB на JSON-ответ GitHub API). Читаем максимум
+# limit + 1 байт: превышение — явная ошибка (fail-closed, main вернёт 1).
+MAX_STATUS_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 def post_failure(token: str, repo: str, sha: str, description: str, url: str) -> None:
@@ -40,12 +46,33 @@ def post_failure(token: str, repo: str, sha: str, description: str, url: str) ->
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
-        resp.read()
+        body = resp.read(MAX_STATUS_RESPONSE_BYTES + 1)
+    if len(body) > MAX_STATUS_RESPONSE_BYTES:
+        raise RuntimeError(
+            f"status API response exceeds {MAX_STATUS_RESPONSE_BYTES} bytes"
+        )
 
 
 def read_head_sha(path: str) -> str:
-    with open(path, encoding="utf-8") as fh:
-        text = fh.read().strip()
+    # O_NOFOLLOW: путь приходит из RUNNER_TEMP, но подмена файла симлинком
+    # после проверки не должна утащить чтение за пределы доверенного входа.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read(MAX_STATUS_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_STATUS_RESPONSE_BYTES:
+        raise RuntimeError(
+            f"{path} exceeds {MAX_STATUS_RESPONSE_BYTES} bytes; "
+            "does not contain an exact 40-hex head SHA"
+        )
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        # Не-UTF-8 файл — тот же fail-closed отказ, что и неверный SHA
+        # (main печатает причину и возвращает 1, без трейсбека).
+        raise RuntimeError(
+            f"{path} does not contain an exact 40-hex head SHA"
+        ) from exc
     if not _EXACT_SHA_RE.fullmatch(text):
         raise RuntimeError(f"{path} does not contain an exact 40-hex head SHA")
     return text

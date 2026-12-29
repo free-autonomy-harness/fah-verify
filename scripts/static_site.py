@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 import urllib.error
@@ -39,6 +40,16 @@ _HTML_MARK_RE = re.compile(r"<\s*html\b", re.IGNORECASE)
 # Сентинел «ссылка выходит за корень репозитория»: сравниваем по identity,
 # а не по строке (никаких реальных файлов с NUL в имени не бывает).
 _OUTSIDE_REPOSITORY = Path("/\0outside-repository")
+# Потолок чтения одной HTML-страницы из недоверенного checkout'а target'а.
+# Модуль самодостаточен (не импортирует verify-модули), лимит выровнен с
+# MAX_RESPONSE_BYTES из scripts/stream_lease.py и MAX_APP_RESPONSE_BYTES
+# (4 MiB на JSON-ответ/документ): читаем максимум limit + 1 байт, превышение —
+# проблема проверки (fail-closed), а не unbounded read()/падение по памяти.
+MAX_HTML_BYTES = 4 * 1024 * 1024
+
+
+class PageReadError(RuntimeError):
+    """HTML-страница не прочитана (размер/симлинк/OSError): fail-closed."""
 
 
 def html_pages(root: Path) -> list[Path]:
@@ -87,7 +98,35 @@ def entry_pages(root: Path) -> list[Path]:
 
 
 def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="replace")
+    """Прочитать HTML-страницу (<= MAX_HTML_BYTES), не следуя симлинкам.
+
+    Путь приходит из недоверенного дерева target'а: O_NOFOLLOW закрывает
+    гонку подмены файла симлинком после обхода, чтение ограничено
+    MAX_HTML_BYTES + 1 байтом. Нечитаемый файл или превышение — PageReadError
+    (вызывающий превращает её в проблему проверки, а не трейсбек).
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        # ELOOP (симлинк под O_NOFOLLOW) и прочие OSError — единая
+        # fail-closed проблема проверки, без деталей платформы.
+        detail = exc.strerror or type(exc).__name__
+        raise PageReadError(f"cannot read: {detail}") from exc
+    try:
+        fh = os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        with fh:
+            raw = fh.read(MAX_HTML_BYTES + 1)
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise PageReadError(f"cannot read: {detail}") from exc
+    if len(raw) > MAX_HTML_BYTES:
+        raise PageReadError(f"exceeds size limit ({MAX_HTML_BYTES} bytes)")
+    return raw.decode("utf-8", errors="replace")
 
 
 def structure_problems(root: Path, *, strict: bool = False) -> list[str]:
@@ -113,7 +152,11 @@ def structure_problems(root: Path, *, strict: bool = False) -> list[str]:
     problems: list[str] = []
     for page in pages:
         name = str(page.relative_to(root))
-        text = _read(page)
+        try:
+            text = _read(page)
+        except PageReadError as exc:
+            problems.append(f"{name}: {exc}")
+            continue
         if not text.strip():
             problems.append(f"{name}: empty file")
             continue
@@ -168,7 +211,12 @@ def link_problems(root: Path) -> list[str]:
             name = str(page.relative_to(root))
         except ValueError:
             name = str(page)
-        for ref in _REF_RE.findall(_read(page)):
+        try:
+            text = _read(page)
+        except PageReadError as exc:
+            problems.append(f"{name}: {exc}")
+            continue
+        for ref in _REF_RE.findall(text):
             target = _local_target(page, ref, root)
             if target is None:
                 continue
