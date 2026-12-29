@@ -197,8 +197,13 @@ class LeaseGitHub:
             return None
         try:
             return json.loads(payload)
-        except json.JSONDecodeError as exc:
-            raise StreamConfigError(f"invalid JSON from {path}: {exc}") from exc
+        except (ValueError, RecursionError) as exc:
+            # ValueError покрывает JSONDecodeError и превышение int-лимита
+            # (огромное число в теле), RecursionError — сверхглубокая
+            # вложенность: любой из них не должен ронять CLI трейсбеком.
+            raise StreamConfigError(
+                f"invalid JSON from {path}: {type(exc).__name__}"
+            ) from exc
 
     def list_leases(self, repo: str) -> list[Any]:
         """Активные lease-check-runs на anchor-коммите (queued + in_progress).
