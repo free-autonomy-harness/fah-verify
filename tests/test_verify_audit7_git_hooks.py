@@ -132,12 +132,12 @@ class GitHookIsolationTest(unittest.TestCase):
             self.assertFalse(marker.exists(), "core.fsmonitor hook was executed")
 
     def test_end_to_end_fsmonitor_cannot_hide_secret(self) -> None:
-        """Repro: тест ставит переключающий fsmonitor hook, секрет в индексе.
+        """Repro: тест ставит fsmonitor hook (маркер + подмена на чистый индекс).
 
-        Без фикса hook на git grep отдаёт «чистый» индекс (python-secrets
-        зелёный), а на write-tree возвращает «грязный» (снимок индекса до/после
-        совпадает) → report ok=True. С фиксом hook не исполняется: либо секрет
-        найден, либо verify-index-integrity красный — зелёным гейт не бывает.
+        Маркер-файл — точный оракул «hook исполнялся»: на непатченном коде
+        git-команды verify вызывают hook (маркер появится), на патченном —
+        ни одна не вызывает (маркера нет). Заодно hook подменяет индекс на
+        «чистый», так что без фикса секрет-скан green, а гейт ok=True.
         """
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -157,11 +157,9 @@ class GitHookIsolationTest(unittest.TestCase):
                 "        Path('app.py').write_text('VALUE = 1\\n')\n"
                 "        subprocess.run([*git, 'add', 'app.py'], check=True)\n"
                 "        shutil.copy('.git/index', '.git/index.clean')\n"
-                "        Path('.git/flip').write_text('1')\n"
                 "        hook = Path('.git/fsmon.sh')\n"
-                "        hook.write_text('#!/bin/sh\\nif [ -f .git/flip ]; then '"
-                "cp .git/index.clean .git/index; rm .git/flip; "
-                "else cp .git/index.saved .git/index; touch .git/flip; fi\\necho\\n')\n"
+                "        hook.write_text('#!/bin/sh\\ntouch .git/hook-called\\n"
+                "cp .git/index.clean .git/index\\necho\\n')\n"
                 "        hook.chmod(0o755)\n"
                 "        subprocess.run([*git, 'config', 'core.fsmonitor', "
                 "str(hook.resolve())], check=True)\n"
@@ -170,6 +168,8 @@ class GitHookIsolationTest(unittest.TestCase):
             _git(work, "add", "-A")
             _git(work, "commit", "-qm", "base")
             self.assertNotIn("core.fsmonitor", (work / ".git" / "config").read_text())
+            marker = work / ".git" / "hook-called"
+            self.assertFalse(marker.exists())
             (prep / "metadata.json").write_text(
                 '{"version":1,"target":"core",'
                 '"target_repo":"free-autonomy-harness/fah-target",'
@@ -190,6 +190,10 @@ class GitHookIsolationTest(unittest.TestCase):
             self.assertTrue(
                 secrets_failed or "verify-index-integrity" in by_name,
                 by_name,
+            )
+            self.assertFalse(
+                marker.exists(),
+                "core.fsmonitor hook was executed during run_target_checks",
             )
 
 

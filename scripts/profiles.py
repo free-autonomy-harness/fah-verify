@@ -390,7 +390,13 @@ _SECRETS_GIT_EXCLUDES = (
 # даже для `grep --cached`/`ls-files`/`write-tree`, и он может подменить
 # .git/index на «чистый» прямо во время проверки (fail-open секрет-скана и
 # verify-index-integrity). CLI -c перекрывает repo-local config.
-_GIT_NO_REPO_HOOKS = "-c core.fsmonitor=false -c core.hooksPath=/dev/null"
+GIT_NO_REPO_HOOKS_ARGS: tuple[str, ...] = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+)
+_GIT_NO_REPO_HOOKS = shlex.join(GIT_NO_REPO_HOOKS_ARGS)
 
 
 def _secrets_run(ere: str) -> str:
@@ -619,6 +625,7 @@ __all__ = [
     "ALIASES",
     "APP",
     "BOT",
+    "GIT_NO_REPO_HOOKS_ARGS",
     "KNOWN_MODES",
     "KNOWN_PROFILES",
     "MODE_TO_PROFILE",
