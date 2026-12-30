@@ -136,6 +136,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      # T33: actor-гейт ручного dispatch. Только workflow_dispatch: ручной
+      # запуск разрешён harness-боту, vars.HARNESS_OPERATOR или логину из
+      # версионируемого allowlist `operators` в fah.config.yml; прочие акторы
+      # отклоняются fail-closed ДО создания reviewer App-токена. Re-run:
+      # github.actor остаётся ИСХОДНЫМ актором, поэтому проверяется и
+      # github.triggering_actor. Автоматический путь repository_dispatch
+      # [meta-review] от merger/train не затрагивается (шаг пропущен).
+      - name: Actor gate
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+        run: python scripts/actor_gate.py
+
       # Fail-closed preflight ДО создания App-токена: явно заданный reviewer
       # App (REVIEWER_APP_ID, без fallback на APP_ID) обязан совпасть с
       # ожидаемым id (vars.EXPECTED_REVIEWER_APP_ID), а существующий
