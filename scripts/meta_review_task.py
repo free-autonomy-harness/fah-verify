@@ -49,9 +49,11 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -69,6 +71,35 @@ MAX_SECRET_VALUES = 64
 # Потолок размера файла task-spec у consumer'а (work#81): лимиты в символах
 # не ограничивают UTF-8 байты, поэтому producer проверяет и байты.
 MAX_SPEC_BYTES = 65536
+# Потолок чтения JSON-входов CLI (--input/--prior/--state): 4 MiB выровнен с
+# MAX_RESPONSE_BYTES из scripts/stream_lease.py (JSON-ответ GitHub API).
+# Читаем limit + 1 байт; превышение/симлинк/не-regular — ошибка входа (код 2
+# через существующие OSError/ValueError-пути), а не unbounded read().
+MAX_INPUT_FILE_BYTES = 4 * 1024 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_bounded_text_file(path: Path, limit: int) -> str:
+    """Прочитать обычный UTF-8 файл без следования симлинку, <= limit байт."""
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > limit:
+            raise ValueError(f"{path.name} exceeds {limit} bytes")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > limit:
+        raise ValueError(f"{path.name} exceeds {limit} bytes")
+    return raw.decode("utf-8")
 
 # Два fix-сигнала на PR -- cap merger'а review-fix (manage-settings#138).
 CAP = 2
@@ -1075,9 +1106,11 @@ def validate_contract(spec: object) -> None:
 # ----------------------------------------------------------------------- CLI
 def _read_json(path: str) -> Any:
     if path in ("", "-"):
-        text = sys.stdin.read()
+        text = sys.stdin.read(MAX_INPUT_FILE_BYTES + 1)
+        if len(text) > MAX_INPUT_FILE_BYTES:
+            raise ValueError(f"stdin exceeds {MAX_INPUT_FILE_BYTES} bytes")
         return json.loads(text) if text.strip() else {}
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(_read_bounded_text_file(Path(path), MAX_INPUT_FILE_BYTES))
 
 
 def _load_prior(args: argparse.Namespace) -> list[dict[str, Any]]:

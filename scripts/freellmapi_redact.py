@@ -23,9 +23,11 @@
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -40,10 +42,52 @@ SECRET_NAMES = (
 UNIFIED_KEY_RE = re.compile(rb"freellmapi-[0-9a-f]{48}")
 
 SUDO_TIMEOUT = 10
+# Потолки чтения файлов, которые приходят из артефактов/источников секретов:
+# выровнены с MAX_RESPONSE_BYTES из scripts/stream_lease.py (4 MiB на
+# JSON-ответ) и границами #102 (static_site/post_verify_status): читаем
+# максимум limit + 1 байт, превышение — fail-closed, а не unbounded read().
+MAX_SOURCE_BYTES = 4 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 class SourceUnavailable(RuntimeError):
     """Существующий источник секретов не читается: fail-closed."""
+
+
+def _read_regular_bounded(path: Path, limit: int) -> bytes:
+    """Прочитать обычный файл без следования симлинку и не больше limit байт.
+
+    O_NOFOLLOW + fstat(S_ISREG) закрывают симлинк/каталог/FIFO; превышение
+    размера — OSError(errno.EFBIG) до чтения целиком (повторное чтение
+    limit + 1 ловит гонку роста после fstat).
+    """
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(
+                errno.EINVAL, f"{path.name} is not a regular file"
+            )
+        if st.st_size > limit:
+            raise OSError(
+                errno.EFBIG,
+                f"{path.name} exceeds {limit} bytes ({st.st_size} > {limit})",
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > limit:
+        raise OSError(
+            errno.EFBIG, f"{path.name} exceeds {limit} bytes"
+        )
+    return raw
 
 
 def _read(path: str) -> str:
@@ -55,8 +99,14 @@ def _read(path: str) -> str:
     чтобы вызывающий не продолжил с неполным набором секретов.
     """
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            return fh.read()
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_SOURCE_BYTES + 1)
+        if len(raw) > MAX_SOURCE_BYTES:
+            raise SourceUnavailable(
+                "cannot read %s (exceeds %d bytes)"
+                % (os.path.basename(path), MAX_SOURCE_BYTES)
+            )
+        return raw.decode("utf-8", errors="replace")
     except (FileNotFoundError, NotADirectoryError):
         return ""
     except OSError:
@@ -64,7 +114,6 @@ def _read(path: str) -> str:
             proc = subprocess.run(
                 ["sudo", "-n", "cat", path],
                 capture_output=True,
-                text=True,
                 timeout=SUDO_TIMEOUT,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -76,7 +125,13 @@ def _read(path: str) -> str:
                 "cannot read %s (sudo -n exit %d)"
                 % (os.path.basename(path), proc.returncode)
             )
-        return proc.stdout
+        stdout = proc.stdout or b""
+        if len(stdout) > MAX_SOURCE_BYTES:
+            raise SourceUnavailable(
+                "cannot read %s (exceeds %d bytes)"
+                % (os.path.basename(path), MAX_SOURCE_BYTES)
+            )
+        return stdout.decode("utf-8", errors="replace")
 
 
 def named_secrets(base: str, env_file: str) -> dict[str, str]:
@@ -153,7 +208,14 @@ def scan(artifact: Path, base: str, env_file: str) -> tuple[list[str], bytes]:
     печать -- только имена источников.
     """
     named = named_secrets(base, env_file)
-    data = artifact.read_bytes()
+    try:
+        data = _read_regular_bounded(artifact, MAX_ARTIFACT_BYTES)
+    except OSError as exc:
+        # Симлинк/не-regular/превышение размера — fail-closed, не «clean» и
+        # не трактовка как отсутствие артефакта.
+        raise SourceUnavailable(
+            "cannot read artifact %s (%s)" % (artifact.name, exc)
+        ) from exc
     hits = sorted(
         name for name, secret in named.items() if secret and secret.encode() in data
     )

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -1542,6 +1543,50 @@ class LoadStreamsEnvTest(unittest.TestCase):
             load_config("/nonexistent/fah.config.yml")
         self.assertIn("cannot read declarative config", str(ctx.exception))
 
+
+class LoadConfigBoundsTest(unittest.TestCase):
+    """Bounded чтение fah.config.yml: oversize/симлинк — StreamConfigError."""
+
+    def test_at_limit_config_loads(self) -> None:
+        from unittest import mock as _mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fah.config.yml"
+            raw = "review:\n  streams: []\n"
+            path.write_text(raw, encoding="utf-8")
+            with _mock.patch.object(review_streams, "MAX_CONFIG_BYTES", len(raw)):
+                self.assertEqual(
+                    review_streams.load_config(path), {"review": {"streams": []}}
+                )
+
+    def test_oversized_config_fails_closed(self) -> None:
+        from unittest import mock as _mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fah.config.yml"
+            raw = "review:\n  streams: []\n"
+            path.write_text(raw, encoding="utf-8")
+            with _mock.patch.object(
+                review_streams, "MAX_CONFIG_BYTES", len(raw) - 1
+            ):
+                with self.assertRaisesRegex(
+                    StreamConfigError, "cannot read declarative config"
+                ):
+                    review_streams.load_config(path)
+
+    def test_symlink_config_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real.yml"
+            real.write_text("review:\n  streams: []\n", encoding="utf-8")
+            link = Path(tmp) / "fah.config.yml"
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with self.assertRaisesRegex(
+                StreamConfigError, "cannot read declarative config"
+            ):
+                review_streams.load_config(link)
 
 if __name__ == "__main__":
     unittest.main()

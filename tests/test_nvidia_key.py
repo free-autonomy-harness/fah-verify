@@ -555,5 +555,47 @@ class WorkflowKeyContractTest(unittest.TestCase):
         self.assertNotIn("NVIDIA_API_KEY_2\"", config)
 
 
+class ConfigReadBoundsTest(unittest.TestCase):
+    """Bounded чтение fah.config.yml: oversize/симлинк — fail-closed."""
+
+    def test_at_limit_config_is_read(self) -> None:
+        from scripts import nvidia_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fah.config.yml"
+            raw = "providers: {}\n"
+            path.write_text(raw, encoding="utf-8")
+            with mock.patch.object(nvidia_key, "MAX_CONFIG_BYTES", len(raw)):
+                self.assertEqual(
+                    nvidia_key._read_config_text(path), raw
+                )
+
+    def test_oversized_config_is_rejected(self) -> None:
+        from scripts import nvidia_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fah.config.yml"
+            raw = "providers: {}\n"
+            path.write_text(raw, encoding="utf-8")
+            with mock.patch.object(
+                nvidia_key, "MAX_CONFIG_BYTES", len(raw) - 1
+            ):
+                with self.assertRaisesRegex(OSError, "exceeds"):
+                    nvidia_key._read_config_text(path)
+
+    def test_symlink_config_is_rejected(self) -> None:
+        from scripts import nvidia_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real.yml"
+            real.write_text("providers: {}\n", encoding="utf-8")
+            link = Path(tmp) / "fah.config.yml"
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with self.assertRaises(OSError):
+                nvidia_key._read_config_text(link)
+
 if __name__ == "__main__":
     unittest.main()

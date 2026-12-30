@@ -804,5 +804,71 @@ class CliTest(unittest.TestCase):
         self.assertNotIn(secret, stdout.getvalue())
 
 
+class BoundedInputTest(unittest.TestCase):
+    """Bounded чтение JSON-входов CLI: oversize/симлинк — ошибка входа (код 2)."""
+
+    def run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch("sys.stdin", io.StringIO("")), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            code = meta_review_task.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_at_limit_input_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = Path(tmp) / "in.json"
+            raw = json.dumps(result_payload())
+            inp.write_text(raw, encoding="utf-8")
+            with mock.patch.object(
+                meta_review_task, "MAX_INPUT_FILE_BYTES", len(raw)
+            ):
+                code, out, err = self.run_cli(["--input", str(inp)])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["kind"], "meta-review")
+
+    def test_oversized_input_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = Path(tmp) / "in.json"
+            raw = json.dumps(result_payload())
+            inp.write_text(raw, encoding="utf-8")
+            with mock.patch.object(
+                meta_review_task, "MAX_INPUT_FILE_BYTES", len(raw) - 1
+            ):
+                code, out, err = self.run_cli(["--input", str(inp)])
+            self.assertEqual(code, 2)
+            self.assertIn("cannot read input", err)
+            self.assertEqual(out, "")
+
+    def test_symlink_input_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real.json"
+            real.write_text(json.dumps(result_payload()), encoding="utf-8")
+            link = Path(tmp) / "in.json"
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            code, out, err = self.run_cli(["--input", str(link)])
+            self.assertEqual(code, 2)
+            self.assertIn("cannot read input", err)
+            self.assertEqual(out, "")
+
+    def test_oversized_prior_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inp = Path(tmp) / "in.json"
+            inp.write_text(json.dumps(result_payload()), encoding="utf-8")
+            prior = Path(tmp) / "prior.json"
+            prior.write_text("[" * 20 + "]" * 20, encoding="utf-8")
+            with mock.patch.object(meta_review_task, "MAX_INPUT_FILE_BYTES", 10):
+                code, out, err = self.run_cli(
+                    ["--input", str(inp), "--prior", str(prior)]
+                )
+            # Вход читается первым и тоже упирается в лимит -> та же ошибка
+            # входа (код 2), без трейсбека.
+            self.assertEqual(code, 2)
+            self.assertIn("cannot read input", err)
+            self.assertEqual(out, "")
+
 if __name__ == "__main__":
     unittest.main()

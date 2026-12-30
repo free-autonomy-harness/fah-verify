@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -65,6 +67,40 @@ DEFAULT_CHECK_TIMEOUT = 600
 DEFAULT_BUDGET_SECONDS = 0  # 0 = без общего deadline (только per-check timeout)
 DEFAULT_BUDGET_RESERVE_SECONDS = 0
 MAX_DETAIL_CHARS = 1000
+# Потолок чтения repo-owned operator-конфига checks.yml: реальный файл
+# ~4 КБ; 256 КиБ с большим запасом выровнен с MAX_CONFIG_BYTES из
+# scripts/review_streams.py (и MAX_MANIFEST_BYTES манифестов). Читаем
+# limit + 1 байт; превышение/симлинк/не-regular — OSError (существующий
+# путь ошибки чтения конфига), не unbounded read().
+MAX_CONFIG_BYTES = 256 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_config_text(path: Path, limit: int | None = None) -> str:
+    """Прочитать обычный UTF-8 operator-конфиг без следования симлинку."""
+    if limit is None:
+        limit = MAX_CONFIG_BYTES
+    fd = os.open(
+        path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > limit:
+            raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > limit:
+        raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+    return raw.decode("utf-8")
 
 # Helper-скрипты, которые verifier исполняет в workdir target'а: тесты
 # target'а работают под тем же uid и могли бы их перезаписать. Снимок их
@@ -148,7 +184,7 @@ def run(
 def load_checks(path: Path, target: str) -> list[dict[str, Any]]:
     import yaml
 
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    data = yaml.safe_load(_read_config_text(path)) or {}
     targets = data.get("targets") or {}
     if not isinstance(targets, dict):
         raise RuntimeError("checks.yml: targets must be a mapping of target -> list")
@@ -193,7 +229,7 @@ def load_profile(path: Path, target: str) -> str:
     """
     import yaml
 
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    data = yaml.safe_load(_read_config_text(path)) or {}
     profiles = data.get("profiles") or {}
     if not isinstance(profiles, dict):
         raise RuntimeError("checks.yml: profiles must be a mapping of target -> profile")
@@ -211,7 +247,7 @@ def load_mode(path: Path, target: str) -> str:
     """
     import yaml
 
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    data = yaml.safe_load(_read_config_text(path)) or {}
     modes = data.get("modes") or {}
     if not isinstance(modes, dict):
         raise RuntimeError("checks.yml: modes must be a mapping of target -> mode")
@@ -866,13 +902,39 @@ def set_status(
         ) from exc
 
 
+# Потолок чтения файла head SHA (fallback-координата статуса): выровнен с
+# MAX_STATUS_RESPONSE_BYTES из scripts/post_verify_status.py (#102) и
+# MAX_RESPONSE_BYTES из scripts/stream_lease.py (4 MiB). Читаем limit + 1
+# байт; превышение — тот же fail-closed RuntimeError, что и неверный SHA.
+MAX_SHA_FILE_BYTES = 4 * 1024 * 1024
+
+
 def _read_sha_file(path: Path | None) -> str:
     if not path:
         return ""
+    # O_NOFOLLOW: путь приходит из RUNNER_TEMP, подмена файла симлинком не
+    # должна утащить чтение за пределы доверенного входа (как в #102).
     try:
-        text = Path(path).read_text(encoding="utf-8").strip()
+        fd = os.open(
+            Path(path),
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+        )
     except FileNotFoundError:
         return ""
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read(MAX_SHA_FILE_BYTES + 1)
+    if len(raw) > MAX_SHA_FILE_BYTES:
+        raise RuntimeError(
+            f"head SHA file {path} exceeds {MAX_SHA_FILE_BYTES} bytes"
+        )
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(
+            f"head SHA file {path} does not contain an exact SHA"
+        ) from exc
     if text and not _EXACT_SHA_RE.fullmatch(text):
         raise RuntimeError(f"head SHA file {path} does not contain an exact SHA")
     return text

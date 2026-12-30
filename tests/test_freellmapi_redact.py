@@ -444,5 +444,86 @@ class FreeLLMAPIRedactFailClosedTest(unittest.TestCase):
         self.assertLess(workflow.index(check), workflow.index("docker run -d --name"))
 
 
+class FreeLLMAPIRedactBoundedReadTest(unittest.TestCase):
+    """Bounded чтение артефакта/источников секретов: oversize/симлинк — fail-closed."""
+
+    SCAN = "provider-key-value"
+
+    def _fixture(self, tmp: Path) -> tuple[Path, Path, dict]:
+        base = tmp / "router"
+        base.mkdir()
+        (base / "config.json").write_text(
+            json.dumps({"admin": {"password": "admin-password-value"}}),
+            encoding="utf-8",
+        )
+        env_file = tmp / "router.env"
+        env_file.write_text("ENCRYPTION_KEY=encryption-key-value\n", encoding="utf-8")
+        env = {**os.environ, "SOME_API_KEY_1": self.SCAN}
+        return base, env_file, env
+
+    def _scan(self, artifact: Path, base: Path, env_file: Path, env: dict):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--scan", str(artifact),
+             str(base), str(env_file)],
+            env=env, capture_output=True,
+        )
+
+    def test_oversized_artifact_fails_closed_exit_2(self) -> None:
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            base, env_file, env = self._fixture(Path(tmp))
+            log = Path(tmp) / "out" / "freellmapi.log"
+            log.parent.mkdir()
+            with log.open("wb") as fh:
+                fh.write(b"clean")
+                fh.truncate(mod.MAX_ARTIFACT_BYTES + 1)
+            proc = self._scan(log.parent, base, env_file, env)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertNotIn(b"clean", proc.stdout)
+            # Значения секретов не напечатаны.
+            self.assertNotIn(self.SCAN.encode(), proc.stdout + proc.stderr)
+
+    def test_artifact_exactly_at_limit_is_scanned(self) -> None:
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            base, env_file, env = self._fixture(Path(tmp))
+            out = Path(tmp) / "out"
+            out.mkdir()
+            log = out / "freellmapi.log"
+            body = b"clean keep-me "
+            log.write_bytes(body + b"x" * (mod.MAX_ARTIFACT_BYTES - len(body)))
+            self.assertEqual(log.stat().st_size, mod.MAX_ARTIFACT_BYTES)
+            proc = self._scan(out, base, env_file, env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn(b"keep-me", log.read_bytes())
+
+    def test_symlink_artifact_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base, env_file, env = self._fixture(Path(tmp))
+            outside = Path(tmp) / "outside.log"
+            outside.write_text("leak %s" % self.SCAN, encoding="utf-8")
+            out = Path(tmp) / "out"
+            out.mkdir()
+            link = out / "freellmapi.log"
+            try:
+                link.symlink_to(outside)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            proc = self._scan(out, base, env_file, env)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn(self.SCAN, outside.read_text(encoding="utf-8"))
+
+    def test_oversized_config_source_fails_closed(self) -> None:
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "router"
+            base.mkdir()
+            cfg = base / "config.json"
+            with cfg.open("wb") as fh:
+                fh.write(b'{"admin": {"password": "x"}}')
+                fh.truncate(mod.MAX_SOURCE_BYTES + 1)
+            with self.assertRaises(mod.SourceUnavailable):
+                mod.named_secrets(str(base), str(Path(tmp) / "absent.env"))
+
 if __name__ == "__main__":
     unittest.main()

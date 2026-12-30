@@ -20,14 +20,53 @@
 """
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
 import shlex
+import stat
 from pathlib import Path
 from typing import Any
 
-from scripts.node_vite import discover_checks, live_browser_check, package_metadata
+from scripts.node_vite import (
+    MAX_PACKAGE_JSON_BYTES,
+    discover_checks,
+    live_browser_check,
+    package_metadata,
+)
 from scripts.static_site import html_pages
+
+# Потолки чтения файлов недоверенного checkout'а: package.json — общий
+# MAX_PACKAGE_JSON_BYTES из scripts/node_vite.py; скан bot-маркеров — 4 MiB,
+# выровнен с MAX_RESPONSE_BYTES из scripts/stream_lease.py. Читаем limit + 1
+# байт; симлинк/не-regular/превышение — OSError (существующий fail-closed
+# путь), не unbounded read().
+MAX_BOT_SCAN_FILE_BYTES = 4 * 1024 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_regular_bounded(path: Path, limit: int) -> bytes:
+    """Прочитать обычный файл без следования симлинку, <= limit байт."""
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > limit:
+            raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > limit:
+        raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+    return raw
 
 STATIC_SITE = "static-site"
 NODE_APP = "node-app"
@@ -162,7 +201,9 @@ def _package(workdir: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(
+            _read_regular_bounded(path, MAX_PACKAGE_JSON_BYTES).decode("utf-8")
+        )
     except (OSError, json.JSONDecodeError) as exc:
         raise RuntimeError(
             f"cannot detect verification mode: invalid package.json: {exc}"
@@ -260,7 +301,9 @@ def _has_bot_markers(workdir: Path) -> bool:
             if any(part in BOT_SCAN_SKIP_DIRS for part in relative.parts[:-1]):
                 continue
             try:
-                text = path.read_text(encoding="utf-8", errors="ignore")
+                text = _read_regular_bounded(
+                    path, MAX_BOT_SCAN_FILE_BYTES
+                ).decode("utf-8", errors="ignore")
             except (OSError, UnicodeDecodeError):
                 continue
             if BOT_ENV_RE.search(text):
