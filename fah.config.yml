@@ -147,3 +147,16 @@ review:
     # Контуры применения схемы (схема будет меняться; сейчас — только
     # одиночный LLM-вызов мета-ревью).
     scope: [single_call]
+
+# Harness² decision panel для PR, затрагивающих immune-пути (verify/,
+# manage-settings/). Декларативная секция без хардкода поведения в коде.
+# enabled: true (default) — жёсткий path-бан снят; вердикт выносит
+# ОБЯЗАТЕЛЬНАЯ панель Harness² (кандидаты A+B + assembler, число кандидатов
+# = review.harness2.candidates, промпты — те же strategy_*/assembler, что у
+# обычного meta-review) даже при review.harness2.enabled=false. Результат
+# несёт immune_touch=true и immune_verdict (approve/reject) от assembler'а,
+# привязанный к exact head (check-run summary, строка до diff_truncated).
+# enabled: false — прежнее поведение: hard reject по immune-пути.
+# env-оверрайд REVIEW_IMMUNE_REVIEW_ENABLED (строгий bool; мусор — fail-closed).
+immune_review:
+  enabled: true

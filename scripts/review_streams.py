@@ -1506,6 +1506,63 @@ def harness2_config(
     )
 
 
+# --------------------------------------------------- immune review panel
+# Декларативная секция ``immune_review`` (top-level fah.config.yml):
+# Harness² decision panel для PR, затрагивающих immune-пути. ``enabled: true``
+# (default) снимает жёсткий path-бан в пользу обязательной панели;
+# ``enabled: false`` возвращает прежний hard ban. Env
+# REVIEW_IMMUNE_REVIEW_ENABLED перекрывает файл строгим bool (канон
+# provider_limits: мусор — fail-closed, значение не логируется).
+_IMMUNE_REVIEW_ENV = "REVIEW_IMMUNE_REVIEW_ENABLED"
+
+
+def immune_review_config(
+    config: Mapping[str, Any] | None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Нормализованная секция ``immune_review``: ``{"enabled": bool}``.
+
+    Секция опциональна: отсутствует (или ``null``) — ``enabled: true`` по
+    умолчанию (default из дизайна). Присутствующая секция обязана быть
+    mapping с единственным ключом ``enabled`` (bool); мусор — fail-closed
+    ``StreamConfigError``. Env-оверрайд разбирается всегда, даже без секции.
+    """
+    source = env if env is not None else os.environ
+    overrides: dict[str, Any] = {}
+    raw = str(source.get(_IMMUNE_REVIEW_ENV) or "").strip()
+    if raw:
+        overrides["enabled"] = _harness2_env_bool(raw, name=_IMMUNE_REVIEW_ENV)
+    section = config.get("immune_review") if isinstance(config, Mapping) else None
+    if section is None:
+        values: dict[str, Any] = {"enabled": True}
+    else:
+        if not isinstance(section, Mapping):
+            raise StreamConfigError(
+                f"invalid immune_review {section!r}: expected a mapping"
+            )
+        unknown = sorted(str(key) for key in set(section) - {"enabled"})
+        if unknown:
+            raise StreamConfigError(
+                f"invalid immune_review: unknown fields {unknown}; "
+                "expected ['enabled']"
+            )
+        values = {"enabled": section.get("enabled", True)}
+    values.update(overrides)
+    if not isinstance(values["enabled"], bool):
+        raise StreamConfigError(
+            f"immune_review: enabled must be a boolean, got {values['enabled']!r}"
+        )
+    return {"enabled": values["enabled"]}
+
+
+def immune_review_enabled(
+    config: Mapping[str, Any] | None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Включён ли Harness² decision panel для immune-путей (default true)."""
+    return bool(immune_review_config(config, env=env)["enabled"])
+
+
 def validate_streams(
     streams: Sequence[ReviewStream],
     *,

@@ -3007,11 +3007,15 @@ class KernelModeTest(SingleCallReviewTestCase):
                 self.assertEqual(calls, [])
 
     def test_kernel_immune_path_rejected_before_llm(self) -> None:
+        # immune_review.enabled=false: прежний hard ban по пути (LLM не зовётся).
         gh = self._kernel_gh(files=["publish/run.py", "verify/scripts/meta_review.py"])
         llm, calls = self._llm("approve")
-        result = meta_review.review_pull(
-            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
-        )
+        with mock.patch.dict(
+            os.environ, {"REVIEW_IMMUNE_REVIEW_ENABLED": "0"}, clear=False
+        ):
+            result = meta_review.review_pull(
+                gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+            )
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(calls, [])  # LLM не вызывался — детерминированный отказ
         self.assertIn("immune", result["reasons"][0])
@@ -3019,9 +3023,12 @@ class KernelModeTest(SingleCallReviewTestCase):
     def test_kernel_manage_settings_path_rejected(self) -> None:
         gh = self._kernel_gh(files=["manage-settings/scripts/kernel_merge.py"])
         llm, calls = self._llm("approve")
-        result = meta_review.review_pull(
-            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
-        )
+        with mock.patch.dict(
+            os.environ, {"REVIEW_IMMUNE_REVIEW_ENABLED": "0"}, clear=False
+        ):
+            result = meta_review.review_pull(
+                gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm,
+            )
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(calls, [])
 
@@ -4106,6 +4113,7 @@ class ManualChannelModeTest(SingleCallReviewTestCase):
         self.assertNotIn("{{PR_BODY}}", prompt)
 
     def test_manual_channel_rejects_immune_paths(self) -> None:
+        # immune_review.enabled=false: прежний hard ban по immune-пути.
         for filename in (
             "manage-settings/settings.yml",
             "verify/scripts/verify.py",
@@ -4115,12 +4123,15 @@ class ManualChannelModeTest(SingleCallReviewTestCase):
             with self.subTest(filename=filename):
                 gh = self._gh(files=[filename])
                 llm, calls = self._llm("approve")
-                result = self._review(
-                    gh,
-                    llm,
-                    requested_mode="manual-channel",
-                    channel_id="fah-shell-1",
-                )
+                with mock.patch.dict(
+                    os.environ, {"REVIEW_IMMUNE_REVIEW_ENABLED": "0"}, clear=False
+                ):
+                    result = self._review(
+                        gh,
+                        llm,
+                        requested_mode="manual-channel",
+                        channel_id="fah-shell-1",
+                    )
                 self.assertEqual(result["conclusion"], "failure")
                 self.assertEqual(calls, [])
                 self.assertIn("immune paths", result["reasons"][0])
@@ -5457,7 +5468,8 @@ class HardeningRegressionTest(SingleCallReviewTestCase):
 
         return fake_llm, calls
 
-    # M3: rename в immune-путь / из immune-пути.
+    # M3: rename в immune-путь / из immune-пути (immune_review.enabled=false:
+    # прежний hard ban; enabled=true — immune_touch и обязательная панель).
     def test_kernel_rename_from_immune_path_is_rejected(self) -> None:
         gh = FakeGH(
             pr=make_kernel_pr(),
@@ -5465,9 +5477,12 @@ class HardeningRegressionTest(SingleCallReviewTestCase):
             renames={"publish/run.py": "verify/scripts/meta_review.py"},
         )
         llm, calls = self._llm()
-        result = meta_review.review_pull(
-            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
-        )
+        with mock.patch.dict(
+            os.environ, {"REVIEW_IMMUNE_REVIEW_ENABLED": "0"}, clear=False
+        ):
+            result = meta_review.review_pull(
+                gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+            )
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(calls, [])
         self.assertIn("immune", result["reasons"][0])
@@ -5480,9 +5495,12 @@ class HardeningRegressionTest(SingleCallReviewTestCase):
             renames={"verify/scripts/meta_review.py": "publish/run.py"},
         )
         llm, calls = self._llm()
-        result = meta_review.review_pull(
-            gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
-        )
+        with mock.patch.dict(
+            os.environ, {"REVIEW_IMMUNE_REVIEW_ENABLED": "0"}, clear=False
+        ):
+            result = meta_review.review_pull(
+                gh, repo=KERNEL_REPO, pr_number=41, review_api_key="secret", llm=llm
+            )
         self.assertEqual(result["conclusion"], "failure")
         self.assertEqual(calls, [])
 

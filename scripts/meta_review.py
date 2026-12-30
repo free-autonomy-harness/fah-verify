@@ -1268,31 +1268,85 @@ def detect_mode(pr: dict[str, Any], labels: set[str]) -> str:
     )
 
 
-def check_kernel_files(
-    files: list[str], previous_filenames: Iterable[str] | None = None
-) -> None:
-    """Kernel PR: multi-file разрешён, immune-пути — запрещены.
+def immune_path_offenders(
+    files: Iterable[str], previous_filenames: Iterable[str] | None = None
+) -> list[str]:
+    """Имена файлов PR, попадающие в immune-пути (текущие и previous).
 
     Проверяются И текущие имена, И ``previous_filename`` переименований:
     иначе rename из immune-пути в безопасный проходил бы guard.
+
+    Небезопасный путь (``normalize_repo_path`` -> ``ReviewError``) НЕ
+    пропускается молча: он не immune и не должен читаться как «чисто».
+    Пути валидирует ``validate_repo_paths`` (fail-closed) до любых
+    вердиктов — unsafe путь отклоняется и при ``enabled=true`` (находка B
+    02:25Z: до панели hard-ban валидация шла на каждом файле).
     """
-    if not files:
-        raise ReviewError("PR has no changed files")
     offenders: list[str] = []
     for raw in [*files, *(previous_filenames or [])]:
         if not str(raw or ""):
             continue
-        name = normalize_repo_path(raw)
+        try:
+            name = normalize_repo_path(raw)
+        except ReviewError:
+            # Путь невалиден — он не immune, но его отклонит
+            # validate_repo_paths (fail-closed) до вердикта.
+            continue
         lowered = name.lower()
         if lowered in _IMMUNE_PATH_EXACT or any(
             lowered.startswith(prefix) for prefix in _IMMUNE_PATH_PREFIXES
         ):
             offenders.append(name)
-    if offenders:
+    return sorted(set(offenders))
+
+
+def validate_repo_paths(
+    files: Iterable[str], previous_filenames: Iterable[str] | None = None
+) -> None:
+    """Fail-closed валидация КАЖДОГО пути PR (до immune-панели и вердикта).
+
+    ``normalize_repo_path`` отклоняет backslash, whitespace, ``./``,
+    ``//``, абсолютные и ``..``-пути. До immune-панели это делал
+    ``check_kernel_files`` на каждом файле; после снятия hard ban unsafe
+    путь не должен проходить мимо guard'а (``immune_path_offenders`` его
+    пропускает как не-immune). Вызывается для всех режимов kernel /
+    manual-channel / target-register.
+    """
+    for raw in [*files, *(previous_filenames or [])]:
+        if not str(raw or ""):
+            continue
+        normalize_repo_path(raw)
+
+
+def check_kernel_files(
+    files: list[str],
+    previous_filenames: Iterable[str] | None = None,
+    *,
+    immune_review: bool = False,
+) -> list[str]:
+    """Kernel PR: multi-file разрешён; immune-пути — hard ban или панель.
+
+    ``immune_review=False`` (прежний режим / ``immune_review.enabled=false``):
+    immune-пути запрещены жёстко (``ReviewError``). ``immune_review=True``
+    (default-режим ``immune_review.enabled=true``): hard reject по пути снят,
+    функция возвращает список затронутых immune-путей — результат обязан
+    записать ``immune_touch=true``, а вердикт выносит обязательная панель
+    Harness² (assembleр), см. ``review_pull``.
+    """
+    if not files:
+        raise ReviewError("PR has no changed files")
+    # Fail-closed: unsafe путь (backslash/whitespace/./..//absolute) не
+    # должен проходить мимо guard'а при enabled=true (immune_path_offenders
+    # его пропускает как не-immune). Валидация ДО immune-проверки, как было
+    # до панели: normalize_repo_path на КАЖДОМ файле (и previous).
+    validate_repo_paths(files, previous_filenames)
+    offenders = immune_path_offenders(files, previous_filenames)
+    if offenders and not immune_review:
         raise ReviewError(
             "PR touches immune paths (manage-settings/, verify/): "
-            + ", ".join(sorted(set(offenders)))
+            + ", ".join(offenders)
         )
+    return offenders
 
 
 def check_meta_edit_files(files_raw: Iterable[dict[str, Any]]) -> str:
@@ -4940,6 +4994,17 @@ def _publish(
     fallback_error = result.get("blob_fallback_error")
     if isinstance(fallback_error, str) and fallback_error:
         fallback_line += f"blob_fallback_error: {fallback_error}\n\n"
+    # Immune decision panel (Harness²): контракт binding merger'а — ровно одна
+    # строка ``Immune verdict: approve|reject`` в metadata-блоке ДО
+    # ``diff_truncated:`` (как ``Base:``). Причины после маркера недоверенны и
+    # эталоном immune-вердикта не являются. Для non-immune PR строка не
+    # публикуется — summary байт-совместим.
+    immune_line = ""
+    if result.get("immune_touch"):
+        immune_value = str(result.get("immune_verdict") or "reject")
+        if immune_value not in ("approve", "reject"):
+            immune_value = "reject"
+        immune_line = f"Immune verdict: {immune_value}\n\n"
     gh.create_check_run(
         repo,
         head_sha,
@@ -4955,6 +5020,7 @@ def _publish(
             f"{base_line}"
             f"{stream_line}"
             f"{harness2_line}"
+            f"{immune_line}"
             f"diff_truncated: {str(bool(result.get('diff_truncated'))).lower()}\n\n"
             f"{fallback_line}"
             f"prompt_chars: {result.get('prompt_chars') if isinstance(result.get('prompt_chars'), int) else 0}\n\n"
@@ -5174,6 +5240,29 @@ def review_pull(
         result["previous_files"] = previous_names
         body = str(pr.get("body") or "")
 
+        # Immune-пути (verify/, manage-settings/): при immune_review.enabled
+        # (default true) жёсткий path-бан снят — результат помечает
+        # immune_touch=true и вердикт выносит обязательная панель Harness²
+        # (assembleр); при enabled=false — прежний hard ban в
+        # check_kernel_files. Конфиг читается/валидируется fail-closed только
+        # когда PR реально трогает immune-пути (non-immune PR байт-совместим).
+        immune_paths_touched = bool(
+            immune_path_offenders(file_names, previous_names)
+        )
+        immune_review_enabled = False
+        if immune_paths_touched:
+            try:
+                immune_review_enabled = harness2_review.immune_review_enabled()
+            except harness2_review.Harness2Error as exc:
+                result["verdict"] = "unavailable"
+                result["conclusion"] = "failure"
+                result["reasons"] = [
+                    "reviewer unavailable: invalid review configuration: "
+                    f"{exc}"
+                ]
+                result["unavailable"] = True
+                raise _Harness2ConfigAbort() from exc
+
         # Blob-fallback (kernel-PR#282): файлы без patch (removed/modified)
         # тянутся blob-ами из base и синтезируются в обычные diff-секции.
         # После успешного fallback усечённый diff чанкуется по ПОЛНОМУ
@@ -5294,8 +5383,15 @@ def review_pull(
         # прежний single-call путь; реально дробятся kernel/manual diff'ы.
         chunk_builder: Callable[[str], str] | None = None
 
+        immune_touch = False
+
         if mode == "target-register":
-            check_kernel_files(file_names, previous_names)
+            if check_kernel_files(
+                file_names, previous_names, immune_review=immune_review_enabled
+            ):
+                immune_touch = True
+                result["immune_touch"] = True
+                result["immune_verdict"] = "reject"
             check_target_register_files(pr, file_names, previous_names)
             issue_ref = extract_issue_ref(pr, repo)
             if issue_ref is None:
@@ -5357,7 +5453,12 @@ def review_pull(
                     files=file_names,
                 )
         elif mode == "kernel":
-            check_kernel_files(file_names, previous_names)
+            if check_kernel_files(
+                file_names, previous_names, immune_review=immune_review_enabled
+            ):
+                immune_touch = True
+                result["immune_touch"] = True
+                result["immune_verdict"] = "reject"
             issue_ref = extract_issue_ref(pr, repo)
             if issue_ref is None:
                 raise ReviewError(
@@ -5416,9 +5517,15 @@ def review_pull(
             if not file_names:
                 raise ReviewError("manual-channel PR has no changed files")
             # Manual-channel тоже не доверяет PR: immune-пути
-            # manage-settings/ и verify/ запрещены тем же кодовым guard'ом,
-            # что kernel/target-register, а не только текстом prompt'а.
-            check_kernel_files(file_names, previous_names)
+            # manage-settings/ и verify/ — тот же кодовый guard, что
+            # kernel/target-register: hard ban при immune_review.enabled=false,
+            # иначе immune_touch=true и обязательная панель Harness².
+            if check_kernel_files(
+                file_names, previous_names, immune_review=immune_review_enabled
+            ):
+                immune_touch = True
+                result["immune_touch"] = True
+                result["immune_verdict"] = "reject"
             diff = gh.get_pull_diff(repo, pr_number)
             if not diff.strip():
                 raise ReviewError("manual-channel PR diff is empty")
@@ -5596,6 +5703,9 @@ def review_pull(
                 # single-call'а; лимит чанков этого пути — MAX_FORCED_CHUNKS
                 # с fail-closed ошибкой при превышении.
                 force_chunks = diff_truncated and blob_fallback_applied
+                # Immune-touching PR: панель Harness² обязательна, а она
+                # исполняется только в single-call ветке (кандидаты+assembleр
+                # поверх одного prompt'а) — чанкинг для них не планируем.
                 planned_chunks = (
                     plan_diff_chunks(
                         chunk_diff_source or diff,
@@ -5607,7 +5717,7 @@ def review_pull(
                         ),
                         force_full=force_chunks,
                     )
-                    if chunk_builder is not None
+                    if chunk_builder is not None and not immune_touch
                     else None
                 )
                 chunk_prompts = [
@@ -5641,6 +5751,12 @@ def review_pull(
                 # None = схема выключена, single-call путь байт-в-байт прежний.
                 try:
                     harness2_plan = harness2_review.enabled_config()
+                    if immune_touch:
+                        # Панель ОБЯЗАТЕЛЬНА для immune-touching PR даже при
+                        # глобально выключенной схеме review.harness2.enabled=false
+                        # (и REVIEW_HARNESS2_ENABLED=0): берём секцию как есть,
+                        # с полной валидацией; нет секции/мусор — unavailable.
+                        harness2_plan = harness2_review.panel_config()
                     if harness2_plan is not None:
                         known_ids = [
                             item.stream_id
@@ -5959,6 +6075,30 @@ def review_pull(
                         # assembler, согласие и флаг деградации — в result JSON.
                         result["harness2"] = unit["harness2"]
                         result["degraded"] = bool(unit.get("degraded"))
+                    if immune_touch:
+                        # immune_verdict (approve/reject) — вердикт assembler'а
+                        # панели, привязанный к exact head (check run публикуется
+                        # на нём же). Approve только когда панель не деградировала,
+                        # assembler сам дал approve, и финальный вердикт (после
+                        # coverage-финализатора) — approve. Всё прочее — reject
+                        # (fail-closed: degraded/unavailable/усечение не approve).
+                        assembler_verdict = ""
+                        h2_block = unit.get("harness2")
+                        if isinstance(h2_block, dict):
+                            assembler = h2_block.get("assembler")
+                            if isinstance(assembler, dict):
+                                assembler_verdict = str(
+                                    assembler.get("verdict") or ""
+                                )
+                        panel_approve = (
+                            result.get("verdict") == "approve"
+                            and not unit.get("degraded")
+                            and str(unit.get("verdict") or "") == "approve"
+                            and assembler_verdict == "approve"
+                        )
+                        result["immune_verdict"] = (
+                            "approve" if panel_approve else "reject"
+                        )
                 result["model_attempts"] = attempts
     except _Harness2ConfigAbort:
         # Вердикт unavailable уже записан: публикация идёт как есть.
@@ -5984,6 +6124,8 @@ def review_pull(
         result["head_recheck"] = {"reviewed": head_sha, "current": fresh_sha}
         result["verdict"] = "reject"
         result["conclusion"] = "failure"
+        if result.get("immune_touch"):
+            result["immune_verdict"] = "reject"
         result["reasons"] = [
             "head changed during review: "
             f"reviewed {head_sha[:12]}, current {fresh_sha[:12] or 'unavailable'}; "
