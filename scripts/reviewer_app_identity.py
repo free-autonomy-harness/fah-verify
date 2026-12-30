@@ -24,6 +24,12 @@ import time
 import urllib.request
 
 APP_URL = "https://api.github.com/app"
+# Граница чтения тела ответа GET /app (защита от unbounded read()).
+# Выровнена с MAX_RESPONSE_BYTES из scripts/stream_lease.py (4 MiB на
+# успешный JSON-ответ GitHub API): сам /app — маленький объект, но лимит
+# не даёт враждебному/сломанному ответу разрастись в памяти. Читаем
+# максимум limit + 1 байт; превышение трактуется как mismatch (return False).
+MAX_APP_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 class IdentityError(Exception):
@@ -96,7 +102,10 @@ def verify_app_id(expected_app_id: str, jwt_token: str, urlopen_fn=None) -> bool
     )
     try:
         with opener(request, timeout=30) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+            raw = response.read(MAX_APP_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_APP_RESPONSE_BYTES:
+                return False
+            payload = json.loads(raw.decode("utf-8"))
     except Exception:
         return False
     if not isinstance(payload, dict):
