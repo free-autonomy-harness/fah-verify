@@ -1316,5 +1316,86 @@ class GitEnvIsolationTest(unittest.TestCase):
         self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/tmp/gitconfig")
 
 
+class ShaFileBoundsTest(unittest.TestCase):
+    """Bounded чтение head-sha файла: oversize/симлинк/не-UTF-8 — fail-closed."""
+
+    def test_at_limit_sha_file_is_accepted(self) -> None:
+        old = verify.MAX_SHA_FILE_BYTES
+        try:
+            verify.MAX_SHA_FILE_BYTES = 64
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "sha"
+                path.write_text(HEAD_SHA.ljust(64), encoding="utf-8")
+                self.assertEqual(verify._read_sha_file(path), HEAD_SHA)
+        finally:
+            verify.MAX_SHA_FILE_BYTES = old
+
+    def test_oversized_sha_file_fails_closed(self) -> None:
+        old = verify.MAX_SHA_FILE_BYTES
+        try:
+            verify.MAX_SHA_FILE_BYTES = 64
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "sha"
+                path.write_text(HEAD_SHA.ljust(65), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                    verify._read_sha_file(path)
+        finally:
+            verify.MAX_SHA_FILE_BYTES = old
+
+    def test_symlink_sha_file_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real-sha"
+            real.write_text(HEAD_SHA, encoding="utf-8")
+            link = Path(tmp) / "sha"
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with self.assertRaises(OSError):
+                verify._read_sha_file(link)
+
+    def test_non_utf8_sha_file_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sha"
+            path.write_bytes(b"\xff" * 20)
+            with self.assertRaisesRegex(RuntimeError, "exact SHA"):
+                verify._read_sha_file(path)
+
+class ChecksConfigBoundsTest(unittest.TestCase):
+    """Bounded чтение checks.yml: oversize/симлинк — OSError (fail-closed)."""
+
+    def test_at_limit_config_is_loadable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "checks.yml"
+            raw = "targets:\n  t:\n    - name: x\n      run: 'true'\n"
+            path.write_text(raw, encoding="utf-8")
+            with mock.patch.object(verify, "MAX_CONFIG_BYTES", len(raw)):
+                self.assertEqual(
+                    verify._read_config_text(path), raw
+                )
+
+    def test_oversized_config_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "checks.yml"
+            raw = "targets: {}\n"
+            path.write_text(raw, encoding="utf-8")
+            with mock.patch.object(
+                verify, "MAX_CONFIG_BYTES", len(raw) - 1
+            ):
+                with self.assertRaisesRegex(OSError, "exceeds"):
+                    verify.load_checks(path, "t")
+
+    def test_symlink_checks_config_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real.yml"
+            real.write_text("targets: {}\n", encoding="utf-8")
+            link = Path(tmp) / "checks.yml"
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with self.assertRaises(OSError):
+                verify.load_profile(link, "t")
+
 if __name__ == "__main__":
     unittest.main()

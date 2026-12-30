@@ -20,8 +20,10 @@ REVIEW_API_KEY остаётся первым override'ом; NVIDIA-запись 
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Mapping
 
@@ -37,6 +39,39 @@ _REVIEW_KEY_ENV = "REVIEW_API_KEY"
 _SUBQ_KEY_ENV = "SUBQ_API_KEY"
 # Декларативная reviewer-цепочка: review.key_chain в fah.config.yml.
 _CHAIN_FIELD = "key_chain"
+# Потолок чтения декларативного fah.config.yml (operator-конфиг): реальный
+# файл ~10 КБ; 256 КиБ выровнен с MAX_CONFIG_BYTES из scripts/review_streams.py
+# и MAX_MANIFEST_BYTES манифестов. Читаем limit + 1 байт; превышение/симлинк/
+# не-regular — OSError (fail-closed без unbounded read()).
+MAX_CONFIG_BYTES = 256 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_config_text(path: Path, limit: int | None = None) -> str:
+    """Прочитать обычный UTF-8 operator-конфиг без следования симлинку."""
+    if limit is None:
+        limit = MAX_CONFIG_BYTES
+    fd = os.open(
+        path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > limit:
+            raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > limit:
+        raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+    return raw.decode("utf-8")
 _CHAIN_NVIDIA = "nvidia"
 # subq = base (ключ 1), subq-<n> = номерной ключ семейства.
 _CHAIN_SUBQ_RE = re.compile(r"subq(?:-([0-9]+))?$")
@@ -319,7 +354,7 @@ def main() -> int:
     args = parser.parse_args()
     if (args.queue is None) == (args.chain is None):
         parser.error("exactly one of --queue or --chain is required")
-    config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
+    config = yaml.safe_load(_read_config_text(Path(args.config))) or {}
     target_queue = "service" if args.chain == "review" else args.queue
     secrets = bounded_secret_values(os.environ, config, queue=target_queue)
     if args.chain == "review":

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -716,6 +717,67 @@ class Harness2ModuleTest(unittest.TestCase):
             issubclass(harness2_review.Harness2Error, meta_review.ReviewError)
         )
 
+
+class Harness2PromptBoundsTest(unittest.TestCase):
+    """Bounded чтение prompt-файлов схемы: oversize/симлинк — Harness2Error."""
+
+    def test_at_limit_prompt_is_byte_identical(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "strategy_focused.md"
+            content = "a" * 64
+            path.write_text(content, encoding="utf-8")
+            with mock.patch.object(
+                harness2_review, "MAX_PROMPT_FILE_BYTES", 64
+            ), mock.patch.object(
+                harness2_review, "STRATEGY_PROMPT_DIR", Path(tmp)
+            ):
+                self.assertEqual(
+                    harness2_review.load_strategy_suffix("focused"), content
+                )
+
+    def test_oversized_strategy_prompt_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "strategy_focused.md").write_text(
+                "a" * 65, encoding="utf-8"
+            )
+            with mock.patch.object(
+                harness2_review, "MAX_PROMPT_FILE_BYTES", 64
+            ), mock.patch.object(
+                harness2_review, "STRATEGY_PROMPT_DIR", Path(tmp)
+            ):
+                with self.assertRaisesRegex(
+                    harness2_review.Harness2Error,
+                    "cannot read strategy file strategy_focused.md",
+                ):
+                    harness2_review.load_strategy_suffix("focused")
+
+    def test_symlink_strategy_prompt_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real.md"
+            real.write_text("secret prompt", encoding="utf-8")
+            link = Path(tmp) / "strategy_focused.md"
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with mock.patch.object(
+                harness2_review, "STRATEGY_PROMPT_DIR", Path(tmp)
+            ):
+                with self.assertRaises(harness2_review.Harness2Error):
+                    harness2_review.load_strategy_suffix("focused")
+
+    def test_oversized_assembler_prompt_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "meta_review_assembler_prompt.md"
+            path.write_text("a" * 65, encoding="utf-8")
+            with mock.patch.object(
+                harness2_review, "MAX_PROMPT_FILE_BYTES", 64
+            ), mock.patch.object(
+                harness2_review, "ASSEMBLER_PROMPT_PATH", path
+            ):
+                # Прежний read_text поднимал OSError; форма сохранена.
+                with self.assertRaisesRegex(OSError, "exceeds"):
+                    harness2_review.build_assembler_prompt("base", [])
 
 if __name__ == "__main__":
     unittest.main()

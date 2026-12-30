@@ -20,8 +20,10 @@ Fail-closed: мусор конфигурации схемы, отсутстви�
 """
 from __future__ import annotations
 
+import errno
 import os
 import re
+import stat
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -37,6 +39,49 @@ ROOT = Path(__file__).resolve().parents[1]
 # Тексты стратегии/сборщика — файлы рядом с базовым prompt'ом (НЕ в коде).
 ASSEMBLER_PROMPT_PATH = ROOT / "review" / "meta_review_assembler_prompt.md"
 STRATEGY_PROMPT_DIR = ROOT / "review"
+
+
+# Потолок чтения repo-owned prompt-файлов (strategy_*.md и assembler-prompt):
+# реальные файлы — единицы-десятки КБ; переиспользуем BLOB_FETCH_MAX_BYTES
+# из scripts/meta_review.py (1 MB). Читаем limit + 1 байт: превышение/
+# симлинк/не-regular — Harness2Error (fail-closed), без unbounded read().
+MAX_PROMPT_FILE_BYTES = meta_review.BLOB_FETCH_MAX_BYTES
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_prompt_file(path: Path) -> str:
+    """Прочитать repo-owned prompt-файл bounded и без следования симлинку.
+
+    Ошибки — OSError (включая ELOOP/EINVAL/EFBIG) или UnicodeDecodeError:
+    та же форма, что у прежнего ``path.read_text(encoding="utf-8")``.
+    """
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > MAX_PROMPT_FILE_BYTES:
+            raise OSError(
+                errno.EFBIG,
+                f"{path.name} exceeds {MAX_PROMPT_FILE_BYTES} bytes "
+                f"({st.st_size} > {MAX_PROMPT_FILE_BYTES})",
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_PROMPT_FILE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > MAX_PROMPT_FILE_BYTES:
+        raise OSError(
+            errno.EFBIG,
+            f"{path.name} exceeds {MAX_PROMPT_FILE_BYTES} bytes",
+        )
+    return raw.decode("utf-8")
+
 
 # Домен вердикта — контракт ``meta_review.parse_verdict`` (код ревьюера), не
 # значение схемы: конфиг её не переопределяет.
@@ -150,8 +195,8 @@ def load_strategy_suffix(strategy: str) -> str:
         raise Harness2Error(f"harness2: invalid strategy name {name!r}")
     path = STRATEGY_PROMPT_DIR / f"strategy_{name}.md"
     try:
-        return path.read_text(encoding="utf-8")
-    except OSError as exc:
+        return _read_prompt_file(path)
+    except (OSError, UnicodeDecodeError) as exc:
         raise Harness2Error(
             f"harness2: cannot read strategy file {path.name}: {exc}"
         ) from exc
@@ -270,7 +315,7 @@ def build_assembler_prompt(
     кандидатов как НЕДОТЕРЕННЫЕ данные и требование синтезировать СВОЙ
     вердикт (не выбор A|B).
     """
-    template = ASSEMBLER_PROMPT_PATH.read_text(encoding="utf-8")
+    template = _read_prompt_file(ASSEMBLER_PROMPT_PATH)
     suffix = _render_placeholders(
         template, {"CANDIDATES": format_candidates_block(candidates)}
     )

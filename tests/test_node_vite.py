@@ -132,5 +132,50 @@ class NodeViteProfileTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
+class PackageMetadataBoundsTest(unittest.TestCase):
+    """Bounded чтение package.json: oversize/симлинк — RuntimeError."""
+
+    def test_at_limit_package_is_accepted(self) -> None:
+        import unittest.mock as mock
+        from scripts import node_vite
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = json.dumps({"dependencies": {"vite": "x"}})
+            (root / "package.json").write_text(raw, encoding="utf-8")
+            with mock.patch.object(
+                node_vite, "MAX_PACKAGE_JSON_BYTES", len(raw)
+            ):
+                data = node_vite.package_metadata(root)
+            self.assertEqual(data, {"dependencies": {"vite": "x"}})
+
+    def test_oversized_package_json_is_runtime_error(self) -> None:
+        import unittest.mock as mock
+        from scripts import node_vite
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = json.dumps({"dependencies": {"vite": "x"}})
+            (root / "package.json").write_text(raw, encoding="utf-8")
+            with mock.patch.object(
+                node_vite, "MAX_PACKAGE_JSON_BYTES", len(raw) - 1
+            ):
+                with self.assertRaisesRegex(RuntimeError, "not valid JSON"):
+                    node_vite.package_metadata(root)
+
+    def test_symlink_package_json_is_runtime_error(self) -> None:
+        from scripts import node_vite
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real.json"
+            real.write_text('{"dependencies": {"vite": "x"}}', encoding="utf-8")
+            try:
+                (root / "package.json").symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with self.assertRaisesRegex(RuntimeError, "not valid JSON"):
+                node_vite.package_metadata(root)
+
 if __name__ == "__main__":
     unittest.main()

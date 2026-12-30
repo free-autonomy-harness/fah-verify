@@ -6289,6 +6289,37 @@ class MetaReviewStreamsTest(SingleCallReviewTestCase):
         self.assertIsNone(result["model_attempts"][0]["stream"])
 
 
+class PromptReadBoundsTest(unittest.TestCase):
+    """Bounded чтение prompt-шаблонов: oversize/симлинк — OSError (fail-closed)."""
+
+    def test_at_limit_prompt_is_byte_identical(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "meta_review_prompt.md"
+            content = "a" * 64
+            path.write_text(content, encoding="utf-8")
+            with mock.patch.object(meta_review, "MAX_PROMPT_FILE_BYTES", 64):
+                self.assertEqual(meta_review._read_prompt_file(path), content)
+
+    def test_oversized_prompt_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "meta_review_prompt.md"
+            path.write_text("a" * 65, encoding="utf-8")
+            with mock.patch.object(meta_review, "MAX_PROMPT_FILE_BYTES", 64):
+                with self.assertRaisesRegex(OSError, "exceeds"):
+                    meta_review._read_prompt_file(path)
+
+    def test_symlink_prompt_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real.md"
+            real.write_text("prompt", encoding="utf-8")
+            link = Path(tmp) / "meta_review_prompt.md"
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with self.assertRaises(OSError):
+                meta_review._read_prompt_file(link)
+
 if __name__ == "__main__":
     unittest.main()
 
