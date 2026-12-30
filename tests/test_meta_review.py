@@ -6081,7 +6081,9 @@ class MetaReviewStreamsTest(SingleCallReviewTestCase):
         self.assertEqual(result["verdict"], "approve")
         self.assertEqual(result["conclusion"], "success")
         self.assertEqual(result["stream"], 1)
-        self.assertEqual(result["stream_chain"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(
+            result["stream_chain"], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        )
         self.assertEqual(result["verdict_stream"], 2)
         self.assertEqual(
             [(a["stream"], a["model"], a["ok"]) for a in result["model_attempts"]],
@@ -6106,7 +6108,9 @@ class MetaReviewStreamsTest(SingleCallReviewTestCase):
         result = self._review(llm, stream=2)
         self.assertEqual(calls, [self.NEMOTRON] * 3)
         self.assertEqual(result["stream"], 2)
-        self.assertEqual(result["stream_chain"], [2, 1, 3, 4, 5, 6])
+        self.assertEqual(
+            result["stream_chain"], [2, 1, 3, 4, 5, 6, 7, 8, 9, 10]
+        )
         self.assertEqual(result["verdict_stream"], 1)
 
     def test_failover_between_streams_is_ordered(self) -> None:
@@ -6119,7 +6123,9 @@ class MetaReviewStreamsTest(SingleCallReviewTestCase):
         result = self._review(llm, stream=1)
         self.assertEqual(calls, [self.NEMOTRON] * 5)
         self.assertEqual(result["stream"], 1)
-        self.assertEqual(result["stream_chain"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(
+            result["stream_chain"], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        )
         self.assertEqual(result["verdict_stream"], 3)
         self.assertEqual(
             [a["stream"] for a in result["model_attempts"]],
@@ -6135,7 +6141,9 @@ class MetaReviewStreamsTest(SingleCallReviewTestCase):
         result = self._review(llm, stream=3)
         self.assertEqual(calls, [self.NEMOTRON] * 3)
         self.assertEqual(result["stream"], 3)
-        self.assertEqual(result["stream_chain"], [3, 1, 2, 4, 5, 6])
+        self.assertEqual(
+            result["stream_chain"], [3, 1, 2, 4, 5, 6, 7, 8, 9, 10]
+        )
 
     def test_explicit_fallback_streams_override(self) -> None:
         # Явный fallback-список сохраняет порядок: 1 → 3.
@@ -6175,11 +6183,11 @@ class MetaReviewStreamsTest(SingleCallReviewTestCase):
         # Неизвестный номер потока — fail-closed конфигурация: ни одного
         # вызова LLM, verdict unavailable (не reject, не approve).
         llm, calls = self._llm({})
-        result = self._review(llm, stream=7)
+        result = self._review(llm, stream=11)
         self.assertEqual(calls, [])
         self.assertEqual(result["verdict"], "unavailable")
         self.assertEqual(result["conclusion"], "failure")
-        self.assertIn("unknown primary review stream 7", result["reasons"][0])
+        self.assertIn("unknown primary review stream 11", result["reasons"][0])
         self.assertEqual(result["model_attempts"], [])
 
     def test_garbage_streams_env_fails_closed_without_llm(self) -> None:
@@ -6977,7 +6985,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 NEMOTRON: meta_review.NvidiaHTTPError(429, "rate limited"),
                 FREE: meta_review.NvidiaHTTPError(429, "rate limited"),
             },
-            "calls": (NEMOTRON,) * 4 + (FREE, NEMOTRON),
+            "calls": (NEMOTRON,) * 4 + (FREE,) + (NEMOTRON,) * 5,
             "attempts": (
                 (1, NEMOTRON, 1, False, "http_429"),
                 (2, NEMOTRON, 1, False, "http_429"),
@@ -6985,10 +6993,14 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
                 (4, NEMOTRON, 1, False, "http_429"),
                 (5, FREE, 1, False, "http_429"),
                 (6, NEMOTRON, 1, False, "http_429"),
+                (7, NEMOTRON, 1, False, "http_429"),
+                (8, NEMOTRON, 1, False, "http_429"),
+                (9, NEMOTRON, 1, False, "http_429"),
+                (10, NEMOTRON, 1, False, "http_429"),
             ),
             "failover": True,
             "verdict": "unavailable",
-            "reason": "streams [1, 2, 3, 4, 5, 6]",
+            "reason": "streams [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]",
         },
     )
 

@@ -198,7 +198,7 @@ class Harness2InvalidSectionTest(unittest.TestCase):
             ("candidate_streams", [1, 99]),
             ("candidate_streams", [42]),
             ("assembler_stream", 99),
-            ("assembler_stream", 7),
+            ("assembler_stream", 11),
         ):
             with self.subTest(field=field, value=value):
                 section = {**_good_section(), field: value}

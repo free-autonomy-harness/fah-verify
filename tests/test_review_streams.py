@@ -129,7 +129,9 @@ class StreamAnchorTest(unittest.TestCase):
             ]
             + [
                 (5, ["freellmapi/auto"]),
-                (6, active_chain),
+            ]
+            + [
+                (stream_id, active_chain) for stream_id in (6, 7, 8, 9, 10)
             ],
         )
         for key in STREAM_ANCHOR:
@@ -162,7 +164,11 @@ class DefaultStreamsTest(unittest.TestCase):
         # freellmapi/auto. glm в потоках не используется (запрет glm для
         # OpenCode-субагентов остаётся, это другой контур). Потоки 1–3 и 6
         # объявлены с REVIEW_API_KEY, поток 4 — с NVIDIA_API_KEY_2
-        # (lease/ёмкость), поток 5 — с FREELLMAPI_KEY. Список декларативен
+        # (lease/ёмкость), поток 5 — с FREELLMAPI_KEY. Решение владельца
+        # 2026-12-31: одновременность NVIDIA на ключ расширена до 10
+        # потоков (= _MAX_STREAMS_CAP в scripts/meta_review.py) — потоки
+        # 7–10 это слоты одновременности на том же REVIEW_API_KEY (lease),
+        # модель та же: ёмкость ограничивает ключ. Список декларативен
         # (fah.config.yml), в коде числа потоков нет.
         active_chain = ("nvidia/nemotron-3-ultra-550b-a55b",)
         self.assertEqual(
@@ -190,11 +196,31 @@ class DefaultStreamsTest(unittest.TestCase):
                     models=active_chain,
                     key_env="REVIEW_API_KEY",
                 ),
+                ReviewStream(
+                    stream_id=7,
+                    models=active_chain,
+                    key_env="REVIEW_API_KEY",
+                ),
+                ReviewStream(
+                    stream_id=8,
+                    models=active_chain,
+                    key_env="REVIEW_API_KEY",
+                ),
+                ReviewStream(
+                    stream_id=9,
+                    models=active_chain,
+                    key_env="REVIEW_API_KEY",
+                ),
+                ReviewStream(
+                    stream_id=10,
+                    models=active_chain,
+                    key_env="REVIEW_API_KEY",
+                ),
             ),
         )
 
     def test_single_nvidia_model_and_freellmapi_order(self) -> None:
-        # Владелец 2026-12-22: все NVIDIA-потоки (1–4 и 6) на одной
+        # Владелец 2026-12-22: все NVIDIA-потоки (1–4 и 6–10) на одной
         # Nemotron; поток 5 freellmapi остаётся пятым. glm/inkling/minimax
         # в потоках больше нет. Запрет glm для OpenCode-субагентов не
         # ослабляется: это отдельный контур, потоков fah-verify он не
@@ -209,15 +235,21 @@ class DefaultStreamsTest(unittest.TestCase):
                 "freellmapi/auto",
             },
         )
-        self.assertEqual([stream.stream_id for stream in streams], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(
+            [stream.stream_id for stream in streams], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        )
         self.assertEqual(streams[4].models, ("freellmapi/auto",))
         self.assertEqual(streams[4].key_env, "FREELLMAPI_KEY")
-        # NVIDIA-потоки 1–4 и 6 несут только Nemotron.
-        for index in (0, 1, 2, 3, 5):
+        # NVIDIA-потоки 1–4 и 6–10 несут только Nemotron.
+        for index in (0, 1, 2, 3, 5, 6, 7, 8, 9):
             self.assertEqual(
                 streams[index].models,
                 ("nvidia/nemotron-3-ultra-550b-a55b",),
             )
+        # Потоки 1–3 и 6–10 делят REVIEW_API_KEY; поток 4 — NVIDIA_API_KEY_2.
+        for index in (0, 1, 2, 5, 6, 7, 8, 9):
+            self.assertEqual(streams[index].key_env, "REVIEW_API_KEY")
+        self.assertEqual(streams[3].key_env, "NVIDIA_API_KEY_2")
         for replaced in (
             "z-ai/glm-5.3-flash",
             "minimaxai/minimax-m3.1-flash",
@@ -441,9 +473,9 @@ class SelectStreamTest(unittest.TestCase):
         # Канон UVA-12: исчерпание всех потоков = явная ошибка, а не
         # общий занятый поток (никаких shared).
         with self.assertRaises(StreamCapacityError) as ctx:
-            select_stream({1, 2, 3, 4, 5, 6})
+            select_stream({1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
         self.assertIn("all review streams are busy", str(ctx.exception))
-        self.assertIn("[1, 2, 3, 4, 5, 6]", str(ctx.exception))
+        self.assertIn("[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]", str(ctx.exception))
 
     def test_busy_ids_validated(self) -> None:
         with self.assertRaises(StreamConfigError):
@@ -550,12 +582,38 @@ class ParseStreamIdsTest(unittest.TestCase):
 
 class OrderedStreamIdsTest(unittest.TestCase):
     def test_default_fallbacks_are_other_streams_ascending(self) -> None:
-        self.assertEqual(ordered_stream_ids(1), [1, 2, 3, 4, 5, 6])
-        self.assertEqual(ordered_stream_ids(2), [2, 1, 3, 4, 5, 6])
-        self.assertEqual(ordered_stream_ids(3), [3, 1, 2, 4, 5, 6])
-        self.assertEqual(ordered_stream_ids(4), [4, 1, 2, 3, 5, 6])
-        self.assertEqual(ordered_stream_ids(5), [5, 1, 2, 3, 4, 6])
-        self.assertEqual(ordered_stream_ids(6), [6, 1, 2, 3, 4, 5])
+        # 10 потоков (решение владельца 2026-12-31): primary + остальные
+        # по возрастанию номеров.
+        self.assertEqual(
+            ordered_stream_ids(1), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        )
+        self.assertEqual(
+            ordered_stream_ids(2), [2, 1, 3, 4, 5, 6, 7, 8, 9, 10]
+        )
+        self.assertEqual(
+            ordered_stream_ids(3), [3, 1, 2, 4, 5, 6, 7, 8, 9, 10]
+        )
+        self.assertEqual(
+            ordered_stream_ids(4), [4, 1, 2, 3, 5, 6, 7, 8, 9, 10]
+        )
+        self.assertEqual(
+            ordered_stream_ids(5), [5, 1, 2, 3, 4, 6, 7, 8, 9, 10]
+        )
+        self.assertEqual(
+            ordered_stream_ids(6), [6, 1, 2, 3, 4, 5, 7, 8, 9, 10]
+        )
+        self.assertEqual(
+            ordered_stream_ids(7), [7, 1, 2, 3, 4, 5, 6, 8, 9, 10]
+        )
+        self.assertEqual(
+            ordered_stream_ids(8), [8, 1, 2, 3, 4, 5, 6, 7, 9, 10]
+        )
+        self.assertEqual(
+            ordered_stream_ids(9), [9, 1, 2, 3, 4, 5, 6, 7, 8, 10]
+        )
+        self.assertEqual(
+            ordered_stream_ids(10), [10, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        )
 
     def test_explicit_fallback_order_preserved(self) -> None:
         self.assertEqual(ordered_stream_ids(1, [3, 2]), [1, 3, 2])
@@ -563,11 +621,11 @@ class OrderedStreamIdsTest(unittest.TestCase):
 
     def test_unknown_streams_fail_closed(self) -> None:
         with self.assertRaises(StreamConfigError):
-            ordered_stream_ids(7)
+            ordered_stream_ids(11)
         with self.assertRaises(StreamConfigError):
-            ordered_stream_ids(1, [9])
+            ordered_stream_ids(1, [11])
         with self.assertRaises(StreamConfigError):
-            stream_by_id(default_streams(), 9)
+            stream_by_id(default_streams(), 11)
 
 
 class ParseLeasesTest(unittest.TestCase):
@@ -748,7 +806,7 @@ class SelectReviewStreamTest(unittest.TestCase):
                 "stream_source": "computed",
                 "key_env": "REVIEW_API_KEY",
                 "busy_stream_ids": [],
-                "fallback_streams": "2,3,4,5,6",
+                "fallback_streams": "2,3,4,5,6,7,8,9,10",
             },
         )
 
@@ -780,11 +838,13 @@ class SelectReviewStreamTest(unittest.TestCase):
     def test_all_busy_is_explicit_capacity_error(self) -> None:
         with self.assertRaises(StreamCapacityError):
             select_review_stream(
-                payload_stream=None, busy_stream_ids={1, 2, 3, 4, 5, 6}
+                payload_stream=None,
+                busy_stream_ids={1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
             )
         with self.assertRaises(StreamCapacityError):
             select_review_stream(
-                payload_stream=1, busy_stream_ids={1, 2, 3, 4, 5, 6}
+                payload_stream=1,
+                busy_stream_ids={1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
             )
 
     def test_unknown_payload_stream_fails_closed(self) -> None:
@@ -803,7 +863,7 @@ class SelectReviewStreamTest(unittest.TestCase):
         self.assertEqual(selection["stream_source"], "forced")
         # key_env форсированного потока управляет стартом роутера.
         self.assertEqual(selection["key_env"], "FREELLMAPI_KEY")
-        self.assertEqual(selection["fallback_streams"], "1,2,3,4,6")
+        self.assertEqual(selection["fallback_streams"], "1,2,3,4,6,7,8,9,10")
 
     def test_force_stream_wins_over_payload_preference(self) -> None:
         selection = select_review_stream(
