@@ -14,17 +14,35 @@ from typing import Any
 REQUIRED_SCRIPTS = ("typecheck", "build")
 
 
+def _dependencies(package: dict[str, Any]) -> dict[str, Any]:
+    """dependencies/devDependencies как отображение (или пустое)."""
+    merged: dict[str, Any] = {}
+    for field in ("dependencies", "devDependencies"):
+        block = package.get(field)
+        if block is None:
+            continue
+        if not isinstance(block, dict):
+            raise RuntimeError(f"package.json {field} must be an object")
+        merged.update(block)
+    return merged
+
+
 def package_metadata(workdir: Path) -> dict[str, Any] | None:
     path = workdir / "package.json"
     if not path.exists():
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        # ValueError покрывает JSONDecodeError и int-лимит (огромное число),
+        # RecursionError — глубокую вложенность: доменная ошибка, не
+        # трейсбек при определении режима.
+        raise RuntimeError(
+            f"package.json is not valid JSON: {type(exc).__name__}"
+        ) from exc
     if not isinstance(data, dict):
         raise RuntimeError("package.json must be an object")
-    deps = {
-        **(data.get("dependencies") or {}),
-        **(data.get("devDependencies") or {}),
-    }
+    deps = _dependencies(data)
     is_vite = "vite" in deps or any(
         (workdir / name).exists()
         for name in ("vite.config.ts", "vite.config.js", "vite.config.mts", "vite.config.mjs")
@@ -65,10 +83,7 @@ def discover_checks(workdir: Path, target_repo: str) -> list[dict[str, Any]]:
     )
     if not str(scripts.get(test_script) or "").strip():
         raise RuntimeError("node-app profile requires npm script test:coverage or test")
-    dependencies = {
-        **(package.get("dependencies") or {}),
-        **(package.get("devDependencies") or {}),
-    }
+    dependencies = _dependencies(package)
     if "@playwright/test" not in dependencies:
         raise RuntimeError("node-app profile requires @playwright/test for independent browser smoke")
 

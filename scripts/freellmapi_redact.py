@@ -98,16 +98,32 @@ def named_secrets(base: str, env_file: str) -> dict[str, str]:
     if raw_config:
         try:
             config = json.loads(raw_config)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise SourceUnavailable("config.json is not valid JSON") from exc
         if not isinstance(config, dict):
             raise SourceUnavailable("config.json is not a JSON object")
     else:
         config = {}
-    admin = (config.get("admin") or {}).get("password")
+    # Форма секций config.json — часть контракта источников секретов:
+    # неожиданный тип (строка/число вместо объекта admin или вместо списка
+    # keys) молча терял бы пароль/ключи и пропускал сырьё в артефакт
+    # (--scan назвал бы его clean). Fail-closed, а не AttributeError/тихий
+    # пропуск.
+    # Отсутствие ключа (None) — пустая секция; любой другой falsy-тип
+    # (admin=[], admin="", keys={}, keys="") — невалидная форма, не тихий
+    # пропуск.
+    raw_admin = config.get("admin")
+    admin_block = {} if raw_admin is None else raw_admin
+    if not isinstance(admin_block, dict):
+        raise SourceUnavailable("config.json admin is not a JSON object")
+    admin = admin_block.get("password")
     if admin:
         named["admin_password"] = str(admin)
-    for i, item in enumerate(config.get("keys") or []):
+    raw_keys = config.get("keys")
+    keys_block = [] if raw_keys is None else raw_keys
+    if not isinstance(keys_block, list):
+        raise SourceUnavailable("config.json keys is not a JSON list")
+    for i, item in enumerate(keys_block):
         if isinstance(item, dict) and item.get("key"):
             named["config_key_%d" % i] = str(item["key"])
     for line in _read(env_file).splitlines():
