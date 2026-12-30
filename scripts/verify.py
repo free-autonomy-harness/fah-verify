@@ -43,6 +43,7 @@ if str(ROOT) not in sys.path:
 from scripts.node_vite import live_browser_check  # noqa: E402
 from scripts.profiles import (  # noqa: E402
     APP,
+    GIT_NO_REPO_HOOKS_ARGS,
     MODE_TO_PROFILE,
     SITE,
     mode_checks,
@@ -551,8 +552,16 @@ def _git_index_tree(work: Path) -> str:
     if not (work / ".git").exists():
         return ""
     try:
+        # .git/config недоверенного workdir'а может задать core.fsmonitor
+        # hook: git исполняет его и для write-tree, а hook способен подменить
+        # index так, что снимок индекса до/после проверок совпадёт.
         proc = subprocess.run(
-            ["git", "-C", str(work), "write-tree"],
+            [
+                "git",
+                *GIT_NO_REPO_HOOKS_ARGS,
+                "-C", str(work),
+                "write-tree",
+            ],
             text=True,
             capture_output=True,
             timeout=30,
