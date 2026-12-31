@@ -1352,5 +1352,63 @@ class ProfilesP3AuditTest(unittest.TestCase):
             self.assertNotIn("outside.txt", proc.stdout + proc.stderr)
 
 
+class ProfilesBoundedReadTest(unittest.TestCase):
+    """Bounded чтение checkout-файлов profiles: oversize/симлинк — fail-closed."""
+
+    def test_package_oversized_is_invalid_package_json(self) -> None:
+        from unittest import mock as _mock
+        from scripts import profiles as profiles_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = json.dumps({"dependencies": {"vite": "x"}})
+            (root / "package.json").write_text(raw, encoding="utf-8")
+            with _mock.patch.object(
+                profiles_module, "MAX_PACKAGE_JSON_BYTES", len(raw) - 1
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "cannot detect verification mode"
+                ):
+                    detect_profile(root)
+
+    def test_package_symlink_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real.json"
+            real.write_text('{"dependencies": {"vite": "x"}}', encoding="utf-8")
+            try:
+                (root / "package.json").symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot detect verification mode"
+            ):
+                detect_profile(root)
+
+    def test_bot_scan_skips_oversized_and_symlink_files(self) -> None:
+        from unittest import mock as _mock
+        from scripts import profiles as profiles_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+            (root / "huge.py").write_text(
+                "TELEGRAM_BOT_TOKEN = 'x'\n" + "x" * 100, encoding="utf-8"
+            )
+            outside_dir = Path(tmp) / "outside"
+            outside_dir.mkdir()
+            outside = outside_dir / "outside.py"
+            outside.write_text("TELEGRAM_BOT_TOKEN = 'x'\n", encoding="utf-8")
+            try:
+                (root / "linked.py").symlink_to(outside)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with _mock.patch.object(
+                profiles_module, "MAX_BOT_SCAN_FILE_BYTES", 50
+            ):
+                self.assertFalse(profiles_module._has_bot_markers(root))
+
 if __name__ == "__main__":
     unittest.main()

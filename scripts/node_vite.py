@@ -6,12 +6,44 @@ auto-detect живут в `scripts/profiles.py`, здесь — сами ком�
 """
 from __future__ import annotations
 
+import errno
 import json
+import os
 import shlex
+import stat
 from pathlib import Path
 from typing import Any
 
 REQUIRED_SCRIPTS = ("typecheck", "build")
+# Потолок чтения package.json из недоверенного checkout'а: 4 MiB выровнен с
+# MAX_RESPONSE_BYTES из scripts/stream_lease.py. Читаем limit + 1 байт;
+# превышение/симлинк/не-regular — OSError (существующий путь
+# "package.json is not valid JSON: ..."), не unbounded read().
+MAX_PACKAGE_JSON_BYTES = 4 * 1024 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_package_json(path: Path, limit: int) -> str:
+    """Прочитать обычный package.json без следования симлинку, <= limit байт."""
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > limit:
+            raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > limit:
+        raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+    return raw.decode("utf-8")
 
 
 def _dependencies(package: dict[str, Any]) -> dict[str, Any]:
@@ -32,7 +64,7 @@ def package_metadata(workdir: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_package_json(path, MAX_PACKAGE_JSON_BYTES))
     except (OSError, ValueError, RecursionError) as exc:
         # ValueError покрывает JSONDecodeError и int-лимит (огромное число),
         # RecursionError — глубокую вложенность: доменная ошибка, не

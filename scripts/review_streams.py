@@ -76,10 +76,12 @@ Fail-closed: невалидный конфиг (дубликаты, мусорн
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -123,6 +125,35 @@ _STREAMS_ENV = "REVIEW_STREAMS"
 # ключей. Путь от файла модуля, а не от cwd: тесты и workflow не зависят
 # от рабочей директории.
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "fah.config.yml"
+# Потолок чтения декларативного fah.config.yml: реальный файл ~10 КБ; 256 КиБ
+# с большим запасом выровнен с MAX_MANIFEST_BYTES из module_manifest.py
+# ядра (YAML-манифесты). Читаем limit + 1 байт; превышение/симлинк/
+# не-regular — StreamConfigError (fail-closed).
+MAX_CONFIG_BYTES = 256 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_config_text(path: Path, limit: int) -> str:
+    """Прочитать обычный UTF-8 файл конфига без следования симлинку."""
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > limit:
+            raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > limit:
+        raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+    return raw.decode("utf-8")
 # Явное env-имя ключа: ASCII uppercase + цифры/подчёркивания. Мусорные
 # имена в конфиге потока — fail-closed (это явная настройка, а не discovery).
 _KEY_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -1010,8 +1041,8 @@ def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     """
     config_path = Path(path) if path is not None else CONFIG_PATH
     try:
-        text = config_path.read_text(encoding="utf-8")
-    except OSError as exc:
+        text = _read_config_text(config_path, MAX_CONFIG_BYTES)
+    except (OSError, UnicodeDecodeError) as exc:
         raise StreamConfigError(
             f"cannot read declarative config {config_path}: {exc}"
         ) from exc

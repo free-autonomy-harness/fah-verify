@@ -63,6 +63,7 @@ from __future__ import annotations
 import argparse
 import base64
 import difflib
+import errno
 import http.client
 import inspect
 import json
@@ -70,6 +71,7 @@ import os
 import random
 import re
 import socket
+import stat
 import sys
 import time
 import urllib.error
@@ -281,6 +283,44 @@ BLOB_INFO_CONTEXT_LINES = 40
 # к preview-строкам base/head, с маркером «… (+N chars)» вместо остатка.
 BLOB_INFO_LINE_MAX_CHARS = 300
 MAX_FORCED_CHUNKS = _MAX_CHUNKS_CAP
+# Потолок чтения repo-owned prompt-шаблонов review/*.md (meta/kernel/
+# target-register/manual-channel): файлы — единицы-десятки КБ; cap выровнен
+# с BLOB_FETCH_MAX_BYTES выше. Читаем limit + 1 байт; превышение/симлинк/
+# не-regular — OSError (тот же путь, что прежний read_text), без unbounded
+# read().
+MAX_PROMPT_FILE_BYTES = BLOB_FETCH_MAX_BYTES
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _read_prompt_file(path: Path) -> str:
+    """Прочитать repo-owned prompt-файл bounded и без следования симлинку."""
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > MAX_PROMPT_FILE_BYTES:
+            raise OSError(
+                errno.EFBIG,
+                f"{path.name} exceeds {MAX_PROMPT_FILE_BYTES} bytes",
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_PROMPT_FILE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > MAX_PROMPT_FILE_BYTES:
+        raise OSError(
+            errno.EFBIG,
+            f"{path.name} exceeds {MAX_PROMPT_FILE_BYTES} bytes",
+        )
+    return raw.decode("utf-8")
+
+
 # Файловая секция unified diff'а начинается строкой ``diff --git ``. Якорь
 # на начало строки обязателен: в hunk-контенте такая строка всегда имеет
 # префикс ' ', '+' или '-'.
@@ -5538,7 +5578,7 @@ def review_pull(
             template = (
                 prompt_template
                 if prompt_template is not None
-                else TARGET_REGISTER_PROMPT_PATH.read_text(encoding="utf-8")
+                else _read_prompt_file(TARGET_REGISTER_PROMPT_PATH)
             )
             prompt = build_target_register_prompt(
                 template,
@@ -5601,7 +5641,7 @@ def review_pull(
             template = (
                 prompt_template
                 if prompt_template is not None
-                else KERNEL_PROMPT_PATH.read_text(encoding="utf-8")
+                else _read_prompt_file(KERNEL_PROMPT_PATH)
             )
             prompt = build_kernel_prompt(
                 template,
@@ -5700,7 +5740,7 @@ def review_pull(
             template = (
                 prompt_template
                 if prompt_template is not None
-                else MANUAL_CHANNEL_PROMPT_PATH.read_text(encoding="utf-8")
+                else _read_prompt_file(MANUAL_CHANNEL_PROMPT_PATH)
             )
             prompt = build_manual_channel_prompt(
                 template,
@@ -5757,7 +5797,7 @@ def review_pull(
             template = (
                 prompt_template
                 if prompt_template is not None
-                else PROMPT_PATH.read_text(encoding="utf-8")
+                else _read_prompt_file(PROMPT_PATH)
             )
             prompt = build_prompt(
                 template,
