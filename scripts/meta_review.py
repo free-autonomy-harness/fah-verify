@@ -89,6 +89,45 @@ import review_streams  # noqa: E402
 from review_streams import StreamConfigError  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# Cross-origin redirect с Bearer-токеном (GH_TOKEN / ключ ревьюера) не должен
+# уходить на чужой хост: свой HTTPRedirectHandler снимает/блокирует редирект
+# при смене origin (scheme, hostname, effective port). Тесты подменяют
+# ``urllib.request.urlopen`` — уважаем подмену, иначе идём через opener.
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return ("", "", None)
+    scheme = parts.scheme.lower()
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return (scheme, (parts.hostname or "").lower(), port)
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if _origin(resolved) != _origin(req.full_url):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler())
+
+
+def _urlopen(request: urllib.request.Request, *, timeout: float):
+    urlopen = urllib.request.urlopen
+    if urlopen is not _STDLIB_URLOPEN:
+        return urlopen(request, timeout=timeout)
+    return _HTTP_OPENER.open(request, timeout=timeout)
 PROMPT_PATH = ROOT / "review" / "meta_review_prompt.md"
 KERNEL_PROMPT_PATH = ROOT / "review" / "kernel_review_prompt.md"
 TARGET_REGISTER_PROMPT_PATH = ROOT / "review" / "target_register_review_prompt.md"
@@ -404,7 +443,7 @@ class GitHub:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=API_TIMEOUT) as resp:
+            with _urlopen(req, timeout=API_TIMEOUT) as resp:
                 payload = resp.read()
         except urllib.error.HTTPError as exc:
             raise GitHubError(
@@ -418,7 +457,7 @@ class GitHub:
             return None
         try:
             return json.loads(payload)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             if allow_invalid_json:
                 # HTTP-ответ уже успешен (2xx): непарсимое тело (прокси,
                 # шлюз) не делаем ошибкой запроса — иначе вызывающий решит,
@@ -712,7 +751,12 @@ def details_url_matches(url: str, verify_repo: str) -> bool:
     if not parsed.path.startswith(prefix):
         return False
     run_id = parsed.path[len(prefix) :]
-    return bool(run_id) and run_id.isdigit() and int(run_id) > 0
+    if not (run_id and run_id.isascii() and run_id.isdigit()):
+        return False
+    try:
+        return int(run_id) > 0
+    except ValueError:
+        return False
 
 
 def review_reuse_decision(
@@ -1416,9 +1460,16 @@ def _parse_issue_body_refs(body: str) -> list[tuple[str, int]]:
     seen: set[tuple[str, int]] = set()
 
     def add(name: str, raw_number: str) -> None:
-        number = int(raw_number)
+        if not (raw_number.isascii() and raw_number.isdigit()):
+            raise ReviewError(f"invalid issue reference {name}#{raw_number[:32]}")
+        try:
+            number = int(raw_number)
+        except ValueError:
+            raise ReviewError(
+                f"invalid issue reference {name}#{raw_number[:32]}"
+            ) from None
         if number <= 0:
-            raise ReviewError(f"invalid issue reference {name}#{raw_number}")
+            raise ReviewError(f"invalid issue reference {name}#{raw_number[:32]}")
         key = (name.casefold(), number)
         if key not in seen:
             seen.add(key)
@@ -1433,11 +1484,18 @@ def _parse_issue_body_refs(body: str) -> list[tuple[str, int]]:
 
 def _parse_issue_body_shorthand(body: str) -> set[int]:
     """Shorthand ``#N`` (репозиторий PR): ноль не issue, отбрасывается."""
-    return {
-        number
-        for match in _ISSUE_HASH_RE.finditer(body)
-        if (number := int(match.group(1))) > 0
-    }
+    numbers: set[int] = set()
+    for match in _ISSUE_HASH_RE.finditer(body):
+        raw = match.group(1)
+        if not (raw.isascii() and raw.isdigit()) or len(raw) > 18:
+            continue
+        try:
+            number = int(raw)
+        except ValueError:
+            continue
+        if number > 0:
+            numbers.add(number)
+    return numbers
 
 
 def extract_issue_ref(pr: dict[str, Any], repo: str = "") -> IssueRef | None:
@@ -3354,7 +3412,7 @@ def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
         event_name = "message"
         try:
             data = json.loads(payload)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ReviewError(f"NVIDIA SSE: invalid event payload: {exc}") from exc
         if not isinstance(data, dict):
             raise ReviewError("NVIDIA SSE: event payload is not an object")
@@ -3369,7 +3427,7 @@ def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
                 # компактный и pretty-printed JSON распознаются одинаково.
                 try:
                     parsed = json.loads("\n".join(non_sse_lines))
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     parsed = None
                 if isinstance(parsed, (dict, list)):
                     raise NvidiaNonStreamResponseError(
@@ -3492,13 +3550,22 @@ def _stream_completion(
                 raise _annotate_finish_reason(
                     NvidiaHTTPError(code, message_text), finish_reason
                 )
-            if isinstance(code, str) and code.strip().isdigit():
+            if isinstance(code, str):
+                code_text = code.strip()
                 # upstream иногда отдаёт code строкой ("504"): не терять
-                # http_5xx-классификацию и retry.
-                raise _annotate_finish_reason(
-                    NvidiaHTTPError(int(code.strip()), message_text),
-                    finish_reason,
-                )
+                # http_5xx-классификацию и retry. Только ASCII-цифры и
+                # разумная длина: юникод-цифры ("²") и строки >4300 цифр
+                # не должны ронять int() сырым ValueError.
+                if (
+                    code_text
+                    and code_text.isascii()
+                    and code_text.isdigit()
+                    and len(code_text) <= 18
+                ):
+                    raise _annotate_finish_reason(
+                        NvidiaHTTPError(int(code_text), message_text),
+                        finish_reason,
+                    )
             raise _annotate_finish_reason(
                 ReviewError(
                     f"NVIDIA stream error: {payload_type}: {message_text[:200]}"
@@ -3661,7 +3728,7 @@ def call_nvidia(
     )
     try:
         deadline = clock_fn() + timeout
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout=timeout) as resp:
             # Парсер и аккумулятор живут внутри этого try: обрыв потока и
             # ошибки транспорта маппятся ниже, а не всплывают сырыми.
             content, finish_reason, reasoning_seen = _stream_completion(
@@ -3695,7 +3762,9 @@ def call_nvidia(
             ReviewError(f"NVIDIA API unavailable: {exc.reason}"),
             _finish_reason_of(exc),
         ) from exc
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # ValueError покрывает JSONDecodeError и int-лимит (огромное число),
+        # RecursionError — глубокую вложенность: доменная ошибка, не traceback.
         raise _annotate_finish_reason(
             ReviewError(f"NVIDIA API returned invalid JSON: {exc}"),
             _finish_reason_of(exc),
@@ -4400,6 +4469,14 @@ def _llm_accepts_timeout(llm: Any) -> bool:
     )
 
 
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _replace_lone_surrogates(text: str) -> str:
+    """Lone surrogates из JSON-escape → U+FFFD (кодируется в UTF-8)."""
+    return _LONE_SURROGATE_RE.sub("\ufffd", text)
+
+
 def parse_verdict(content: str) -> tuple[str, list[str]]:
     """Разобрать ответ LLM в (verdict, reasons). Fail-closed при мусоре."""
     text = str(content or "").strip()
@@ -4412,7 +4489,7 @@ def parse_verdict(content: str) -> tuple[str, list[str]]:
         raise ReviewError("reviewer answer is not a JSON object")
     try:
         payload = json.loads(text[start : end + 1])
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ReviewError(f"reviewer answer is not valid JSON: {exc}") from exc
     if not isinstance(payload, dict):
         raise ReviewError("reviewer answer is not a JSON object")
@@ -4426,7 +4503,11 @@ def parse_verdict(content: str) -> tuple[str, list[str]]:
         raise ReviewError("reviewer answer has no reasons")
     reasons: list[str] = []
     for item in raw_reasons:
-        text_reason = str(item).strip()
+        # LLM-ответ недоверенный: JSON-escape "\\ud800" даёт lone surrogate,
+        # валидный для json.loads, но не кодируемый в UTF-8. Без замены на
+        # U+FFFD _write_result/print(ensure_ascii=False) падали бы сырым
+        # UnicodeEncodeError (traceback, артефакт не записан).
+        text_reason = _replace_lone_surrogates(str(item)).strip()
         if not text_reason:
             continue
         reasons.append(text_reason[:MAX_REASON_CHARS])
@@ -5632,7 +5713,7 @@ def review_pull(
             snapshot_text = gh.get_file_text(repo, "memory/published.json", ref)
             try:
                 snapshot = json.loads(snapshot_text)
-            except json.JSONDecodeError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise ReviewError(f"published snapshot is not valid JSON: {exc}") from exc
             lesson = find_lesson(snapshot, lesson_id)
             if lesson is None:
@@ -6243,9 +6324,10 @@ def _write_result(path: str | None, result: dict[str, Any]) -> None:
         return
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
-        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    text = _replace_lone_surrogates(
+        json.dumps(result, ensure_ascii=False, indent=2)
     )
+    target.write_text(text + "\n", encoding="utf-8")
 
 
 # Поля попыток, которые пишутся только в artifact JSON (--out): stdout шага

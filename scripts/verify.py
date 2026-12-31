@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -367,16 +368,33 @@ def _write_json_private(
                 pass
 
 
+_MAX_JSON_FILE_BYTES = 4 * 1024 * 1024
+
+
 def _read_json(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
     except FileNotFoundError:
         return {}
     except OSError as exc:
-        # Каталог вместо файла (подмена отчёта) и прочие IO-ошибки: это
-        # отсутствие валидного отчёта, а не падение всего шага.
+        # Каталог вместо файла (подмена отчёта), симлинк/ELOOP и прочие
+        # IO-ошибки: это отсутствие валидного отчёта, а не падение шага.
         raise RuntimeError(f"cannot read {path}: {exc}") from exc
-    except json.JSONDecodeError as exc:
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(_MAX_JSON_FILE_BYTES + 1)
+    except OSError as exc:
+        raise RuntimeError(f"cannot read {path}: {exc}") from exc
+    if len(raw) > _MAX_JSON_FILE_BYTES:
+        raise RuntimeError(
+            f"cannot read {path}: file exceeds {_MAX_JSON_FILE_BYTES} bytes"
+        )
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        # ValueError покрывает JSONDecodeError, не-UTF-8 и int-лимит
+        # (огромное число); RecursionError — глубокую вложенность.
         raise RuntimeError(f"invalid JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise RuntimeError(f"{path} must contain a JSON object")
@@ -616,6 +634,10 @@ def run_check(
         cwd=str(cwd),
         env=env,
         text=True,
+        encoding="utf-8",
+        # Код target'а может печатать не-UTF-8 байты: без errors="replace"
+        # communicate() падал сырым UnicodeDecodeError вместо failed-check.
+        errors="replace",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -830,6 +852,55 @@ def _write_output(name: str, value: str) -> None:
         print(f"verify: cannot write GITHUB_OUTPUT: {exc}", file=sys.stderr)
 
 
+_STDLIB_URLOPEN = urllib.request.urlopen
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return ("", "", None)
+    scheme = parts.scheme.lower()
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return (scheme, (parts.hostname or "").lower(), port)
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не следовать cross-origin редиректам: Bearer не уходит на чужой хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if _origin(resolved) != _origin(req.full_url):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler())
+
+
+def _urlopen(request: urllib.request.Request, *, timeout: float):
+    urlopen = urllib.request.urlopen
+    if urlopen is not _STDLIB_URLOPEN:
+        return urlopen(request, timeout=timeout)
+    return _HTTP_OPENER.open(request, timeout=timeout)
+
+
+def _read_limited(resp: Any, limit: int) -> bytes:
+    """Прочитать тело ответа не больше limit (+1 для детекта превышения)."""
+    try:
+        return resp.read(limit + 1)
+    except TypeError:
+        # Фейки в тестах определяют read() без аргумента.
+        data = resp.read()
+        return data if isinstance(data, (bytes, bytearray)) else bytes(data or b"")
+
+
 def set_status(
     token: str,
     repo: str,
@@ -858,11 +929,19 @@ def set_status(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            resp.read()
+        with _urlopen(req, timeout=30) as resp:
+            body = _read_limited(resp, _MAX_RESPONSE_BYTES)
+        if len(body) > _MAX_RESPONSE_BYTES:
+            raise RuntimeError(
+                f"cannot set status: response exceeds {_MAX_RESPONSE_BYTES} bytes"
+            )
     except urllib.error.HTTPError as exc:
+        try:
+            error_body = exc.read(300)
+        except Exception:  # noqa: BLE001 — тело ошибки не должно ломать fail-closed
+            error_body = b""
         raise RuntimeError(
-            f"cannot set status: {exc.code} {exc.read()[:300]!r}"
+            f"cannot set status: {exc.code} {error_body!r}"
         ) from exc
 
 
@@ -904,8 +983,14 @@ def pull_request_head(repo: str, number: str | int, token: str = "") -> str:
         headers=headers,
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read() or b"{}"
+        with _urlopen(req, timeout=30) as resp:
+            raw = _read_limited(resp, _MAX_RESPONSE_BYTES)
+            if len(raw) > _MAX_RESPONSE_BYTES:
+                raise RuntimeError(
+                    f"pull request {pr_number} API response exceeds "
+                    f"{_MAX_RESPONSE_BYTES} bytes"
+                )
+            raw = raw or b"{}"
     except urllib.error.HTTPError as exc:
         raise RuntimeError(
             f"cannot resolve pull request {pr_number} head: HTTP {exc.code}"
@@ -916,7 +1001,7 @@ def pull_request_head(repo: str, number: str | int, token: str = "") -> str:
         ) from exc
     try:
         payload = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise RuntimeError(
             f"pull request {pr_number} API returned invalid JSON"
         ) from exc

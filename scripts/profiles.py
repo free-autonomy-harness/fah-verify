@@ -163,7 +163,9 @@ def _package(workdir: Path) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
+        # ValueError покрывает JSONDecodeError, не-UTF-8 и int-лимит
+        # (огромное число); RecursionError — глубокую вложенность.
         raise RuntimeError(
             f"cannot detect verification mode: invalid package.json: {exc}"
         ) from exc
@@ -173,10 +175,17 @@ def _package(workdir: Path) -> dict[str, Any]:
 
 
 def _package_dependencies(package: dict[str, Any]) -> dict[str, Any]:
-    return {
-        **(package.get("dependencies") or {}),
-        **(package.get("devDependencies") or {}),
-    }
+    merged: dict[str, Any] = {}
+    for field in ("dependencies", "devDependencies"):
+        block = package.get(field)
+        if block is None:
+            continue
+        if not isinstance(block, dict):
+            raise RuntimeError(
+                f"cannot detect verification mode: package.json {field} must be an object"
+            )
+        merged.update(block)
+    return merged
 
 
 def detect_profile(workdir: Path) -> str:

@@ -21,9 +21,39 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 APP_URL = "https://api.github.com/app"
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return ("", "", None)
+    scheme = parts.scheme.lower()
+    if port is None:
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return (scheme, (parts.hostname or "").lower(), port)
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """GET /app с JWT: cross-origin редирект не должен уносить Bearer."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if _origin(resolved) != _origin(req.full_url):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler())
+_STDLIB_URLOPEN = urllib.request.urlopen
 # Граница чтения тела ответа GET /app (защита от unbounded read()).
 # Выровнена с MAX_RESPONSE_BYTES из scripts/stream_lease.py (4 MiB на
 # успешный JSON-ответ GitHub API): сам /app — маленький объект, но лимит
@@ -89,7 +119,12 @@ def verify_app_id(expected_app_id: str, jwt_token: str, urlopen_fn=None) -> bool
     token = (jwt_token or "").strip()
     if not expected or not token:
         return False
-    opener = urlopen_fn if urlopen_fn is not None else urllib.request.urlopen
+    if urlopen_fn is not None:
+        opener = urlopen_fn
+    elif urllib.request.urlopen is not _STDLIB_URLOPEN:
+        opener = urllib.request.urlopen
+    else:
+        opener = _HTTP_OPENER.open
     request = urllib.request.Request(
         APP_URL,
         headers={
