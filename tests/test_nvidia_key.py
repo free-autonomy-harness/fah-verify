@@ -548,7 +548,6 @@ class WorkflowKeyContractTest(unittest.TestCase):
         self.assertIn("providers:", config)
         self.assertIn("secret: VERIFY_NVIDIA_API_KEY", config)
         self.assertIn("queue: service", config)
-        self.assertIn("secret: SUBQ_API_KEY", config)
         # Порядок reviewer-цепочки задаёт владелец: только имена, не значения.
         self.assertIn("key_chain: [nvidia]", config)
         self.assertIn("key_env: NVIDIA_API_KEY_2", config)

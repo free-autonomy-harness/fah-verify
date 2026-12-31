@@ -1087,10 +1087,11 @@ class MultiKeyTest(unittest.TestCase):
             discover_key_envs({"NVIDIA_API_KEY_1": "q1"}, "NVIDIA_API_KEY"),
             ["NVIDIA_API_KEY_1"],
         )
-        # Ёмкость от мусорного SUBQ_API_KEY_1 не появляется.
+        # Ёмкость от мусорного SUBQ_API_KEY_1 не появляется (провайдер subq
+        # в shipped-конфиге больше не объявлен владельцем 31.12).
         self.assertEqual(
             provider_capacity({"SUBQ_API_KEY_1": "garbage"}, load_config()),
-            {"nvidia": 0, "freellmapi": 0, "subq": 0},
+            {"nvidia": 0, "freellmapi": 0},
         )
 
     def test_discover_invalid_start_index_fails_closed(self) -> None:
@@ -1112,20 +1113,9 @@ class MultiKeyTest(unittest.TestCase):
     def test_provider_limits_and_capacity_scale_with_keys(self) -> None:
         config = load_config()
         self.assertEqual(
-            provider_limits(config, env={}), {"nvidia": 5, "freellmapi": 1, "subq": 5}
+            provider_limits(config, env={}), {"nvidia": 5, "freellmapi": 1}
         )
-        self.assertEqual(provider_capacity({}, config), {"nvidia": 0, "freellmapi": 0, "subq": 0})
-        self.assertEqual(
-            provider_capacity({"SUBQ_API_KEY": "a"}, config),
-            {"nvidia": 0, "freellmapi": 0, "subq": 5},
-        )
-        # 2 ключа SubQ = 10 задач (5 на ключ), а не константа.
-        self.assertEqual(
-            provider_capacity(
-                {"SUBQ_API_KEY": "a", "SUBQ_API_KEY_2": "b"}, config
-            ),
-            {"nvidia": 0, "freellmapi": 0, "subq": 10},
-        )
+        self.assertEqual(provider_capacity({}, config), {"nvidia": 0, "freellmapi": 0})
         self.assertEqual(
             provider_capacity(
                 {
@@ -1140,12 +1130,12 @@ class MultiKeyTest(unittest.TestCase):
 
     def test_provider_capacity_ignores_subq_key_1(self) -> None:
         config = load_config()
-        # SUBQ_API_KEY_1 не существует (нумерация SubQ с _2): ёмкости не даёт.
+        # SUBQ_API_KEY_1 не существует (нумерация SubQ с _2), а провайдер
+        # subq в shipped-конфиге больше не объявлен: ёмкости не даёт вовсе.
         self.assertEqual(
             provider_capacity({"SUBQ_API_KEY_1": "garbage"}, config),
-            {"nvidia": 0, "freellmapi": 0, "subq": 0},
+            {"nvidia": 0, "freellmapi": 0},
         )
-        # _2 принимается как второй SubQ-ключ: 2 × лимит 5.
         self.assertEqual(
             provider_capacity(
                 {
@@ -1155,7 +1145,7 @@ class MultiKeyTest(unittest.TestCase):
                 },
                 config,
             ),
-            {"nvidia": 0, "freellmapi": 0, "subq": 10},
+            {"nvidia": 0, "freellmapi": 0},
         )
         # NVIDIA _1 легитимен: 1 ключ × лимит 5.
         self.assertEqual(
@@ -1189,7 +1179,33 @@ class MultiKeyTest(unittest.TestCase):
             provider_capacity({}, config)
 
     def test_limit_env_override_per_provider(self) -> None:
-        config = load_config()
+        # Синтетический конфиг: shipped-конфиг subq больше не объявляет
+        # (владелец 31.12), а machinery override'а тестируется на нём.
+        config = {
+            "providers": {
+                "nvidia": {
+                    "secret": "VERIFY_NVIDIA_API_KEY",
+                    "key_family": "NVIDIA_API_KEY",
+                    "key_index_start": 1,
+                    "queue": "service",
+                    "limit": 5,
+                },
+                "freellmapi": {
+                    "secret": "FREELLMAPI_KEY",
+                    "key_family": "FREELLMAPI_KEY",
+                    "key_index_start": 1,
+                    "queue": "service",
+                    "limit": 1,
+                },
+                "subq": {
+                    "secret": "SUBQ_API_KEY",
+                    "key_family": "SUBQ_API_KEY",
+                    "key_index_start": 2,
+                    "queue": "service",
+                    "limit": 5,
+                },
+            }
+        }
         # Единое имя env-override: HARNESS_KEY_LIMIT_<PROVIDER>.
         self.assertEqual(
             provider_limits(config, env={"HARNESS_KEY_LIMIT_SUBQ": "7"}),
@@ -1279,7 +1295,33 @@ class MultiKeyTest(unittest.TestCase):
         )
 
     def test_explicit_key_env_must_be_in_provider_allowlist(self) -> None:
-        config = load_config()
+        # Синтетический конфиг с объявленным subq (shipped-конфиг его
+        # больше не объявляет): allowlist machinery тестируется на нём.
+        config = {
+            "providers": {
+                "nvidia": {
+                    "secret": "VERIFY_NVIDIA_API_KEY",
+                    "key_family": "NVIDIA_API_KEY",
+                    "key_index_start": 1,
+                    "queue": "service",
+                    "limit": 5,
+                },
+                "freellmapi": {
+                    "secret": "FREELLMAPI_KEY",
+                    "key_family": "FREELLMAPI_KEY",
+                    "key_index_start": 1,
+                    "queue": "service",
+                    "limit": 1,
+                },
+                "subq": {
+                    "secret": "SUBQ_API_KEY",
+                    "key_family": "SUBQ_API_KEY",
+                    "key_index_start": 2,
+                    "queue": "service",
+                    "limit": 5,
+                },
+            }
+        }
         # _1/_17 discovery игнорирует: лимит ключу, которого нет в ёмкости,
         # не выдаётся (fail-closed), а не молча принимается.
         for garbage in ("SUBQ_API_KEY_1", "SUBQ_API_KEY_17"):
@@ -1360,7 +1402,31 @@ class MultiKeyTest(unittest.TestCase):
     def test_explicit_key_limit_agrees_with_discovery_capacity(self) -> None:
         # Один и тот же allowlist у лимита и ёмкости: принятому явному ключу
         # discovery даёт ровно один живой слот (лимит == ёмкость ключа).
-        config = load_config()
+        config = {
+            "providers": {
+                "nvidia": {
+                    "secret": "VERIFY_NVIDIA_API_KEY",
+                    "key_family": "NVIDIA_API_KEY",
+                    "key_index_start": 1,
+                    "queue": "service",
+                    "limit": 5,
+                },
+                "freellmapi": {
+                    "secret": "FREELLMAPI_KEY",
+                    "key_family": "FREELLMAPI_KEY",
+                    "key_index_start": 1,
+                    "queue": "service",
+                    "limit": 1,
+                },
+                "subq": {
+                    "secret": "SUBQ_API_KEY",
+                    "key_family": "SUBQ_API_KEY",
+                    "key_index_start": 2,
+                    "queue": "service",
+                    "limit": 5,
+                },
+            }
+        }
         env = {"SUBQ_API_KEY_2": self.SECRET}
         streams = (
             ReviewStream(1, ("subq/subq-savant-1.4",), "SUBQ_API_KEY_2"),
