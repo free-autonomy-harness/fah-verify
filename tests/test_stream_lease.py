@@ -277,7 +277,7 @@ class AcquireTest(unittest.TestCase):
 
     def test_all_busy_is_explicit_capacity_error(self) -> None:
         # Канон UVA-12: исчерпание всех потоков = явная ошибка, без shared.
-        gh = FakeLeaseGH([(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6)])
+        gh = FakeLeaseGH([(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6), (106, 7), (107, 8), (108, 9), (109, 10)])
         with self.assertRaises(Exception) as ctx:
             self._acquire(gh)
         self.assertIn("all review streams are busy", str(ctx.exception))
@@ -565,7 +565,7 @@ class CapacityWaitTest(unittest.TestCase):
 
     def _all_busy(self) -> FakeLeaseGH:
         return FakeLeaseGH(
-            [(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6)]
+            [(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6), (106, 7), (107, 8), (108, 9), (109, 10)]
         )
 
     def _acquire(self, gh: FakeLeaseGH, **kwargs: object) -> dict:
@@ -619,7 +619,7 @@ class CapacityWaitTest(unittest.TestCase):
         self.assertEqual(sleeps, [15, 30, 55])
         self.assertEqual(gh.created, [])
         self.assertEqual(gh.completed, [])
-        self.assertEqual(len(gh.leases), 6)
+        self.assertEqual(len(gh.leases), 10)
 
     def test_backoff_doubles_and_caps(self) -> None:
         # Паузы: 15, 30, 60, затем cap 120; ни одной нулевой/отрицательной.
@@ -1170,7 +1170,7 @@ class CliAcquireTest(unittest.TestCase):
         from unittest import mock
 
         gh = FakeLeaseGH(
-            [(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6)]
+            [(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6), (106, 7), (107, 8), (108, 9), (109, 10)]
         )
         sleeps: list[float] = []
         stderr = io.StringIO()
@@ -1215,7 +1215,7 @@ class CliAcquireTest(unittest.TestCase):
         for pause, report, integer in ((0.4, "0.4", "1"), (12.7, "12.7", "13")):
             with self.subTest(pause=pause):
                 gh = FakeLeaseGH(
-                    [(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6)]
+                    [(100, 1), (101, 2), (102, 3), (103, 4), (104, 5), (105, 6), (106, 7), (107, 8), (108, 9), (109, 10)]
                 )
                 sleeps: list[float] = []
 
