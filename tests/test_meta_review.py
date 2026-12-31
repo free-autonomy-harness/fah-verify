@@ -6540,6 +6540,39 @@ class ProviderPreflightTest(SingleCallReviewTestCase):
         self.assertEqual(result["stream"], 1)
         self.assertEqual(result["verdict_stream"], 1)
 
+    def test_preflight_dedups_same_key_and_model_across_streams(self) -> None:
+        # Потоки 1..4 несут одну модель и тот же ключ (владелец 31.12: 10
+        # потоков на одном ключе). Preflight не должен слать N одинаковых
+        # проб: пара (ключ, модель) пробуется ОДИН раз, живые потоки идут
+        # дальше в прежнем порядке. Иначе 5 одновременных ревью = 50 проб
+        # на ключ -> NVIDIA 429.
+        streams = [
+            {"stream_id": sid, "models": [self.MODEL_A], "key_env": "REVIEW_API_KEY"}
+            for sid in (1, 2, 3, 4)
+        ]
+        streams.append({"stream_id": 5, "models": [self.MODEL_C], "key_env": "NVIDIA_API_KEY_2"})
+        env = {
+            "REVIEW_STREAMS": json.dumps(streams),
+            "REVIEW_API_KEY": "key-one",
+            "NVIDIA_API_KEY_2": "key-two",
+        }
+        keys: list[tuple[str, str]] = []
+
+        def llm(api_key: str, *, prompt: str, model: str = "", **kwargs):
+            if prompt == meta_review.PREFLIGHT_PROMPT:
+                keys.append((api_key, model))
+            return self.APPROVE
+
+        result = self._review(
+            llm, stream=1, preflight_timeout=10, review_api_key="", env=env
+        )
+        self.assertEqual(result["verdict"], "approve")
+        # Одная проба на пару (key-one, MODEL_A) + одна на (key-two, MODEL_C),
+        # затем основной вызов первого живого.
+        probes = [pair for pair in keys]
+        self.assertEqual(probes.count(("key-one", self.MODEL_A)), 1)
+        self.assertEqual(probes.count(("key-two", self.MODEL_C)), 1)
+
     def test_preflight_uses_stream_key_env(self) -> None:
         # Identity model/base_url/key (#53): проба идёт с ключом СВОЕГО
         # потока, а не с чужим.
