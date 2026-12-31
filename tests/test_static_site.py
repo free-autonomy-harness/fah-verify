@@ -16,7 +16,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from scripts import static_site  # noqa: E402
 from scripts.static_site import (  # noqa: E402
+    MAX_HTML_BYTES,
     html_pages,
     link_problems,
     structure_problems,
@@ -191,6 +193,65 @@ class SymlinkDirectoryTest(unittest.TestCase):
             self.assertEqual(pages, ["index.html"])
             self.assertEqual(link_problems(root), [])
             self.assertEqual(structure_problems(root, strict=True), [])
+
+
+class BoundedPageReadTest(unittest.TestCase):
+    """Bounded чтение HTML из недоверенного checkout'а (fail-closed)."""
+
+    def _page(self, root: Path, filler: str) -> None:
+        body = "<html><body>" + filler + "</body></html>"
+        (root / "index.html").write_text(body, encoding="utf-8")
+
+    def test_oversized_page_is_reported_not_oom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_bytes(
+                b"<html><body>" + b"x" * (MAX_HTML_BYTES + 1) + b"</body></html>"
+            )
+            for problems in (structure_problems(root), link_problems(root)):
+                self.assertTrue(
+                    any("exceeds size limit" in p for p in problems), problems
+                )
+
+    def test_page_exactly_at_limit_is_valid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            head, tail = "<html><body>", "</body></html>"
+            filler = "x" * (MAX_HTML_BYTES - len(head) - len(tail))
+            self._page(root, filler)
+            self.assertEqual((root / "index.html").stat().st_size, MAX_HTML_BYTES)
+            self.assertEqual(structure_problems(root, strict=True), [])
+            self.assertEqual(link_problems(root), [])
+
+    def test_invalid_utf8_page_does_not_crash_and_keeps_verdict(self) -> None:
+        # errors="replace" (прежняя семантика): нечитаемые байты не роняют
+        # проверку, битая локальная ссылка всё равно даёт fail-closed вердикт.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_bytes(
+                b"\xff\xfe<html><body>\x80"
+                b'<a href="missing.html">x</a></body></html>'
+            )
+            self.assertEqual(structure_problems(root), [])
+            self.assertEqual(
+                link_problems(root),
+                ["index.html: broken local link missing.html"],
+            )
+
+    def test_symlink_page_race_is_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "root"
+            root.mkdir()
+            outside = base / "outside.html"
+            outside.write_text("<html><body>secret</body></html>", encoding="utf-8")
+            link = root / "index.html"
+            try:
+                link.symlink_to(outside)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with self.assertRaises(static_site.PageReadError):
+                static_site._read(link)
 
 
 if __name__ == "__main__":
