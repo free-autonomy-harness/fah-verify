@@ -33,7 +33,9 @@ class RepoAnchorPinTest(unittest.TestCase):
                     "connection": "fah-connection",
                     "console": "fah-console",
                 },
-            },
+            ,
+                "proxy": "fah-proxy",
+},
         )
         self.assertEqual(
             review_streams._repo_map_digest(
