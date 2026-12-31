@@ -110,7 +110,7 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         # 2026-12-22), не Kimi. Потоковые модели живут в fah.config.yml.
         self.assertEqual(
             env["REVIEW_MODEL"],
-            "${{ vars.REVIEW_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}",
+            "${{ vars.REVIEW_MODEL || 'nvidia/nemotron-3-ultra-550b-a55b' }}",
         )
         self.assertNotIn("kimi", env["REVIEW_MODEL"])
 
@@ -1052,10 +1052,10 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         env = review["env"]
         self.assertEqual(
             env["REVIEW_MODEL"],
-            "${{ vars.REVIEW_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}",
+            "${{ vars.REVIEW_MODEL || 'nvidia/nemotron-3-ultra-550b-a55b' }}",
         )
         self.assertEqual(
-            env["REVIEW_FALLBACK_MODELS"], "nvidia/nemotron-3.5-super-vl-120b-a12b"
+            env["REVIEW_FALLBACK_MODELS"], "nvidia/nemotron-3-ultra-550b-a55b"
         )
         # Живой fallback-дефолт workflow -- только Nemotron (владелец
         # 2026-12-22); чужие NVIDIA-модели не возвращаются.

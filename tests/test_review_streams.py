@@ -121,7 +121,7 @@ class StreamAnchorTest(unittest.TestCase):
         # цепочка моделей/потоков — из единственного источника
         # (fah.config.yml review.streams; второй копии в коде нет).
         payload = stream_anchor_payload()
-        active_chain = ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
+        active_chain = ["nvidia/nemotron-3-ultra-550b-a55b"]
         self.assertEqual(
             [(entry["stream"], entry["models"]) for entry in payload["streams"]],
             [
@@ -157,14 +157,14 @@ class StreamAnchorTest(unittest.TestCase):
 class DefaultStreamsTest(unittest.TestCase):
     def test_owner_stream_scheme_exact_models_and_order(self) -> None:
         # Схема владельца 2026-12-22: ВСЕ NVIDIA-потоки (1–4 и 6) несут
-        # стабильную Nemotron (nvidia/nemotron-3.5-super-vl-120b-a12b;
+        # стабильную Nemotron (nvidia/nemotron-3-ultra-550b-a55b;
         # качество ниже, но всегда работает); поток 5 — резерв-роутер
         # freellmapi/auto. glm в потоках не используется (запрет glm для
         # OpenCode-субагентов остаётся, это другой контур). Потоки 1–3 и 6
         # объявлены с REVIEW_API_KEY, поток 4 — с NVIDIA_API_KEY_2
         # (lease/ёмкость), поток 5 — с FREELLMAPI_KEY. Список декларативен
         # (fah.config.yml), в коде числа потоков нет.
-        active_chain = ("nvidia/nemotron-3.5-super-vl-120b-a12b",)
+        active_chain = ("nvidia/nemotron-3-ultra-550b-a55b",)
         self.assertEqual(
             default_streams(),
             (
@@ -205,7 +205,7 @@ class DefaultStreamsTest(unittest.TestCase):
         self.assertEqual(
             models,
             {
-                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "nvidia/nemotron-3-ultra-550b-a55b",
                 "freellmapi/auto",
             },
         )
@@ -216,7 +216,7 @@ class DefaultStreamsTest(unittest.TestCase):
         for index in (0, 1, 2, 3, 5):
             self.assertEqual(
                 streams[index].models,
-                ("nvidia/nemotron-3.5-super-vl-120b-a12b",),
+                ("nvidia/nemotron-3-ultra-550b-a55b",),
             )
         for replaced in (
             "z-ai/glm-5.3-flash",
@@ -1495,8 +1495,8 @@ class LoadStreamsEnvTest(unittest.TestCase):
         for models, key_env in (
             (["subq/subq-savant-1.4"], "SUBQ_API_KEY"),
             (["subq/subq-savant-1.4"], "SUBQ_API_KEY_2"),
-            (["nvidia/nemotron-3.5-super-vl-120b-a12b"], "NVIDIA_API_KEY_2"),
-            (["nvidia/nemotron-3.5-super-vl-120b-a12b"], "REVIEW_API_KEY"),
+            (["nvidia/nemotron-3-ultra-550b-a55b"], "NVIDIA_API_KEY_2"),
+            (["nvidia/nemotron-3-ultra-550b-a55b"], "REVIEW_API_KEY"),
             (["freellmapi/auto"], "FREELLMAPI_KEY"),
             (["subq/subq-savant-1.4"], None),
         ):

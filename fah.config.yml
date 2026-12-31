@@ -90,19 +90,23 @@ review:
   streams:
     - stream_id: 1
       models:
-        - nvidia/nemotron-3.5-super-vl-120b-a12b
+        # nvidia/nemotron-3.5-super-vl-120b-a12b
+        - nvidia/nemotron-3-ultra-550b-a55b
       key_env: REVIEW_API_KEY
     - stream_id: 2
       models:
-        - nvidia/nemotron-3.5-super-vl-120b-a12b
+        # nvidia/nemotron-3.5-super-vl-120b-a12b
+        - nvidia/nemotron-3-ultra-550b-a55b
       key_env: REVIEW_API_KEY
     - stream_id: 3
       models:
-        - nvidia/nemotron-3.5-super-vl-120b-a12b
+        # nvidia/nemotron-3.5-super-vl-120b-a12b
+        - nvidia/nemotron-3-ultra-550b-a55b
       key_env: REVIEW_API_KEY
     - stream_id: 4
       models:
-        - nvidia/nemotron-3.5-super-vl-120b-a12b
+        # nvidia/nemotron-3.5-super-vl-120b-a12b
+        - nvidia/nemotron-3-ultra-550b-a55b
       key_env: NVIDIA_API_KEY_2
     # Резервный маршрут FreeLLMAPI (модель auto): ключ FREELLMAPI_KEY,
     # endpoint -- HARNESS_FREELLMAPI_BASE_URL. Нет ключа -- поток
@@ -115,7 +119,8 @@ review:
     # NVIDIA-ключ и заменён по решению владельца 2026-12-22).
     - stream_id: 6
       models:
-        - nvidia/nemotron-3.5-super-vl-120b-a12b
+        # nvidia/nemotron-3.5-super-vl-120b-a12b
+        - nvidia/nemotron-3-ultra-550b-a55b
       key_env: REVIEW_API_KEY
   # Схема Harness² для мета-ревью (спека fah-verify#77): N ревью-кандидатов
   # параллельно + assembler, который всегда пишет СВОЮ улучшенную версию
