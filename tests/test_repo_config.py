@@ -32,6 +32,8 @@ class RepoAnchorPinTest(unittest.TestCase):
                     "docs": "fah-docs",
                     "connection": "fah-connection",
                     "console": "fah-console",
+
+                    "proxy": "fah-proxy",
                 },
             },
         )
