@@ -4369,6 +4369,14 @@ def _preflight_entries(
     pruned: list[str] = []
     budget_exhausted = False
     last_error = ""
+    # Дедуп проб по (ключ, модель): потоки 1-3,6-10 — один ключ и одна
+    # модель, и без дедупа каждый run preflight'ил 10 одинаковых пар, а
+    # 5 одновременных ревью = ~50 проб на ключ → NVIDIA 429. Проба пары
+    # один раз; результат переиспользуется для всех потоков с той же
+    # парой (жив/мёртв + попытка-запись). Ключ в dedup-ключ идёт ПО
+    # ЗНАЧЕНИЮ (канон capacity: одинаковые секреты под разными именами —
+    # один ключ), значение никогда не логируется.
+    probe_outcomes: dict[tuple[str, str], tuple[bool, str, str, int, dict[str, Any] | None]] = {}
 
     def _prune(attempt_stream: int | None, attempt_model: str, why: str) -> None:
         pruned.append(f"stream {attempt_stream} model {attempt_model}: {why}")
@@ -4388,6 +4396,23 @@ def _preflight_entries(
             _prune(
                 attempt_stream, attempt_model, f"key_env {key_name}: key is not set"
             )
+            continue
+        dedup_key = (key_value, attempt_model)
+        cached = probe_outcomes.get(dedup_key)
+        if cached is not None:
+            ok, why, err_status, duration_ms, attempt_rec = cached
+            if ok:
+                live.append((attempt_stream, attempt_model))
+            else:
+                last_error = why
+                _prune(attempt_stream, attempt_model, f"key_env {key_name}: {why}")
+                attempts.append({**attempt_rec, "stream": attempt_stream})
+                print(
+                    f"meta_review: preflight stream {attempt_stream} "
+                    f"model {attempt_model} key_env {key_name} "
+                    f"unavailable: {why}",
+                    file=sys.stderr,
+                )
             continue
         remaining = cfg.budget_seconds - (float(clock_fn()) - review_started)
         if remaining < MIN_REMAINING_SECONDS:
@@ -4417,21 +4442,23 @@ def _preflight_entries(
             sanitized = _sanitized_error(exc, status, kind)
             last_error = sanitized
             _prune(attempt_stream, attempt_model, f"key_env {key_name}: {sanitized}")
-            attempts.append(
-                {
-                    "model": attempt_model,
-                    "stream": attempt_stream,
-                    "attempt": 0,
-                    "ok": False,
-                    "duration_ms": max(
-                        0,
-                        int(round((float(clock_fn()) - probe_started) * 1000)),
-                    ),
-                    "error": sanitized,
-                    "error_status": status,
-                    "error_kind": kind,
-                    "preflight": True,
-                }
+            attempt_rec = {
+                "model": attempt_model,
+                "stream": attempt_stream,
+                "attempt": 0,
+                "ok": False,
+                "duration_ms": max(
+                    0,
+                    int(round((float(clock_fn()) - probe_started) * 1000)),
+                ),
+                "error": sanitized,
+                "error_status": status,
+                "error_kind": kind,
+                "preflight": True,
+            }
+            attempts.append(attempt_rec)
+            probe_outcomes[dedup_key] = (
+                False, sanitized, status, attempt_rec["duration_ms"], attempt_rec
             )
             print(
                 f"meta_review: preflight stream {attempt_stream} "
@@ -4440,6 +4467,9 @@ def _preflight_entries(
                 file=sys.stderr,
             )
             continue
+        probe_outcomes[dedup_key] = (
+            True, "", 0, int(round((float(clock_fn()) - probe_started) * 1000)), None
+        )
         live.append((attempt_stream, attempt_model))
     return _PreflightReport(
         live_entries=tuple(live),
