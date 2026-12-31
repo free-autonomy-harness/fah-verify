@@ -1,6 +1,5 @@
-# Identity репозиториев харнеса (A-39): owner + repos (роль → каноническое
-# имя БЕЗ owner). Сверка имён в коде — canonical_repo() (scripts/review_streams.py),
-# карта сверяется с REPO_ANCHOR-пином там и в остальных репо (fail-closed).
+# Shared-блок синхронизируется из fah-manage-settings
+# (scripts/config_sync.py, workflow manage / config-sync): вручную не править.
 owner: free-autonomy-harness
 repos:
   core: fah-core
@@ -11,7 +10,21 @@ repos:
   docs: fah-docs
   connection: fah-connection
   console: fah-console
+  proxy: fah-proxy
+api_keys:
+  NVIDIA_API_KEY:
+    from: 1
+    to: 16
+    selection: random
+model_templates:
+  nemotron:
+    provider: nvidia
+    model: nvidia/nemotron-3-ultra-550b-a55b
+    api_key_family: NVIDIA_API_KEY
 
+# Identity репозиториев харнеса (A-39): owner + repos (роль → каноническое
+# имя БЕЗ owner). Сверка имён в коде — canonical_repo() (scripts/review_streams.py),
+# карта сверяется с REPO_ANCHOR-пином там и в остальных репо (fail-closed).
 # T33: allowlist операторов ручных workflow_dispatch (scripts/actor_gate.py).
 # Только логины GitHub (публичные идентификаторы, НЕ секреты/токены/ключи).
 # Гейт пускает harness-бота, vars.HARNESS_OPERATOR или логин из этого списка
