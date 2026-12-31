@@ -1893,7 +1893,7 @@ class ReviewerFallbackTest(SingleCallReviewTestCase):
     """Модель-цепочка: primary → живой default (Nemotron), fail-closed."""
 
     PRIMARY = "thinkingmachines/inkling-2-small"
-    FALLBACK = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    FALLBACK = "nvidia/nemotron-3-ultra-550b-a55b"
 
     def test_timeout_primary_falls_back_to_default(self) -> None:
         gh = FakeGH()
@@ -2226,7 +2226,7 @@ class ReviewConfigEnvTest(unittest.TestCase):
         )
 
     def test_unset_env_uses_defaults(self) -> None:
-        nemotron = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        nemotron = "nvidia/nemotron-3-ultra-550b-a55b"
         self.assertEqual(meta_review.DEFAULT_MODEL, nemotron)
         self.assertEqual(
             meta_review.parse_fallback_models(None),
@@ -3314,7 +3314,7 @@ class MetaReviewRetry5xxTest(SingleCallReviewTestCase):
     """5xx/read timeout: один повтор ТОЙ ЖЕ модели в бюджете, fail-closed."""
 
     PRIMARY = "z-ai/glm-5.3-flash"
-    FALLBACK = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    FALLBACK = "nvidia/nemotron-3-ultra-550b-a55b"
 
     def _advancing_sleeper(self, clock: FakeClock, sleeps: list[float]):
         def sleep_fn(seconds: float) -> None:
@@ -5806,7 +5806,7 @@ class HardeningRegressionTest(SingleCallReviewTestCase):
 
     # M12: дефолтная модель не Kimi.
     def test_default_model_is_allowed_model(self) -> None:
-        nemotron = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        nemotron = "nvidia/nemotron-3-ultra-550b-a55b"
         self.assertEqual(meta_review.DEFAULT_MODEL, nemotron)
         self.assertEqual(meta_review.FALLBACK_MODELS, (nemotron,))
         self.assertNotIn("kimi", meta_review.DEFAULT_MODEL)
@@ -5829,14 +5829,14 @@ class MetaReviewStreamsTest(SingleCallReviewTestCase):
     """Параллельные потоки ревью (схема владельца 2026-12-22).
 
     NVIDIA-потоки 1–4 и 6: стабильная Nemotron
-    (nvidia/nemotron-3.5-super-vl-120b-a12b) — одна модель на поток;
+    (nvidia/nemotron-3-ultra-550b-a55b) — одна модель на поток;
     поток 5 — freellmapi/auto. Цепочка = модели
     выбранного потока, затем разрешённые fallback-потоки; failover ordered;
     распарсенный вердикт финален; 401 и гарды не перебирают модели/потоки;
     audit trail без секретов.
     """
 
-    NEMOTRON = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    NEMOTRON = "nvidia/nemotron-3-ultra-550b-a55b"
     APPROVE = json.dumps({"verdict": "approve", "reasons": ["ок"]})
 
     def _llm(self, answers: dict[str, object]) -> tuple[Any, list[str]]:
@@ -6260,11 +6260,11 @@ class MetaReviewStreamsTest(SingleCallReviewTestCase):
         result = self._review(llm, stream=1)
         summary_lines = meta_review._format_attempts_summary(result)
         self.assertIn(
-            "model=nvidia/nemotron-3.5-super-vl-120b-a12b stream=1",
+            "model=nvidia/nemotron-3-ultra-550b-a55b stream=1",
             summary_lines,
         )
         self.assertIn(
-            "model=nvidia/nemotron-3.5-super-vl-120b-a12b stream=2",
+            "model=nvidia/nemotron-3-ultra-550b-a55b stream=2",
             summary_lines,
         )
         self.assertNotIn("secret", summary_lines)
@@ -6435,7 +6435,7 @@ class ProviderPreflightTest(SingleCallReviewTestCase):
         llm, calls = self._llm(
             {
                 self.MODEL_A: meta_review.NvidiaHTTPError(504, "gateway"),
-                "nvidia/nemotron-3.5-super-vl-120b-a12b": TimeoutError(
+                "nvidia/nemotron-3-ultra-550b-a55b": TimeoutError(
                     "upstream read timeout"
                 ),
             }
@@ -6603,7 +6603,7 @@ class MetaReviewFailoverMatrixTest(unittest.TestCase):
     # Потоки 1–4 несут одну и ту же стабильную Nemotron (владелец
     # 2026-12-22): имя S*-ролей схлопнуто в NEMOTRON, а попытки различает
     # stream_id в audit trail, не имя модели.
-    NEMOTRON = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    NEMOTRON = "nvidia/nemotron-3-ultra-550b-a55b"
     APPROVE = json.dumps({"verdict": "approve", "reasons": ["ок"]})
 
     def _llm(self, answers: dict[str, object]) -> tuple[Any, list[str]]:

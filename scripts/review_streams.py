@@ -7,7 +7,7 @@ SubQ-поток добавлен по предложению владельца 
 декларативен и живёт в ``fah.config.yml`` (``review.streams``); ниже —
 текущая схема владельца:
 
-- Потоки 1–4 и 6: ``nvidia/nemotron-3.5-super-vl-120b-a12b`` — единая
+- Потоки 1–4 и 6: ``nvidia/nemotron-3-ultra-550b-a55b`` — единая
   NVIDIA-модель харнеса (владелец 2026-12-22: качество ниже
   minimax/inkling/glm, но она всегда работает); поток 5 — резерв-роутер
   ``freellmapi/auto`` (``FREELLMAPI_KEY``, base URL из

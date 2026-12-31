@@ -109,7 +109,7 @@ SUBQ_MODEL_PREFIX = "subq/"
 FREELLMAPI_URL_ENV = "HARNESS_FREELLMAPI_BASE_URL"
 FREELLMAPI_URL_DEFAULT = "http://localhost:3001/v1"
 FREELLMAPI_MODEL_PREFIX = "freellmapi/"
-DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 # Fallback-цепочка ревьюера: REVIEW_MODEL (--model) — первичная модель, затем
 # известные рабочие модели (по умолчанию Nemotron; env
 # REVIEW_FALLBACK_MODELS — comma-list). Нужна для больших diff, где
@@ -119,7 +119,7 @@ DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 # непарсимом ответе; распарсенный вердикт reject/approve уже полученной
 # модели не переспрашивается у другой, а недоступность всех моделей даёт
 # conclusion=failure, не approve.
-FALLBACK_MODELS = ("nvidia/nemotron-3.5-super-vl-120b-a12b",)
+FALLBACK_MODELS = ("nvidia/nemotron-3-ultra-550b-a55b",)
 # Deadline-aware бюджет цепочки (PR-3): бюджет считается от начала review,
 # timeout каждой попытки ограничен остатком за вычетом резерва на
 # публикацию результата. Env-переопределения — REVIEW_BUDGET_SECONDS /
