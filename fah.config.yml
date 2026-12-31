@@ -61,16 +61,6 @@ providers:
     limit: 1
     base_url_env: HARNESS_FREELLMAPI_BASE_URL
 
-  subq:
-    # Спящий провайдер: активных SubQ-маршрутов/ключей нет (убраны
-    # 2026-12-21). Блок оставлен для канона семейства в коде/тестах;
-    # workflow секреты SUBQ_* больше не прокидывает.
-    secret: SUBQ_API_KEY
-    key_family: SUBQ_API_KEY
-    key_index_start: 2
-    queue: service
-    limit: 5
-
 # Потоки ревью meta-review: число потоков декларативно (в коде нет
 # константы 4). key_env — явное env-имя ключа потока; отсутствующий ключ
 # НИКОГДА не подменяется другим. Порядок моделей = приоритет failover
@@ -79,8 +69,7 @@ review:
   # Декларативный порядок reviewer-ключа (только ИМЕНА, значения живут в
   # GitHub secrets): nvidia = service-очередь NVIDIA Q2 (repo-алиас
   # VERIFY_NVIDIA_API_KEY или чётный динамический ключ, в т.ч.
-  # NVIDIA_API_KEY_2). SubQ/Savant убран 2026-12-21 (срочная замена
-  # владельца, баланс SubQ исчерпан): активных SubQ-ключей нет.
+  # NVIDIA_API_KEY_2).
   # explicit REVIEW_API_KEY остаётся первым override'ом. Отсутствующий
   # ключ пропускается к следующему, пустая цепочка = fail-closed.
   # FreeLLMAPI сюда НЕ входит: селектор выдаёт один глобальный ключ без
