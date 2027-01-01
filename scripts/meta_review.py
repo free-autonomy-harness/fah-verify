@@ -3064,6 +3064,45 @@ def synthesize_missing_patch_sections(
     )
 
 
+def replace_covered_file_sections(
+    raw_diff: str, synthesized: BlobSections
+) -> str:
+    """Заменить raw-секции покрытых blob-fallback'ом файлов синтезированными.
+
+    fah-chronicle#128: files API не отдал ``patch`` для ``index.html``, но raw
+    diff (``gh.get_pull_diff``) содержал огромную секцию этого файла
+    (> MAX_DIFF_CHARS). Прежняя склейка ``raw_diff + "\\n" +
+    synthesized.text`` оставляла исходную oversized-секцию рядом с
+    корректными синтезированными батчами, и ``plan_diff_chunks(force_full)``
+    падал с ReviewError «file section exceeds the hard cap» — ревью
+    становилось unavailable на каждом таком PR. Здесь секции файлов из
+    ``synthesized.covered`` (чей контент полностью покрыт синтезированными
+    секциями) удаляются из raw-диффа и заменяются ``synthesized.text``;
+    preamble и секции остальных файлов сохраняются без изменений. Секции
+    файлов из ``synthesized.incomplete`` не удаляются: info-секция не
+    покрывает файл, fail-closed поведение (approve запрещён) сохраняется.
+    Если покрытых файлов нет, возвращается прежняя склейка
+    ``raw_diff + "\\n" + synthesized.text``.
+    """
+    if not synthesized.text:
+        return raw_diff
+    covered = set(synthesized.covered)
+    if not covered:
+        return raw_diff + "\n" + synthesized.text
+    # Удаляем raw-секции покрытых файлов (preamble и прочие секции остаются
+    # в исходном порядке) и добавляем synthesized.text: там все батчи
+    # покрытых файлов и info-секции incomplete-файлов. Если raw-секции
+    # покрытого файла не нашлось, synthesized.text просто добавится в конец
+    # (прежнее поведение).
+    kept = [
+        segment
+        for path, segment in split_diff_files(raw_diff)
+        if path not in covered
+    ]
+    kept.append(synthesized.text)
+    return _join_segments(kept)
+
+
 def _bounded_body(body: str) -> str:
     """PR body для prompt'а: обрезка по MAX_BODY_CHARS с явным маркером.
 
@@ -5439,8 +5478,10 @@ def review_pull(
             Малый diff без усечения: blob-fallback тоже пробуется, но его
             ошибка не становится reject'ом (legacy: секция «Binary files
             differ» и манифест видны модели, причина пишется в
-            blob_fallback_error); успешный fallback добавляет
-            синтезированные секции к diff'у.
+            blob_fallback_error); успешный fallback заменяет raw-секции
+            покрытых файлов синтезированными (fah-chronicle#128: иначе raw
+            oversized-секция без patch ломает chunk-план), остальные секции
+            diff'а сохраняются.
             ``content_complete`` вычисляется здесь же: modified info-секция
             (incomplete) не покрывает файл, файл манифеста вне источника
             diff'а тоже; approve при неполном покрытии запрещён.
@@ -5484,7 +5525,12 @@ def review_pull(
                         )
                 else:
                     if synthesized.text:
-                        raw_diff = raw_diff + "\n" + synthesized.text
+                        # Секции покрытых файлов заменяются синтезированными:
+                        # raw diff мог содержать их oversized-секцию (без
+                        # patch files API), которая ломала chunk-план.
+                        raw_diff = replace_covered_file_sections(
+                            raw_diff, synthesized
+                        )
                         blob_fallback_applied = True
                         blob_fallback_resolved = frozenset(synthesized.covered)
                         blob_fallback_incomplete = frozenset(

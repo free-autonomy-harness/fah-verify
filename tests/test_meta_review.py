@@ -6289,6 +6289,190 @@ class MetaReviewStreamsTest(SingleCallReviewTestCase):
         self.assertIsNone(result["model_attempts"][0]["stream"])
 
 
+class ReplaceCoveredFileSectionsTest(unittest.TestCase):
+    """replace_covered_file_sections: raw-секция покрытого файла заменяется.
+
+    Repro fah-chronicle#128: files API не отдал patch для index.html, raw
+    diff содержал oversized-секцию (> MAX_DIFF_CHARS), а synthesized батчи
+    дописывались в хвост. Прежний append оставлял oversized-секцию в
+    chunk-плане → ReviewError «hard cap» → unavailable на каждом PR.
+    """
+
+    MD_SECTION = (
+        "diff --git a/2027-01/2027-01-01.md b/2027-01/2027-01-01.md\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/2027-01/2027-01-01.md\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+# Хроника\n"
+        "+запись\n"
+    )
+
+    # Уникальные метки raw-секции: синтезированные батчи строятся из
+    # base/head-текста без этих префиксов, поэтому метки отличают raw от synth.
+    RAW_BASE_MARK = "RAW_BASE_MARK "
+    RAW_HEAD_MARK = "RAW_HEAD_MARK "
+
+    def _oversized_raw_section(self, path: str = "index.html") -> str:
+        return (
+            f"diff --git a/{path} b/{path}\n"
+            f"--- a/{path}\n"
+            f"+++ b/{path}\n"
+            "@@ -1,2 +1,2 @@\n"
+            f"-{self.RAW_BASE_MARK}" + "a" * 98_500 + "\n"
+            "-tail-base\n"
+            f"+{self.RAW_HEAD_MARK}" + "b" * 140_000 + "\n"
+            "+tail-head\n"
+        )
+
+    def _synthesized(self) -> meta_review.BlobSections:
+        base_text = "a" * 98_500 + "\ntail-base\n"
+        head_text = "b" * 140_000 + "\ntail-head\n"
+        sections, complete = meta_review._modified_file_sections(
+            "index.html", base_text, head_text
+        )
+        self.assertTrue(complete)
+        self.assertGreater(len(sections), 1)
+        return meta_review.BlobSections(
+            text="\n".join(sections),
+            covered=("index.html",),
+            incomplete=(),
+        )
+
+    def test_covered_raw_section_is_replaced_by_synthesized_batches(self) -> None:
+        raw = self._oversized_raw_section() + self.MD_SECTION
+        self.assertGreater(len(raw), meta_review.MAX_DIFF_CHARS)
+        synthesized = self._synthesized()
+        replaced = meta_review.replace_covered_file_sections(raw, synthesized)
+        # Raw oversized-секция исчезла: её уникальные метки не остались, а все
+        # синтезированные батчи на месте.
+        self.assertNotIn(self.RAW_BASE_MARK, replaced)
+        self.assertNotIn(self.RAW_HEAD_MARK, replaced)
+        self.assertEqual(
+            replaced.count("diff --git a/index.html b/index.html"),
+            synthesized.text.count("diff --git a/index.html b/index.html"),
+        )
+        self.assertIn(self.MD_SECTION, replaced)
+        paths = [path for path, _seg in meta_review.split_diff_files(replaced)]
+        self.assertEqual(
+            paths.count("index.html"),
+            len(meta_review.split_diff_files(synthesized.text)),
+        )
+        self.assertIn("2027-01/2027-01-01.md", paths)
+        # План чанков строится (не ReviewError) и покрывает index.html.
+        chunks = meta_review.plan_diff_chunks(
+            replaced,
+            truncated=True,
+            force_full=True,
+            max_chunks=meta_review.MAX_FORCED_CHUNKS,
+        )
+        self.assertIsNotNone(chunks)
+        assert chunks is not None
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(any("index.html" in chunk.files for chunk in chunks))
+        self.assertTrue(any("2027-01/2027-01-01.md" in chunk.files for chunk in chunks))
+        joined = "\n".join(chunk.text for chunk in chunks)
+        # Полное покрытие: обе стороны изменённой строки видны в чанках.
+        self.assertIn("+" + "b" * 1000, joined)
+        self.assertIn("-" + "a" * 1000, joined)
+        # Манифест считается покрытым: секции index.html и md есть.
+        self.assertEqual(
+            meta_review.manifest_files_outside_source(
+                ["index.html", "2027-01/2027-01-01.md"], replaced
+            ),
+            [],
+        )
+
+    def test_preamble_and_other_files_keep_order_and_content(self) -> None:
+        preamble = "commit-preamble text\n"
+        other = make_diff_section("other.py", 500, marker="other")
+        raw = preamble + self._oversized_raw_section() + other + self.MD_SECTION
+        synthesized = self._synthesized()
+        replaced = meta_review.replace_covered_file_sections(raw, synthesized)
+        self.assertTrue(replaced.startswith(preamble))
+        self.assertIn(other, replaced)
+        self.assertIn(self.MD_SECTION, replaced)
+        # raw oversized-секция удалена: остался только synthesized index.
+        self.assertNotIn(self.RAW_BASE_MARK, replaced)
+        self.assertNotIn(self.RAW_HEAD_MARK, replaced)
+        # synthesized идёт в конец (после остальных секций).
+        self.assertTrue(replaced.rstrip().endswith(
+            synthesized.text.rstrip()
+        ))
+
+    def test_multiple_raw_sections_of_covered_file_removed(self) -> None:
+        raw = (
+            self._oversized_raw_section()
+            + self.MD_SECTION
+            + self._oversized_raw_section()
+        )
+        synthesized = self._synthesized()
+        replaced = meta_review.replace_covered_file_sections(raw, synthesized)
+        self.assertIn(self.MD_SECTION, replaced)
+        self.assertNotIn(self.RAW_BASE_MARK, replaced)
+        self.assertNotIn(self.RAW_HEAD_MARK, replaced)
+        # Синтезированные батчи не задублированы.
+        self.assertEqual(
+            replaced.count("diff --git a/index.html b/index.html"),
+            synthesized.text.count("diff --git a/index.html b/index.html"),
+        )
+
+    def test_no_covered_files_keeps_append_behavior(self) -> None:
+        raw = self._oversized_raw_section() + self.MD_SECTION
+        info = meta_review.BlobSections(
+            text="diff --git a/index.html b/index.html\n+++ b/index.html\n"
+            "NOTE: file too large for patch\n",
+            covered=(),
+            incomplete=("index.html",),
+        )
+        replaced = meta_review.replace_covered_file_sections(raw, info)
+        self.assertEqual(replaced, raw + "\n" + info.text)
+
+    def test_empty_synthesized_text_returns_raw(self) -> None:
+        raw = self.MD_SECTION
+        self.assertEqual(
+            meta_review.replace_covered_file_sections(
+                raw, meta_review.BlobSections()
+            ),
+            raw,
+        )
+
+    def test_covered_file_absent_from_raw_is_appended(self) -> None:
+        raw = self.MD_SECTION
+        synthesized = self._synthesized()
+        replaced = meta_review.replace_covered_file_sections(raw, synthesized)
+        self.assertEqual(
+            replaced, meta_review._join_segments([raw, synthesized.text])
+        )
+
+    def test_incomplete_file_keeps_raw_and_info_sections(self) -> None:
+        # Смешанный случай: index.html покрыт, docs/guide.md incomplete
+        # (info-секция). raw-секция incomplete-файла не удаляется, info
+        # добавляется в хвосте; покрытый index заменяется.
+        incomplete_raw = (
+            "diff --git a/docs/guide.md b/docs/guide.md\n"
+            "--- a/docs/guide.md\n"
+            "+++ b/docs/guide.md\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+        )
+        raw = self._oversized_raw_section() + incomplete_raw + self.MD_SECTION
+        synthesized = self._synthesized()
+        info_section = meta_review._oversized_file_info_section(
+            "docs/guide.md", "base line\n" * 100, None, head_error="404"
+        )
+        mixed = meta_review.BlobSections(
+            text=synthesized.text + "\n" + info_section,
+            covered=synthesized.covered,
+            incomplete=("docs/guide.md",),
+        )
+        replaced = meta_review.replace_covered_file_sections(raw, mixed)
+        self.assertIn(incomplete_raw, replaced)
+        self.assertIn("file too large for patch", replaced)
+        self.assertNotIn(self.RAW_BASE_MARK, replaced)
+        self.assertNotIn(self.RAW_HEAD_MARK, replaced)
+        self.assertIn(self.MD_SECTION, replaced)
+
+
 class PromptReadBoundsTest(unittest.TestCase):
     """Bounded чтение prompt-шаблонов: oversize/симлинк — OSError (fail-closed)."""
 
@@ -8094,6 +8278,75 @@ class BlobFallbackFlowTest(SingleCallReviewTestCase):
         summary = gh.check_runs[0]["summary"]
         self.assertIn(f"blob_fallback: {self.REMOVED_PATH}", summary)
         self.assertIn("diff_truncated: true", summary)
+
+    def test_chronicle_oversized_raw_section_is_replaced_by_synthesis(self) -> None:
+        # Repro fah-chronicle#128: modified index.html без patch (огромные
+        # строки), raw diff содержит его oversized-секцию (~243k), files API
+        # patch для index.html не отдал; added md с patch. Прежний append
+        # оставлял oversized-секцию в chunk-плане → ReviewError «hard cap» →
+        # verdict unavailable на каждом PR. Теперь raw-секция покрытого
+        # файла заменяется синтезированными батчами, план строится, approve
+        # возможен при полном покрытии.
+        base_line = "a" * 90_000
+        head_line = "b" * 130_000
+        base_text = base_line + "\ntail-base\n"
+        head_text = head_line + "\ntail-head\n"
+        raw_index = (
+            "diff --git a/index.html b/index.html\n"
+            "--- a/index.html\n"
+            "+++ b/index.html\n"
+            "@@ -1,2 +1,2 @@\n"
+            f"-{base_line}\n"
+            "-tail-base\n"
+            f"+{head_line}\n"
+            "+tail-head\n"
+        )
+        md_path = "2027-01/2027-01-01.md"
+        md_section = (
+            f"diff --git a/{md_path} b/{md_path}\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            f"+++ b/{md_path}\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+# Хроника\n"
+            "+запись\n"
+        )
+        raw = raw_index + md_section
+        self.assertGreater(len(raw_index), meta_review.MAX_DIFF_CHARS)
+        gh = FakeGH(
+            pr=make_kernel_pr(),
+            files=["index.html", md_path],
+            diff=raw,
+            file_statuses={"index.html": "modified", md_path: "added"},
+            missing_patch_files={"index.html"},
+            blob_texts={"index.html": base_text},
+            head_blob_texts={"index.html": head_text},
+        )
+        prompts: list[str] = []
+        result = meta_review.review_pull(
+            gh,
+            repo=KERNEL_REPO,
+            pr_number=41,
+            review_api_key="secret",
+            llm=self._approve_llm(prompts),
+        )
+        self.assertIs(result["diff_truncated"], True)
+        self.assertEqual(result["verdict"], "approve")
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["blob_fallback_files"], ["index.html"])
+        self.assertIs(result["content_complete"], True)
+        self.assertGreater(result["chunks"], 1)
+        self.assertEqual(result["chunks"], len(prompts))
+        joined = "\n".join(prompts)
+        # Синтезированные батчи покрывают обе стороны изменения index.html.
+        self.assertIn("+" + head_line[:1000], joined)
+        self.assertIn("-" + base_line[:1000], joined)
+        # Ни один chunk-prompt не выглядит как усечённый diff.
+        for prompt in prompts:
+            self.assertNotIn(meta_review.DIFF_TRUNCATED_HEADER, prompt)
+        self.assertIn(md_path, joined)
+        # Манифест полностью покрыт секциями источника.
+        self.assertNotIn("manifest_files_outside_source", result)
 
     def test_modified_without_patch_synthesizes_base_vs_head(self) -> None:
         raw = make_diff_section("publish/a.py", 90_000) + (
