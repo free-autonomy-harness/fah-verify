@@ -96,32 +96,49 @@ class MetaReviewSseBoundsTest(unittest.TestCase):
     """SSE line, event, non-SSE, and accumulated content bounds."""
 
     def test_sse_oversized_line_raises_review_error(self) -> None:
-        stream = _LineStream([b"data: " + b"a" * 100 + b"\n"])
+        stream = _LineStream([b'data: {"k": "' + b"a" * 100 + b'"}\n\n'])
         with mock.patch.object(meta_review, "SSE_MAX_LINE_BYTES", 32):
-            with self.assertRaises(meta_review.ReviewError):
+            with self.assertRaisesRegex(meta_review.ReviewError, r"line exceeds 32 bytes"):
                 list(meta_review._iter_sse_events(stream))
 
     def test_sse_oversized_event_payload_raises_review_error(self) -> None:
-        stream = _LineStream([b"data: " + b"a" * 20 + b"\n", b"data: " + b"b" * 20 + b"\n"])
+        stream = _LineStream(
+            [
+                b'data: {"a":\n',
+                b'data: "' + b"b" * 25 + b'"}\n',
+                b"\n",
+            ]
+        )
         with mock.patch.object(meta_review, "SSE_MAX_EVENT_BYTES", 30):
-            with self.assertRaises(meta_review.ReviewError):
+            with self.assertRaisesRegex(
+                meta_review.ReviewError, r"event payload exceeds 30 bytes"
+            ):
                 list(meta_review._iter_sse_events(stream))
 
     def test_non_sse_oversized_payload_raises_review_error(self) -> None:
         stream = _LineStream([b'{"a": "' + b"x" * 40 + b'"}\n'])
         with mock.patch.object(meta_review, "SSE_MAX_EVENT_BYTES", 30):
-            with self.assertRaises(meta_review.ReviewError):
+            with self.assertRaisesRegex(
+                meta_review.ReviewError, r"non-SSE response exceeds 30 bytes"
+            ):
                 list(meta_review._iter_sse_events(stream))
 
     def test_stream_completion_oversized_content_raises_review_error(self) -> None:
-        chunk = (
+        chunk1 = (
             b'data: {"choices":[{"delta":{"content":"'
             + b"x" * 25
-            + b'"},"finish_reason":null}]}\n\n'
+            + b'"},"finish_reason":null}]}\n'
         )
-        stream = _LineStream([chunk, chunk])
+        chunk2 = (
+            b'data: {"choices":[{"delta":{"content":"'
+            + b"y" * 25
+            + b'"},"finish_reason":"stop"}]}\n'
+        )
+        stream = _LineStream([chunk1, b"\n", chunk2, b"\n", b"data: [DONE]\n"])
         with mock.patch.object(meta_review, "SSE_MAX_CONTENT_CHARS", 30):
-            with self.assertRaises(meta_review.ReviewError):
+            with self.assertRaisesRegex(
+                meta_review.ReviewError, r"response exceeds 30 chars"
+            ):
                 meta_review._stream_completion(stream, deadline=1e12, clock=lambda: 0.0)
 
 
