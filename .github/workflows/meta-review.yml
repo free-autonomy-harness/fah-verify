@@ -1140,3 +1140,71 @@ jobs:
           python scripts/stream_lease.py release \
             --repo "$RUNS_REPO" \
             --lease-id "$LEASE_ID"
+
+      # Post-verdict wake merge-train (fah-manage-settings): train после
+      # dispatch'а meta-review выходит, и без wake'а approve'нутый PR ждал бы
+      # следующего пересмотра часами (schedule) или чужого ci-run. Wake шлёт
+      # advisory repository_dispatch `producer-complete` (repository/pr/
+      # head_sha) — train перечитывает API сам и решает по своим гейтам,
+      # никаких решений payload не несёт. Срабатывает на ЛЮБОМ исходе ревью
+      # (approve/reject/unavailable) и в ручном workflow_dispatch тоже —
+      # ровно как публикация вердикта: вредного эффекта нет, train идемпотентен.
+      # Стоит ПОСЛЕ Release review stream lease: lease освобождается до
+      # сетевого вызова, поток не держится на время wake'а.
+      #
+      # Отдельный узкий токен harness-bot App (secrets.APP_ID +
+      # secrets.APP_PRIVATE_KEY): repositories = target_name из конфига
+      # (fah.config.yml repos.manage → fah-manage-settings, owner из
+      # github.repository_owner) и только contents: write (repository_dispatch
+      # требует contents: write). Reviewer App token (REVIEWER_APP_ID) НЕ
+      # расширяется и здесь не используется. Токен выпускается ТОЛЬКО когда
+      # Prepare подтвердил валидные координаты и APP_ID; пустой APP_ID или
+      # сбой токена — wake пропускается fail-soft (job ревью не краснеет).
+      - name: Prepare train wake
+        id: wake
+        if: always()
+        env:
+          WAKE_APP_ID: ${{ secrets.APP_ID }}
+          WAKE_REPO: ${{ steps.pr.outputs.repo }}
+          WAKE_PR: ${{ steps.pr.outputs.pr }}
+          WAKE_SHA: ${{ steps.pr.outputs.sha }}
+          WAKE_TARGET_REPO: ${{ vars.HARNESS_MANAGE_REPO }}
+        run: |
+          python scripts/wake_train.py --prepare \
+            --repo "$WAKE_REPO" \
+            --pr "$WAKE_PR" \
+            --head-sha "$WAKE_SHA" \
+            --config fah.config.yml
+
+      - name: Train wake App token
+        id: wake-token
+        if: always() && steps.wake.outputs.enabled == 'true'
+        # Сбой выпуска токена (App не установлен на manage / нет прав) не
+        # валит job: wake advisory, шаг Wake merge-train сам пропустится.
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.wake.outputs.target_name }}
+          permission-contents: write
+
+      - name: Wake merge-train
+        id: wake-train
+        if: always() && steps.wake.outputs.enabled == 'true'
+        # Advisory: любой сбой wake'а (404/403, сеть, пустой токен) не должен
+        # менять вердикт и цвет job'а; в лог — только редактированная причина.
+        continue-on-error: true
+        env:
+          WAKE_TOKEN: ${{ steps.wake-token.outputs.token }}
+          REPO: ${{ steps.pr.outputs.repo }}
+          PR: ${{ steps.pr.outputs.pr }}
+          HEAD_SHA: ${{ steps.pr.outputs.sha }}
+          WAKE_TARGET_REPO: ${{ vars.HARNESS_MANAGE_REPO }}
+        run: |
+          python scripts/wake_train.py \
+            --repo "$REPO" \
+            --pr "$PR" \
+            --head-sha "$HEAD_SHA" \
+            --config fah.config.yml

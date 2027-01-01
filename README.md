@@ -376,6 +376,18 @@ fail, в лог попадает только match/mismatch (без id/ключ
 `Pull requests: write` обязателен GitHub App для комментария к PR; скрипт
 публикует именно обычный issue-comment, а не GitHub review.
 
+Post-verdict wake merge-train (после вердикта, `if: always()`): шаги
+«Prepare train wake» → «Train wake App token» → «Wake merge-train» шлют
+advisory `repository_dispatch` `producer-complete` в merge-train
+(`fah.config.yml` `repos.manage`, override `vars.HARNESS_MANAGE_REPO`) с
+payload `{repository, pr, head_sha}` — train сразу перечитывает API, а не
+ждёт schedule/чужой ci-run. Токен — отдельный узкий токен harness-bot App
+(`secrets.APP_ID` + `secrets.APP_PRIVATE_KEY`, `repositories` = только
+manage, `contents: write`); reviewer App-токен не расширяется. Любой сбой
+(пустой `APP_ID`, невалидные координаты, 403/404, сеть) — fail-soft:
+wake пропускается с редактированной причиной в логе, job ревью не краснеет.
+Скрипт: `scripts/wake_train.py`, тесты: `tests/test_wake_train.py`.
+
 Промпты: `review/meta_review_prompt.md`, `review/kernel_review_prompt.md`,
 `review/target_register_review_prompt.md`,
 `review/manual_channel_review_prompt.md`, `review/meta_review_assembler_prompt.md`,
