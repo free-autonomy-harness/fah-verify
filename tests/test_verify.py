@@ -1374,7 +1374,7 @@ class ChecksConfigBoundsTest(unittest.TestCase):
                     verify._read_config_text(path), raw
                 )
 
-    def test_oversized_config_is_rejected(self) -> None:
+    def test_oversized_config_is_rejected_by_all_loaders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "checks.yml"
             raw = "targets: {}\n"
@@ -1382,10 +1382,16 @@ class ChecksConfigBoundsTest(unittest.TestCase):
             with mock.patch.object(
                 verify, "MAX_CONFIG_BYTES", len(raw) - 1
             ):
-                with self.assertRaisesRegex(OSError, "exceeds"):
-                    verify.load_checks(path, "t")
+                for loader in (
+                    verify.load_checks,
+                    verify.load_profile,
+                    verify.load_mode,
+                ):
+                    with self.subTest(loader=loader.__name__):
+                        with self.assertRaisesRegex(OSError, "exceeds"):
+                            loader(path, "t")
 
-    def test_symlink_checks_config_is_rejected(self) -> None:
+    def test_symlink_checks_config_is_rejected_by_all_loaders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             real = Path(tmp) / "real.yml"
             real.write_text("targets: {}\n", encoding="utf-8")
@@ -1394,8 +1400,14 @@ class ChecksConfigBoundsTest(unittest.TestCase):
                 link.symlink_to(real)
             except (OSError, NotImplementedError):
                 self.skipTest("symlinks are not supported on this platform")
-            with self.assertRaises(OSError):
-                verify.load_profile(link, "t")
+            for loader in (
+                verify.load_checks,
+                verify.load_profile,
+                verify.load_mode,
+            ):
+                with self.subTest(loader=loader.__name__):
+                    with self.assertRaises(OSError):
+                        loader(link, "t")
 
 if __name__ == "__main__":
     unittest.main()
