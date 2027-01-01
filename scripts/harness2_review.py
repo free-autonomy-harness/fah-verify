@@ -223,6 +223,7 @@ def validate_plan(
         raise Harness2Error("harness2: strategies list is empty")
     for strategy in strategies:
         load_strategy_suffix(str(strategy))
+    load_assembler_prompt_template()
     if int(harness2.get("candidates") or 0) < 1:
         raise Harness2Error("harness2: candidates must be a positive integer")
     candidate_streams = list(harness2.get("candidate_streams") or ())
@@ -305,6 +306,17 @@ def format_candidates_block(candidates: list[dict[str, Any]]) -> str:
     return "\n".join(lines) if lines else "(кандидатов нет)"
 
 
+def load_assembler_prompt_template() -> str:
+    """Прочитать шаблон assembler-prompt'а fail-closed (OSError → Harness2Error)."""
+    try:
+        return _read_prompt_file(ASSEMBLER_PROMPT_PATH)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Harness2Error(
+            f"harness2: cannot read assembler prompt file "
+            f"{ASSEMBLER_PROMPT_PATH.name}: {exc}"
+        ) from exc
+
+
 def build_assembler_prompt(
     base_prompt: str, candidates: list[dict[str, Any]]
 ) -> str:
@@ -376,6 +388,7 @@ def _candidate_record(
 
 def _dead_candidate(strategy: str, exc: Exception) -> dict[str, Any]:
     """Кандидат, чей вызов упал исключением: unavailable, не падение прогона."""
+    detail = meta_review._redact_error_text(str(exc))
     return {
         "stream": None,
         "model": "",
@@ -383,7 +396,7 @@ def _dead_candidate(strategy: str, exc: Exception) -> dict[str, Any]:
         "verdict": "unavailable",
         "reasons": [
             f"harness2: candidate call failed: "
-            f"{type(exc).__name__}: {str(exc)[:200]}"
+            f"{type(exc).__name__}: {detail}"
         ],
     }
 
@@ -687,7 +700,7 @@ def run_harness2_review(
         }
         # Консенсус-исход виден в reasons: раскрываем согласие/расхождение
         # живых кандидатов второй строкой (диагностика fallback_policy).
-        if reasons and reasons not in outcome["reasons"]:
+        if reasons and reasons[0] not in outcome["reasons"]:
             outcome["reasons"].append(reasons[0])
         return outcome
 

@@ -290,6 +290,54 @@ MAX_FORCED_CHUNKS = _MAX_CHUNKS_CAP
 # read().
 MAX_PROMPT_FILE_BYTES = BLOB_FETCH_MAX_BYTES
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+GITHUB_RESPONSE_MAX_BYTES = 16 * 1024 * 1024
+ERROR_BODY_MAX_BYTES = 65_536
+SSE_MAX_LINE_BYTES = 1024 * 1024
+SSE_MAX_EVENT_BYTES = 4 * 1024 * 1024
+SSE_MAX_CONTENT_CHARS = 4 * 1024 * 1024
+
+
+def _read_bounded_bytes(
+    resp: Any,
+    max_bytes: int,
+    *,
+    label: str = "HTTP response",
+    raise_on_limit: bool = True,
+) -> bytes:
+    """Прочитать HTTP-ответ с жёстким потолком max_bytes (без OOM)."""
+    try:
+        payload = resp.read(max_bytes + 1)
+    except TypeError:
+        # Тестовые моки с сигнатурой def read(self) -> bytes.
+        payload = resp.read()
+    if len(payload) > max_bytes:
+        if raise_on_limit:
+            raise ReviewError(f"{label} exceeds {max_bytes} bytes")
+        return payload[:max_bytes]
+    return payload
+
+
+def _readline_bounded(resp: Any, max_bytes: int) -> bytes | str:
+    """Прочитать строку из SSE-потока с потолком max_bytes."""
+    try:
+        raw = resp.readline(max_bytes + 1)
+    except TypeError:
+        # Тестовые моки с сигнатурой def readline(self) -> bytes.
+        raw = resp.readline()
+    if len(raw) > max_bytes:
+        raise ReviewError(f"NVIDIA SSE: line exceeds {max_bytes} bytes")
+    return raw
+
+
+def _parse_bounded_int(raw: str, *, max_digits: int = 18) -> int | None:
+    """Безопасно распарсить ASCII-число ограниченной длины (без ValueError)."""
+    text = raw.strip()
+    if not text or not text.isascii() or not text.isdigit() or len(text) > max_digits:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
 
 
 def _read_prompt_file(path: Path) -> str:
@@ -484,10 +532,20 @@ class GitHub:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with _urlopen(req, timeout=API_TIMEOUT) as resp:
-                payload = resp.read()
+                payload = _read_bounded_bytes(
+                    resp,
+                    GITHUB_RESPONSE_MAX_BYTES,
+                    label=f"GitHub response for {url}",
+                )
         except urllib.error.HTTPError as exc:
+            err_body = _read_bounded_bytes(
+                exc,
+                ERROR_BODY_MAX_BYTES,
+                label=f"GitHub error body for {url}",
+                raise_on_limit=False,
+            )
             raise GitHubError(
-                exc.code, exc.read().decode("utf-8", "replace"), url
+                exc.code, err_body.decode("utf-8", "replace"), url
             ) from exc
         except urllib.error.URLError as exc:
             raise ReviewError(f"network error for {url}: {exc.reason}") from exc
@@ -1229,12 +1287,13 @@ def parse_policy_audit_blocks(lines: Iterable[str]) -> list[PolicyAuditBlock]:
         nonlocal current_id, fields, audit_head
         if current_id:
             pr_text = fields.get("pr", "")
+            pr_num = _parse_bounded_int(pr_text)
             blocks.append(
                 PolicyAuditBlock(
                     channel_id=current_id,
                     repository=fields.get("repository", ""),
                     head_ref=fields.get("head_ref", ""),
-                    pr=int(pr_text) if pr_text.isdigit() else 0,
+                    pr=pr_num if pr_num is not None else 0,
                     audit_head=audit_head,
                 )
             )
@@ -1553,7 +1612,13 @@ def extract_issue_ref(pr: dict[str, Any], repo: str = "") -> IssueRef | None:
 
     ref = str((pr.get("head") or {}).get("ref") or "")
     branch = _KERNEL_ISSUE_BRANCH_RE.match(ref)
-    branch_number = int(branch.group(1)) if branch else None
+    branch_number: int | None = None
+    if branch:
+        branch_number = _parse_bounded_int(branch.group(1))
+        if branch_number is None:
+            raise ReviewError(
+                f"invalid issue branch reference {branch.group(0)[:32]!r}"
+            )
 
     body = str(pr.get("body") or "")
     explicit = _parse_issue_body_refs(body)
@@ -3475,18 +3540,21 @@ def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
     ReviewError.
     """
     data_lines: list[str] = []
+    data_bytes = 0
     event_name = "message"
     saw_sse_field = False
     first_line_checked = False
     non_sse_lines: list[str] = []
+    non_sse_bytes = 0
 
     def flush() -> dict[str, Any] | None:
-        nonlocal data_lines, event_name
+        nonlocal data_lines, data_bytes, event_name
         if not data_lines:
             event_name = "message"
             return None
         payload = "\n".join(data_lines)
         data_lines = []
+        data_bytes = 0
         name = event_name or "message"
         event_name = "message"
         try:
@@ -3498,7 +3566,7 @@ def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
         return {"event": name, "data": data}
 
     while True:
-        raw = resp.readline()
+        raw = _readline_bounded(resp, SSE_MAX_LINE_BYTES)
         if not raw:
             if non_sse_lines:
                 # Тело не размечено как SSE: сервер вернул обычный JSON,
@@ -3536,14 +3604,25 @@ def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
         if field in ("data", "event", "id", "retry"):
             saw_sse_field = True
             non_sse_lines = []
+            non_sse_bytes = 0
         elif not saw_sse_field:
             # Возможный обычный JSON-ответ: копим строки до парса, но только
             # если первая непустая строка начинается с объекта/массива.
             if not first_line_checked:
                 first_line_checked = True
                 if line.strip().startswith(("{", "[")):
+                    non_sse_bytes += len(line)
+                    if non_sse_bytes > SSE_MAX_EVENT_BYTES:
+                        raise ReviewError(
+                            f"NVIDIA SSE: non-SSE response exceeds {SSE_MAX_EVENT_BYTES} bytes"
+                        )
                     non_sse_lines.append(line)
             elif non_sse_lines:
+                non_sse_bytes += len(line)
+                if non_sse_bytes > SSE_MAX_EVENT_BYTES:
+                    raise ReviewError(
+                        f"NVIDIA SSE: non-SSE response exceeds {SSE_MAX_EVENT_BYTES} bytes"
+                    )
                 non_sse_lines.append(line)
             continue
         if field == "data":
@@ -3558,6 +3637,11 @@ def _iter_sse_events(resp: Any) -> Iterable[dict[str, Any]]:
                 if event is not None:
                     yield event
                 return
+            data_bytes += len(value)
+            if data_bytes > SSE_MAX_EVENT_BYTES:
+                raise ReviewError(
+                    f"NVIDIA SSE: event payload exceeds {SSE_MAX_EVENT_BYTES} bytes"
+                )
             data_lines.append(value)
         elif field == "event":
             event_name = value.strip() or "message"
@@ -3584,6 +3668,7 @@ def _stream_completion(
     имеет ту же семантику (терминатор без завершения ответа = обрыв).
     """
     parts: list[str] = []
+    total_content_chars = 0
     finish_reason = ""
     reasoning_seen = False
     if clock() >= deadline:
@@ -3663,6 +3748,14 @@ def _stream_completion(
             if isinstance(delta, dict):
                 piece = delta.get("content")
                 if isinstance(piece, str):
+                    total_content_chars += len(piece)
+                    if total_content_chars > SSE_MAX_CONTENT_CHARS:
+                        raise _annotate_finish_reason(
+                            ReviewError(
+                                f"NVIDIA stream: response exceeds {SSE_MAX_CONTENT_CHARS} chars"
+                            ),
+                            finish_reason,
+                        )
                     parts.append(piece)
                 # NVIDIA: reasoning_content; SubQ: delta.reasoning
                 # (docs.subq.ai: reasoning приходит отдельно от content).
@@ -3814,7 +3907,12 @@ def call_nvidia(
                 resp, deadline, clock_fn
             )
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")
+        body = _read_bounded_bytes(
+            exc,
+            ERROR_BODY_MAX_BYTES,
+            label="NVIDIA error body",
+            raise_on_limit=False,
+        ).decode("utf-8", "replace")
         raise NvidiaHTTPError(exc.code, body) from exc
     except (TimeoutError, socket.timeout) as exc:
         raise _annotate_finish_reason(
@@ -6429,8 +6527,24 @@ def _write_output(name: str, value: str) -> None:
         )
         return
     try:
-        with open(output_path, "a", encoding="utf-8") as fh:
-            fh.write(f"{name}={text}\n")
+        fd = os.open(
+            output_path,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+            0o644,
+        )
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "GITHUB_OUTPUT is not a regular file")
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(f"{name}={text}\n")
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     except OSError as exc:
         print(f"meta_review: cannot write GITHUB_OUTPUT: {exc}", file=sys.stderr)
 
@@ -6443,7 +6557,24 @@ def _write_result(path: str | None, result: dict[str, Any]) -> None:
     text = _replace_lone_surrogates(
         json.dumps(result, ensure_ascii=False, indent=2)
     )
-    target.write_text(text + "\n", encoding="utf-8")
+    fd = os.open(
+        target,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        0o644,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{target.name} is not a regular file")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text + "\n")
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 # Поля попыток, которые пишутся только в artifact JSON (--out): stdout шага
