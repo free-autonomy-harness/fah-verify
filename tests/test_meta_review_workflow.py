@@ -267,7 +267,17 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertLess(
             names.index(upload_name), names.index("Read meta-review verdict")
         )
-        self.assertEqual(names[-1], "Release review stream lease")
+        # Хвост job'а: release lease, затем advisory wake merge-train
+        # (lease освобождается до сетевого вызова wake'а).
+        self.assertEqual(
+            names[-4:],
+            [
+                "Release review stream lease",
+                "Prepare train wake",
+                "Train wake App token",
+                "Wake merge-train",
+            ],
+        )
 
     def test_summary_parsing_cannot_fail_job(self) -> None:
         # Второй M11: парсинг отчёта в summary обёрнут в try/except.
@@ -544,8 +554,134 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         self.assertGreater(release, names.index("Review PR"))
         self.assertGreater(release, names.index("Fallback failure check run"))
         self.assertGreater(release, names.index("Upload meta-review report"))
-        # Последний шаг job: lease не может освободиться, пока идёт ревью.
-        self.assertEqual(release, len(names) - 1)
+        # Lease освобождается до advisory wake-шагов merge-train: поток не
+        # держится на время сетевого вызова wake'а. После release остаются
+        # только wake-шаги (Prepare -> token -> Wake).
+        self.assertEqual(
+            names[release:],
+            [
+                "Release review stream lease",
+                "Prepare train wake",
+                "Train wake App token",
+                "Wake merge-train",
+            ],
+        )
+
+    def test_train_wake_contract(self) -> None:
+        """Post-verdict wake merge-train: advisory, отдельный токен, env-only."""
+        doc = _workflow()
+        steps = _steps(doc)
+        names = [step.get("name") for step in steps]
+
+        prepare = _step(doc, "Prepare train wake")
+        token = _step(doc, "Train wake App token")
+        wake = _step(doc, "Wake merge-train")
+
+        # Порядок: verdict/lease уже позади, wake — после release lease.
+        order = [
+            names.index("Release review stream lease"),
+            names.index("Prepare train wake"),
+            names.index("Train wake App token"),
+            names.index("Wake merge-train"),
+        ]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(order[-1], len(names) - 1)
+
+        # Prepare: always(), запускает скрипт с координатами из env
+        # (никакой интерполяции payload в run), без секретов в run.
+        self.assertIn("always()", str(prepare.get("if")))
+        self.assertEqual(prepare["env"]["WAKE_APP_ID"], "${{ secrets.APP_ID }}")
+        self.assertEqual(
+            prepare["env"]["WAKE_REPO"], "${{ steps.pr.outputs.repo }}"
+        )
+        self.assertEqual(prepare["env"]["WAKE_PR"], "${{ steps.pr.outputs.pr }}")
+        self.assertEqual(prepare["env"]["WAKE_SHA"], "${{ steps.pr.outputs.sha }}")
+        self.assertEqual(
+            prepare["env"]["WAKE_TARGET_REPO"], "${{ vars.HARNESS_MANAGE_REPO }}"
+        )
+        self.assertEqual(
+            wake["env"]["WAKE_TARGET_REPO"], "${{ vars.HARNESS_MANAGE_REPO }}"
+        )
+        prepare_run = prepare["run"]
+        self.assertIn("python scripts/wake_train.py --prepare", prepare_run)
+        self.assertIn('--repo "$WAKE_REPO"', prepare_run)
+        self.assertIn('--pr "$WAKE_PR"', prepare_run)
+        self.assertIn('--head-sha "$WAKE_SHA"', prepare_run)
+        self.assertIn("--config fah.config.yml", prepare_run)
+        self.assertNotIn("${{", prepare_run)
+
+        # Отдельный токен harness-bot App (secrets.APP_ID, а не
+        # REVIEWER_APP_ID): только target-репозиторий merge-train и только
+        # contents: write (repository_dispatch требует contents write).
+        self.assertIn("always()", str(token.get("if")))
+        self.assertIn("steps.wake.outputs.enabled == 'true'", str(token.get("if")))
+        self.assertEqual(token["uses"], _step(doc, "Reviewer App token")["uses"])
+        with_values = token["with"]
+        self.assertEqual(with_values["app-id"], "${{ secrets.APP_ID }}")
+        self.assertEqual(with_values["private-key"], "${{ secrets.APP_PRIVATE_KEY }}")
+        self.assertEqual(with_values["owner"], "${{ github.repository_owner }}")
+        self.assertEqual(
+            with_values["repositories"], "${{ steps.wake.outputs.target_name }}"
+        )
+        self.assertEqual(with_values["permission-contents"], "write")
+        # Никаких лишних permissions у wake-токена.
+        self.assertEqual(
+            set(with_values),
+            {
+                "app-id",
+                "private-key",
+                "owner",
+                "repositories",
+                "permission-contents",
+            },
+        )
+        # Сбой выпуска токена не валит job (fail-soft).
+        self.assertTrue(token.get("continue-on-error"))
+
+        # Wake: always(), advisory (continue-on-error), токен и координаты
+        # только через env; payload не интерполируется в run.
+        self.assertIn("always()", str(wake.get("if")))
+        self.assertIn("steps.wake.outputs.enabled == 'true'", str(wake.get("if")))
+        self.assertTrue(wake.get("continue-on-error"))
+        wake_env = wake["env"]
+        self.assertEqual(
+            wake_env["WAKE_TOKEN"], "${{ steps.wake-token.outputs.token }}"
+        )
+        self.assertEqual(wake_env["REPO"], "${{ steps.pr.outputs.repo }}")
+        self.assertEqual(wake_env["PR"], "${{ steps.pr.outputs.pr }}")
+        self.assertEqual(wake_env["HEAD_SHA"], "${{ steps.pr.outputs.sha }}")
+        wake_run = wake["run"]
+        self.assertIn("python scripts/wake_train.py", wake_run)
+        self.assertNotIn("--prepare", wake_run)
+        self.assertIn('--repo "$REPO"', wake_run)
+        self.assertIn('--pr "$PR"', wake_run)
+        self.assertIn('--head-sha "$HEAD_SHA"', wake_run)
+        self.assertNotIn("${{", wake_run)
+        self.assertNotIn("secrets.", wake_run)
+        # Reviewer-токен wake-шаги не используют.
+        for name in ("Prepare train wake", "Train wake App token", "Wake merge-train"):
+            blob = json.dumps(_step(doc, name))
+            self.assertNotIn("REVIEWER_APP_ID", blob, name)
+            self.assertNotIn("steps.work.outputs.token", blob, name)
+
+        # Reviewer App token остался узким: прежние права и repo-scope.
+        reviewer = _step(doc, "Reviewer App token")["with"]
+        self.assertEqual(reviewer["app-id"], "${{ secrets.REVIEWER_APP_ID }}")
+        self.assertEqual(reviewer["permission-contents"], "read")
+        self.assertEqual(reviewer["permission-checks"], "write")
+        self.assertEqual(reviewer["permission-issues"], "read")
+        self.assertEqual(reviewer["permission-pull-requests"], "write")
+        self.assertNotIn("permission-actions", reviewer)
+        self.assertEqual(set(reviewer), {
+            "app-id",
+            "private-key",
+            "owner",
+            "repositories",
+            "permission-contents",
+            "permission-checks",
+            "permission-issues",
+            "permission-pull-requests",
+        })
 
     def test_capacity_exhaustion_fails_closed_to_fallback_check(self) -> None:
         """Исчерпание потоков: шаг падает → fallback failure check run."""
@@ -946,11 +1082,18 @@ class MetaReviewWorkflowTest(unittest.TestCase):
         # APP_ID. Приватный ключ — существующий организационный
         # APP_PRIVATE_KEY (ключ reviewer App); отдельный секрет не нужен,
         # от подмены защищает pin id (preflight + GET /app ниже).
-        self.assertNotIn("secrets.APP_ID", text)
+        # secrets.APP_ID встречается в workflow РОВНО в одном месте —
+        # отдельный узкий токен advisory wake merge-train (не reviewer).
+        doc = _workflow()
+        app_id_steps = [
+            step.get("name")
+            for step in _steps(doc)
+            if "secrets.APP_ID" in json.dumps(step)
+        ]
+        self.assertEqual(app_id_steps, ["Prepare train wake", "Train wake App token"])
         self.assertNotIn("REVIEWER_APP_PRIVATE_KEY", text)
         self.assertIn("secrets.APP_PRIVATE_KEY", text)
 
-        doc = _workflow()
         token = _step(doc, "Reviewer App token")
         with_values = token["with"]
         self.assertEqual(
