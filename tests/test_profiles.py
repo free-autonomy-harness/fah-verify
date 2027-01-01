@@ -1385,6 +1385,35 @@ class ProfilesBoundedReadTest(unittest.TestCase):
             ):
                 detect_profile(root)
 
+    def test_package_broken_symlink_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            try:
+                (root / "package.json").symlink_to(root / "missing.json")
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot detect verification mode"
+            ):
+                detect_profile(root)
+
+    def test_package_fifo_is_rejected(self) -> None:
+        import os as _os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fifo = root / "package.json"
+            if not hasattr(_os, "mkfifo"):
+                self.skipTest("mkfifo is not supported on this platform")
+            try:
+                _os.mkfifo(fifo)
+            except (OSError, NotImplementedError):
+                self.skipTest("mkfifo is not supported in this environment")
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot detect verification mode"
+            ):
+                detect_profile(root)
+
     def test_bot_scan_skips_oversized_and_symlink_files(self) -> None:
         from unittest import mock as _mock
         from scripts import profiles as profiles_module

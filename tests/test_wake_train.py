@@ -133,6 +133,37 @@ class TargetRepoResolutionTest(unittest.TestCase):
             with self.assertRaises(Exception):
                 wake_train.resolve_target_repo(bad)
 
+    def test_stdlib_config_bounds_rejects_oversize_symlink_and_fifo(self) -> None:
+        import os as _os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "fah.config.yml"
+            raw = "owner: free-autonomy-harness\nrepos:\n  manage: fah-manage-settings\n"
+            cfg.write_text(raw, encoding="utf-8")
+            with mock.patch.object(wake_train, "MAX_CONFIG_BYTES", len(raw) - 1):
+                with self.assertRaisesRegex(wake_train.WakeError, "size limit"):
+                    wake_train.resolve_target_repo(cfg, prefer_stdlib=True)
+
+            link = root / "link.yml"
+            try:
+                link.symlink_to(cfg)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                with self.assertRaises(wake_train.WakeError):
+                    wake_train.resolve_target_repo(link, prefer_stdlib=True)
+
+            fifo = root / "fifo.yml"
+            if hasattr(_os, "mkfifo"):
+                try:
+                    _os.mkfifo(fifo)
+                except (OSError, NotImplementedError):
+                    pass
+                else:
+                    with self.assertRaises(wake_train.WakeError):
+                        wake_train.resolve_target_repo(fifo, prefer_stdlib=True)
+
 
 class DispatchTest(unittest.TestCase):
     def test_posts_exact_dispatch_contract(self) -> None:

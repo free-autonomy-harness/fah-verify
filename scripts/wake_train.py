@@ -44,9 +44,11 @@ override (``--target-repo`` / env ``WAKE_TARGET_REPO``, напр.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -143,11 +145,28 @@ def _yaml_available() -> bool:
 
 
 def _read_config_text_stdlib(path: Path) -> str:
-    """Bounded чтение конфига без PyYAML (fail-closed на oversize/не-UTF-8)."""
+    """Bounded чтение конфига без PyYAML (fail-closed на oversize/симлинк/FIFO)."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd = -1
     try:
-        raw = path.read_bytes()
+        fd = os.open(path, os.O_RDONLY | nofollow | nonblock)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > MAX_CONFIG_BYTES:
+            raise WakeError("config exceeds size limit")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_CONFIG_BYTES + 1)
     except OSError as exc:
         raise WakeError(f"cannot read config: {type(exc).__name__}") from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if len(raw) > MAX_CONFIG_BYTES:
         raise WakeError("config exceeds size limit")
     try:

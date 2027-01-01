@@ -196,15 +196,19 @@ def normalize_mode(name: str) -> str:
 
 
 def _package(workdir: Path) -> dict[str, Any]:
-    """package.json как объект; битый JSON — ошибка (fail-closed)."""
+    """package.json как объект; битый JSON/симлинк/не-regular — fail-closed."""
     path = workdir / "package.json"
-    if not path.is_file():
-        return {}
     try:
-        data = json.loads(
-            _read_regular_bounded(path, MAX_PACKAGE_JSON_BYTES).decode("utf-8")
-        )
-    except (OSError, ValueError, RecursionError) as exc:
+        raw = _read_regular_bounded(path, MAX_PACKAGE_JSON_BYTES)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot detect verification mode: invalid package.json: {exc}"
+        ) from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         # ValueError покрывает JSONDecodeError, не-UTF-8 и int-лимит
         # (огромное число); RecursionError — глубокую вложенность.
         raise RuntimeError(

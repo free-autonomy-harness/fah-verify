@@ -596,5 +596,56 @@ class ConfigReadBoundsTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 nvidia_key._read_config_text(link)
 
+    def test_main_uses_bounded_config_read_at_limit(self) -> None:
+        from scripts import nvidia_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fah.config.yml"
+            raw = "review:\n  key_chain: [subq-5]\n"
+            path.write_text(raw, encoding="utf-8")
+            env = {"SUBQ_API_KEY_5": "five"}
+            with mock.patch.object(
+                nvidia_key, "MAX_CONFIG_BYTES", len(raw)
+            ), mock.patch.dict(os.environ, env, clear=True), mock.patch(
+                "sys.argv",
+                ["nvidia_key.py", "--chain", "review", "--config", str(path)],
+            ), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(main(), 0)
+            self.assertEqual(stdout.getvalue().strip(), "SUBQ_API_KEY_5")
+
+    def test_main_rejects_oversized_config(self) -> None:
+        from scripts import nvidia_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fah.config.yml"
+            raw = "review:\n  key_chain: [subq-5]\n"
+            path.write_text(raw, encoding="utf-8")
+            env = {"SUBQ_API_KEY_5": "five"}
+            with mock.patch.object(
+                nvidia_key, "MAX_CONFIG_BYTES", len(raw) - 1
+            ), mock.patch.dict(os.environ, env, clear=True), mock.patch(
+                "sys.argv",
+                ["nvidia_key.py", "--chain", "review", "--config", str(path)],
+            ):
+                with self.assertRaisesRegex(OSError, "exceeds"):
+                    main()
+
+    def test_main_rejects_symlink_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real.yml"
+            real.write_text("review:\n  key_chain: [subq-5]\n", encoding="utf-8")
+            link = Path(tmp) / "fah.config.yml"
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks are not supported on this platform")
+            env = {"SUBQ_API_KEY_5": "five"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+                "sys.argv",
+                ["nvidia_key.py", "--chain", "review", "--config", str(link)],
+            ):
+                with self.assertRaises(OSError):
+                    main()
+
 if __name__ == "__main__":
     unittest.main()
