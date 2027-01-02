@@ -2712,6 +2712,15 @@ def _oversized_file_info_section(
 _UNIFIED_HUNK_HEADER_RE = re.compile(
     r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$"
 )
+# Префиксы фактически изменённых строк unified diff (добавление/удаление).
+# Служат признаком «в батче есть изменение»: чанк без единой такой строки
+# не даёт ревьюеру проверить заявленное изменение файла.
+_DIFF_CHANGE_PREFIXES = ("+", "-")
+
+
+def _diff_line_has_change(line: str) -> bool:
+    """True, если строка unified diff добавляет или удаляет строку."""
+    return line[:1] in _DIFF_CHANGE_PREFIXES
 
 
 def _modified_hunk_header(
@@ -2769,14 +2778,29 @@ def _modified_diff_batches(
     old_pos = new_pos = 0
     suffix = ""
 
+    # Число фактических изменённых строк (+/-) в текущем батче и признак
+    # «в остатке диффа ещё есть изменения». Граница батча по мягкому лимиту
+    # разрешена только когда текущий батч уже содержит +/- и в остатке они
+    # ещё есть: иначе рождался context-only батч (только контекст с
+    # пересчитанным @@), который уходил отдельным чанком ревью — ревьюер не
+    # видел ни одной изменённой строки файла, заявленного в манифесте.
+    body = list(unified[index:])
+    suffix_changes = [0] * (len(body) + 1)
+    for position in range(len(body) - 1, -1, -1):
+        suffix_changes[position] = suffix_changes[position + 1] + int(
+            _diff_line_has_change(body[position])
+        )
+    current_changes = 0
+
     def flush() -> None:
-        nonlocal current, current_len, header_index
+        nonlocal current, current_len, header_index, current_changes
         batches.append("\n".join(current))
         current = [header_text]
         current_len = len(header_text)
         header_index = None
+        current_changes = 0
 
-    for line in unified[index:]:
+    for position, line in enumerate(body):
         match = _UNIFIED_HUNK_HEADER_RE.match(line)
         if match is not None:
             # old_pos/new_pos -- 1-based номера СЛЕДУЮЩИХ строк сторон.
@@ -2819,7 +2843,16 @@ def _modified_diff_batches(
             delta = (
                 len(candidate) - len(current[header_index]) + 1 + len(line)
             )
-            if current_len + delta > max_chars:
+            # Резать батч по мягкому лимиту можно только когда и текущий
+            # батч, и остаток (включая текущую строку) содержат +/-: иначе
+            # один из батчей окажется context-only. Пока условие не выполнено,
+            # строки копятся в текущем батче (жёсткий предел — MAX_DIFF_CHARS;
+            # его превышение ниже даёт fail-closed None).
+            if (
+                current_len + delta > max_chars
+                and current_changes > 0
+                and suffix_changes[position] > 0
+            ):
                 flush()
         if header_index is None:
             # Старт отрезка фиксируется по номеру первой строки КАЖДОЙ
@@ -2835,6 +2868,8 @@ def _modified_diff_batches(
             header_index = len(current) - 1
         old_count += add_old
         new_count += add_new
+        if _diff_line_has_change(line):
+            current_changes += 1
         new_header = _modified_hunk_header(
             old_first, old_count, new_first, new_count, suffix
         )
